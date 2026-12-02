@@ -95,7 +95,9 @@ node web/test/evaluate.mjs --dir eval-data
   valve/gauge 作为主判据、跨机位/换人泛化。引擎仍会算这些信号，但不得写进验收。
 - **关键点精度**：无真值时代理指标（抖动 / 骨长 CV / 尺度 CV）已可跑，见
   `docs/signals.md`「手部关键点质量」；**准确率**（PCK/MPJPE）需要 `handkp-gt v0` 真值，
-  仍不在本轮验收范围。
+  仍不在本轮验收范围。命令 `node web/test/handkp-eval.mjs --input <raw-export.jsonl> [--gt <gt.json>]`。
+  没有检出任何手、或给了 GT 却一只都没匹配时退出码 1（不输出全 0 报告）；有 GT 时报告标题
+  与口径改为「含 GT」。独立工具，不并入 `evaluate.mjs` 主报告。
 - **验收数字**：每个方向 n≥20 才报百分比；同时报 Wilson 95%CI、事件时延/抖动、误报/小时。
   当前 `web/accuracy.json` 只有 operating/near 两项有数据（n=6/6、6/4），**样本不足**。
 - **跨机位**：labels 写 `camera`（clip 级或段级），报告按机位分组并给跨组退化；
@@ -183,10 +185,15 @@ labels 段格式（和主 labels 共用文件，`action:"head"`）。主评估�
 - `yawDeg/pitchDeg/rollDeg` 可选；给了才报 MAE/P90，没给只报分档与弃权。
 - 报告同时给 **recall（弃权算错）** 和 **accuracy（有输出时）**，以及每个轴的弃权率。
   没有 `signals.head` 的帧会明确警告（旧导出/head 未接入），不会当成 0 分。
-- 自测：`node web/test/headpose-eval.mjs --self-test`（14 项，已进 `npm test`）。
+- 自测：`node web/test/headpose-eval.mjs --self-test`（18 项，已进 `npm test`）。
 - 弃权按**角度**判：`head.yaw`/`pitch`/`roll` 为 `null` 的帧算弃权，即使 `yaw_dir`/`pitch_dir`
   仍在去抖保持窗内（`dirHoldMs` 默认 200ms）——不许把上一次的方向当成这一帧的输出。
-  **目前没有任何实拍头部角度真值**；这个工具是让后续采集能直接产出数字，不是已有精度。
+- MAE/P90 只看「该轴有角度真值 + 本帧有角度」，与该轴分档是否写 `any` 无关：
+  `yaw:"any"` 但给了 `yawDeg` 时仍会报 MAE。
+- `head.disabled=true`（profile 关闭头部朝向）的帧全部算弃权，报告会明确告警，
+  不把它当成「精度差」。
+- **目前没有任何实拍头部角度真值**；这个工具是让后续采集能直接产出数字，不是已有精度。
+- 边界：只评头部角度分档/弃权/MAE，不产生动作 TP/FN，**不并入 `evaluate.mjs` 主报告**。
 
 ## 自动生成标注草稿
 

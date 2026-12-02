@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// ppe-eval.mjs — PPE 事件级评估（R13-1 骨架，独立工具，不改 evaluate.mjs）
+// ppe-eval.mjs — PPE 事件级评估（独立工具，不改 evaluate.mjs）
 //
 // 为什么单独一个工具：evaluate.mjs 读的是主目标 signals/actions；PPE 的事件语义是
 // 「某个人在这段时间该戴/不该戴，系统是否在 minMs 后报警」。两者共用 labels 文件格式，
@@ -268,6 +268,19 @@ export function evaluatePpe(clips, opts = {}) {
   if (!framesWithPpe) {
     throw new Error('verdicts[] 没有 ppe 字段：导出时物体检测/PPE 没开，无法评估。');
   }
+
+  // 有帧、有 PPE 状态，但 labels 里一段 action:"ppe" 都没有：不能输出「0 组、0 段」再 exit 0。
+  // 最常见的原因是拿主 labels（只有动作段）来跑这个工具，或 action 拼错；静默通过会被误读成
+  // 「PPE 全部正确」。
+  let ppeSegmentCount = 0;
+  for (const clip of clips) {
+    const allSegs = clip.labels?.segments || clip.labels || [];
+    for (const seg of allSegs) if (seg?.action === 'ppe') ppeSegmentCount++;
+  }
+  if (!ppeSegmentCount) {
+    throw new Error('labels 里没有 action:"ppe" 的段：这个工具只评 PPE 事件，'
+      + '请检查 labels 是否误用了动作标注（或 action 拼写）。不能把「没标注」当成 0 误报。');
+  }
   if (framesWithVerdicts < frameCount) {
     warnings.push(`${frameCount - framesWithVerdicts} 帧没有 verdicts[]（旧帧），已跳过`);
   }
@@ -378,6 +391,12 @@ export function evaluatePpe(clips, opts = {}) {
         states: obs.reduce((m, o) => { m[o.state] = (m[o.state] || 0) + 1; return m; }, {}),
       });
     }
+  }
+
+  // 有 ppe 段但全部因为 target/expect 拼错被跳过：同样不能输出空报告后 exit 0。
+  if (!segments.length) {
+    throw new Error('labels 里有 action:"ppe" 段，但全部被跳过（target/expect 未知或时间范围非法），'
+      + '没有任何可评估的段。');
   }
 
   // —— 每 target × camera 的事件混淆 ——
@@ -499,10 +518,15 @@ export function evaluatePpe(clips, opts = {}) {
       const nPrecision = b.tp + b.fp;
       const recall = nRecall ? +(b.tp / nRecall).toFixed(3) : null;
       const precision = nPrecision ? +(b.tp / nPrecision).toFixed(3) : null;
+      // unknown 没有 precision：标签要求 worn/missing 而模型给 unknown 时按弃权处理，
+      // 不计入 unknown 的 FP，所以 TP/(TP+FP) 恒为 1——那不是「精确率」，是分母被清空了。
+      // 报出来会被误读成「unknown 判得 100% 准」，这里明确置 null。
+      const hasPrecision = c !== 'unknown';
       confusion[c] = {
         tp: b.tp, fn: b.fn, fp: b.fp,
         recall, recallCI: recall == null ? null : wilson(b.tp, nRecall),
-        precision, precisionCI: precision == null ? null : wilson(b.tp, nPrecision),
+        precision: hasPrecision ? precision : null,
+        precisionCI: hasPrecision && precision != null ? wilson(b.tp, nPrecision) : null,
         nRecall, nPrecision,
       };
     }
@@ -596,14 +620,44 @@ function parseArgs(argv) {
   return out;
 }
 
+function frameBaseName(f) {
+  if (f.endsWith('.labels.json')) return null;
+  if (f.endsWith('.frames.json')) return f.slice(0, -'.frames.json'.length);
+  if (f.endsWith('.jsonl')) return f.slice(0, -'.jsonl'.length);
+  return null;
+}
+
+/**
+ * 同一段素材常有 `.jsonl` 与 `.frames.json` 两份导出（docs/eval.md 的既定口径）。
+ * 只保留一份，优先 JSONL；否则同一份 labels 会被评两遍，段数/n 直接翻倍。
+ * 返回 Map<base, file> 与被跳过的文件（调用方负责告警）。
+ */
+export function pickFrameFiles(files) {
+  const byBase = new Map();
+  const dropped = [];
+  for (const f of [...files].sort((a, b) => a.localeCompare(b))) {
+    const base = frameBaseName(f);
+    if (base == null) continue;
+    const prev = byBase.get(base);
+    if (!prev) { byBase.set(base, f); continue; }
+    if (f.endsWith('.jsonl') && !prev.endsWith('.jsonl')) {
+      dropped.push(prev);
+      byBase.set(base, f);
+    } else {
+      dropped.push(f);
+    }
+  }
+  return { files: byBase, dropped };
+}
+
 async function clipsFromDir(dir) {
   const files = await readdir(dir);
-  const frameFiles = files.filter((f) => (
-    (f.endsWith('.frames.json') || f.endsWith('.jsonl')) && !f.endsWith('.labels.json')
+  const { files: picked, dropped } = pickFrameFiles(files);
+  const warnings = dropped.map((f) => (
+    `--dir 里 ${f} 与其他导出同 base，已跳过（同一段素材只评一次，优先 .jsonl）`
   ));
   const clips = [];
-  for (const f of frameFiles) {
-    const base = f.endsWith('.frames.json') ? f.slice(0, -'.frames.json'.length) : f.slice(0, -'.jsonl'.length);
+  for (const [base, f] of picked) {
     const labelsName = `${base}.labels.json`;
     if (!files.includes(labelsName)) {
       clips.push({ name: base, frames: await loadFrames(path.join(dir, f)), labels: null });
@@ -615,7 +669,7 @@ async function clipsFromDir(dir) {
       labels: await loadLabelDoc(path.join(dir, labelsName)),
     });
   }
-  return clips;
+  return { clips, warnings };
 }
 
 function fmtPct(x) {
@@ -640,21 +694,45 @@ function recallGateProblem(g, minRecall) {
     + `（未绑定 ${g.missingUnbound ?? 0}，弃权 ${g.missingAbstained ?? 0}），recall 无法计算`;
 }
 
+/**
+ * 门槛判定（报告与退出码共用）。返回未达标原因列表；空数组 = 通过。
+ * 不能静默跳过：误报率的分母是时长，时长为 0 时既算不出率，也不能假定「0 误报」。
+ */
+export function gateProblems(rep, opts = {}) {
+  const problems = [];
+  for (const g of rep.groups) {
+    const recallProblem = recallGateProblem(g, opts.minRecall);
+    if (recallProblem) problems.push(`${g.target}/${g.camera}: ${recallProblem}`);
+    if (opts.maxFa == null) continue;
+    const fa = g.alertEvents;
+    if (fa.perHour == null) {
+      problems.push(`${g.target}/${g.camera}: 时长为 0（${fa.false} 个假告警），`
+        + `误报/小时无法计算，不能判定 ≤ ${opts.maxFa}/h`);
+    } else if (fa.perHour > opts.maxFa) {
+      problems.push(`${g.target}/${g.camera}: 误报 ${fa.perHour}/h > ${opts.maxFa}/h`);
+    }
+  }
+  return problems;
+}
+
 export function reportMarkdown(rep, opts = {}) {
   const lines = [];
-  lines.push('# PPE 事件评估（R13-1 骨架）', '');
+  lines.push('# PPE 事件评估（独立工具）', '');
+  lines.push('- 边界：只评 PPE 事件（段级 recall/precision、弃权、告警时延、误报/小时），'
+    + '不产生动作 TP/FN，也不并入 `evaluate.mjs` 主报告；不要和主报告的准确率相加或互相替代。');
   lines.push(`- 帧数：${rep.frames}；clip：${rep.clips}；段：${rep.segments}`);
   lines.push('- 口径：段级多数状态；`unknown` 是弃权——标签要求 worn/missing 而模型给 unknown 时只记弃权，'
     + '不算 FN 也不算 FP（计入「unknown 弃权率」）。事件 recall/precision 来自 per target × camera 的'
-    + '混淆矩阵；区间为 Wilson 95%（段之间相关，近似）。');
+    + '混淆矩阵；区间为 Wilson 95%（段之间相关，近似）。`unknown` 没有 precision：弃权不计 FP，'
+    + '分母为空，TP/(TP+FP) 恒为 1，报出来会被误读成精确率。');
   lines.push('- 误报/小时按整个 clip 时长统计：未标注时段的告警也会计入 FP（保守），'
-    + '所以标注覆盖不全时该数字只会偏高，不会偏低。');
+    + '所以标注覆盖不全时该数字只会偏高，不会偏低；时长为 0 时不报率，门槛按「无法验证」失败。');
   if (rep.warnings.length) {
     lines.push('', '## 告警');
     for (const w of rep.warnings) lines.push(`- ⚠ ${w}`);
   }
   lines.push('', '## 每 target × camera', '');
-  lines.push('| target | camera | 段(n) | worn R/P | missing R/P | unknown R/P | unknown 弃权率 | 告警时延(ms) | 误报/小时 | n |');
+  lines.push('| target | camera | 段(n) | worn R/P | missing R/P | unknown R/— | unknown 弃权率 | 告警时延(ms) | 误报/小时 | 告警数 |');
   lines.push('|---|---|---:|---|---|---|---|---|---|---:|');
   for (const g of rep.groups) {
     const rp = (c) => {
@@ -664,7 +742,7 @@ export function reportMarkdown(rep, opts = {}) {
     };
     lines.push(`| ${g.target} | ${g.camera} | ${g.nSegments} | ${rp('worn')} | ${rp('missing')} | ${rp('unknown')}`
       + ` | ${fmtPct(g.unknownAbstainRate)} | ${g.alertLatencyMs.median ?? '—'}`
-      + ` | ${g.alertEvents.perHour ?? '—'} | ${g.alertEvents.total} |`);
+      + ` | ${g.alertEvents.perHour ?? (g.hours > 0 ? '—' : '—（时长 0）')} | ${g.alertEvents.total} |`);
   }
   lines.push('', '### 事件计数与区间', '');
   for (const g of rep.groups) {
@@ -673,22 +751,18 @@ export function reportMarkdown(rep, opts = {}) {
     for (const c of STATES) {
       const x = g.confusion[c];
       const ci = (v) => (v == null ? '—' : `[${v[0]}, ${v[1]}]`);
+      const prec = c === 'unknown'
+        ? 'precision —（弃权不计 FP）'
+        : `precision ${fmtPct(x.precision)} ${ci(x.precisionCI)} (n=${x.nPrecision})`;
       lines.push(`- ${c}: TP ${x.tp} / FN ${x.fn} / FP ${x.fp}；recall ${fmtPct(x.recall)} ${ci(x.recallCI)} (n=${x.nRecall})`
-        + `；precision ${fmtPct(x.precision)} ${ci(x.precisionCI)} (n=${x.nPrecision})`);
+        + `；${prec}`);
     }
     lines.push(`- 告警事件：${g.alertEvents.true} 真 / ${g.alertEvents.false} 假（共 ${g.alertEvents.total}）；`
-      + `时延 n=${g.alertLatencyMs.n}，mean ${g.alertLatencyMs.mean ?? '—'}ms，median ${g.alertLatencyMs.median ?? '—'}ms`);
+      + `时延 n=${g.alertLatencyMs.n}，mean ${g.alertLatencyMs.mean ?? '—'}ms，median ${g.alertLatencyMs.median ?? '—'}ms；`
+      + `时长 ${g.hours.toFixed(4)}h（误报率分母）`);
     lines.push('');
   }
-  const problems = [];
-  for (const g of rep.groups) {
-    const recallProblem = recallGateProblem(g, opts.minRecall);
-    if (recallProblem) problems.push(`${g.target}/${g.camera}: ${recallProblem}`);
-    if (opts.maxFa != null && g.alertEvents.perHour != null
-      && g.alertEvents.perHour > opts.maxFa) {
-      problems.push(`${g.target}/${g.camera}: 误报 ${g.alertEvents.perHour}/h > ${opts.maxFa}/h`);
-    }
-  }
+  const problems = gateProblems(rep, opts);
   if (problems.length) {
     lines.push('## 未达标', '');
     for (const p of problems) lines.push(`- ✗ ${p}`);
@@ -951,6 +1025,66 @@ function selfTest() {
     }]), { minRecall: 0.5 })));
   }
 
+  console.log('[self-test 9] labels 没有 PPE 段 → 明确报错（不是 0 组静默通过）');
+  {
+    let threw = false;
+    try {
+      evaluatePpe([{
+        name: 'noseg',
+        frames: [frame(0, [V(1, 1, ppe('worn'))])],
+        labels: { camera: 'c', segments: [{ action: 'operating', start: 0, end: 0 }] },
+      }]);
+    } catch (e) { threw = /action:"ppe"/.test(e.message); }
+    check('labels 无 action:"ppe" → 报错', threw);
+
+    let threwUnknown = false;
+    try {
+      evaluatePpe([{
+        name: 'badtarget',
+        frames: [frame(0, [V(1, 1, ppe('worn'))])],
+        labels: { camera: 'c', segments: [{ action: 'ppe', target: 'hat', expect: 'worn', start: 0, end: 0 }] },
+      }]);
+    } catch (e) { threwUnknown = /全部被跳过/.test(e.message); }
+    check('ppe 段 target/expect 全部未知 → 报错', threwUnknown);
+  }
+
+  console.log('[self-test 10] unknown precision / 时长 0 的误报门槛');
+  {
+    const rep = evaluatePpe([{
+      name: 'syn10',
+      frames: [frame(0, [V(1, 1, ppe('unknown'))]), frame(1000, [V(1, 1, ppe('unknown'))])],
+      labels: { camera: 'x', segments: [
+        { action: 'ppe', target: 'helmet', expect: 'unknown', track: 1, start: 0, end: 1000 },
+      ] },
+    }]);
+    const g = rep.groups[0];
+    check('unknown precision = null（不报 100%）',
+      g.confusion.unknown.precision === null && g.confusion.unknown.recall === 1,
+      JSON.stringify(g.confusion.unknown));
+
+    // 单帧 clip：0 时长 + 一个假告警。误报率没有分母，门槛不能因此静默通过。
+    const oneFrame = evaluatePpe([{
+      name: 'z',
+      frames: [frame(0, [V(1, 1, ppe('missing', 'alert', 3000))])],
+      labels: { camera: 'c', segments: [
+        { action: 'ppe', target: 'helmet', expect: 'worn', track: 1, start: 0, end: 0 },
+      ] },
+    }]);
+    check('时长为 0 时误报/小时为 null', oneFrame.groups[0].alertEvents.perHour === null);
+    check('--max-ppe-fa-per-hour 在时长 0 时判未达标（不静默通过）',
+      gateProblems(oneFrame, { maxFa: 0 }).some((p) => /无法计算/.test(p)));
+    check('报告写出未达标', /未达标/.test(reportMarkdown(oneFrame, { maxFa: 0 })));
+  }
+
+  console.log('[self-test 11] --dir 同 base 去重（优先 .jsonl）');
+  {
+    const { files, dropped } = pickFrameFiles(['a.frames.json', 'a.jsonl', 'b.jsonl', 'a.labels.json']);
+    check('同 base 只留 .jsonl', files.size === 2 && files.get('a') === 'a.jsonl',
+      JSON.stringify([...files]));
+    check('被跳过的别名有记录', dropped.length === 1 && dropped[0] === 'a.frames.json',
+      JSON.stringify(dropped));
+  }
+
   console.log(`\nself-test：${pass} 通过，${fail} 失败`);
   return fail ? 1 : 0;
 }
@@ -961,8 +1095,11 @@ async function main(argv) {
   if (opts.selfTest) return selfTest();
 
   let clips;
+  let fileWarnings = [];
   if (opts.dir) {
-    clips = await clipsFromDir(opts.dir);
+    const fromDir = await clipsFromDir(opts.dir);
+    clips = fromDir.clips;
+    fileWarnings = fromDir.warnings;
     if (!clips.length) throw new Error(`${opts.dir} 下没有 *.frames.json / *.jsonl`);
   } else {
     if (!opts.input || !opts.labels) throw new Error(`需要 --input 与 --labels\n\n${USAGE}`);
@@ -976,7 +1113,9 @@ async function main(argv) {
     const before = clips.length;
     clips = clips.filter((c) => {
       if (c.labels) return true;
-      console.warn(`[warn] 跳过 ${c.name}：没有同名 labels 文件（不能静默算 0）`);
+      const msg = `跳过 ${c.name}：没有同名 labels 文件（不能静默算 0）`;
+      fileWarnings.push(msg);
+      console.warn(`[warn] ${msg}`);
       return false;
     });
     if (!clips.length) throw new Error(`--dir 下的 ${before} 个帧文件都没有 labels，无法评估`);
@@ -986,7 +1125,9 @@ async function main(argv) {
     ));
     for (const c of clips) {
       if (!withPpe.includes(c)) {
-        console.warn(`[warn] 跳过 ${c.name}：没有带 ppe 的 verdicts[]（旧导出或未开物体检测）`);
+        const msg = `跳过 ${c.name}：没有带 ppe 的 verdicts[]（旧导出或未开物体检测）`;
+        fileWarnings.push(msg);
+        console.warn(`[warn] ${msg}`);
       }
     }
     clips = withPpe;
@@ -998,6 +1139,7 @@ async function main(argv) {
   }
 
   const rep = evaluatePpe(clips, opts);
+  if (fileWarnings.length) rep.warnings.unshift(...fileWarnings);
   const md = reportMarkdown(rep, opts);
   if (opts.report) {
     await writeFile(opts.report, md, 'utf8');
@@ -1007,12 +1149,7 @@ async function main(argv) {
   if (opts.json) console.log(JSON.stringify(rep, null, 2));
   else if (!opts.quiet && !opts.report) console.log(md);
 
-  let bad = false;
-  for (const g of rep.groups) {
-    if (recallGateProblem(g, opts.minRecall)) bad = true;
-    if (opts.maxFa != null && g.alertEvents.perHour != null && g.alertEvents.perHour > opts.maxFa) bad = true;
-  }
-  return bad ? 2 : 0;
+  return gateProblems(rep, opts).length ? 2 : 0;
 }
 
 const isMain = process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;

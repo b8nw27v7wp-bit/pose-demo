@@ -2099,6 +2099,64 @@ replay 的对照）；UI 视觉与交互；PPE/头部/手部关键点的精度�
 | 依赖 | input / replay 独立；metrics→replay；fit→metrics/replay；gates→metrics；report→gates/metrics/replay；evaluate→全部 |
 | 未做 | metrics 1072 行不再细拆；独立评估器逐项走读；未单独 commit |
 
+
+## 21. 独立评估器走读记录（2026-12-01）
+
+> 对应 PLAN §20「评估器代码审查计划」的 A–H 维度（该计划在本分支基线之后补写，
+> 合并时按 §20 的计划正文 + 本节的审查结论归并）。范围限定为**独立评估器**：
+> `web/test/ppe-eval.mjs`、`headpose-eval.mjs`、`handkp-eval.mjs` + `handkp-metrics.mjs`，
+> 以及共用的 `frame-io.mjs`。`mot17-eval.mjs` 与主评估器 `evaluate.mjs` 不在本轮。
+> 结论并入本节，不另建报告文件。方法：按检查单读代码 + 合成 fixture 复现，测试只作证据。
+
+### 21.1 已修（P1）
+
+| # | 位置 | 问题 | 处理 |
+|---|---|---|---|
+| E-1 | `ppe-eval.evaluatePpe` | 帧里有 `verdicts[].ppe`、但 labels 一段 `action:"ppe"` 都没有时，返回 0 组/0 段并 exit 0——把「拿错 labels / action 拼错」显示成「PPE 全部正确」 | 明确报错并退出码 1；与「没有 verdicts/ppe」同一口径 |
+| E-2 | `ppe-eval.clipsFromDir` | 同一素材的 `a.jsonl` 与 `a.frames.json` 会被当成两个 clip，同一份 labels 评两遍，段数/n 翻倍 | 按 base 去重，优先 `.jsonl`；报告列出被跳过的别名 |
+| E-3 | `ppe-eval` 门槛 | `--max-ppe-fa-per-hour` 在 clip 时长为 0 时 `perHour=null`，门槛直接跳过；单帧片段 + 假告警也能 exit 0 | 新增 `gateProblems()`：时长 0 时按「无法验证」判未达标；报告与退出码共用同一函数 |
+| E-4 | `handkp-eval.main` | 输入一帧手都没有时输出全 0 报告并 exit 0 | `reportProblems()` 明确报错（检查手部模型开关/素材） |
+| E-5 | `handkp-eval.main` | 给了 `--gt` 但一只都没匹配时 PCK/MPJPE 全是 `NaN→—`，exit 0 | 明确报错（检查时间基/`--tol-ms`/侧别/`--side-any`），不当成 0 精度 |
+
+### 21.2 已修（P2 / 报告真实性）
+
+| # | 位置 | 问题 | 处理 |
+|---|---|---|---|
+| E-6 | `ppe-eval` 汇总 | `unknown` 的 precision 恒为 1（弃权不计 FP，分母为空），报表却按 R/P 展示 | `unknown.precision=null`；报告写「precision —（弃权不计 FP）」并解释原因 |
+| E-7 | `headpose-eval` | profile 关闭头部朝向时 `head.disabled=true`、角度全 null，全部算弃权却没有任何说明 | 新增 disabled 帧计数与告警（全帧/部分帧两种文案） |
+| E-8 | `headpose-eval` | 分档写 `any` 但给了 `yawDeg` 等真值时，MAE 被静默丢掉 | MAE 只看「真值 + 本帧角度」，与分档期望解耦 |
+| E-9 | `handkp-eval` 报告 | 有 `--gt` 时标题仍写「无真值代理」、开头仍说「没有关键点真值」，与后面的 PCK/MPJPE 矛盾 | 有 GT 时标题改「含 GT」，说明 PCK/MPJPE 按 GT、代理指标仍不是准确率 |
+| E-10 | `handkp-eval` 报告 | 掌骨子集的「段数」误用全骨的 `allRuns` | 改用 `palmRuns`（当前两者相同，避免以后分叉） |
+| E-11 | `handkp-eval` | 显式 `--time video` 遇到 `video_time` 回绕时不提示，多圈会被拼成一条序列 | 报告中明确告警，建议 `auto`/`ts` |
+| E-12 | 三个报告 | 标题未写「独立工具/不并入主报告」边界，易被当成主报告准确率 | 三个 Markdown 报告头都加边界说明 |
+| E-13 | `ppe-eval` 报告 | 末列 `n` 实际是告警事件数，与段数混淆；`--dir` 文件顺序随文件系统变化；被跳过的文件只打在控制台、不写进报告 | 列名改「告警数」；文件排序固定；跳过原因写入报告 warnings |
+| E-14 | `frame-io.loadFrames` | 只认 `ts`：只有 `video_time` 的帧（手写 fixture/后处理导出）被静默丢掉，最终变成 0 帧 | `ts`/`video_time`/`verdicts`/`hands` 任一存在即视为帧记录；单行 JSON 与 JSONL 同口径 |
+| E-15 | `headpose-eval.evaluateHead` | 负 `rollTolDeg` 只在 CLI 校验，函数路径会把 0° 全判成 left/right | 函数入口同样抛错 |
+| E-16 | `handkp-eval` 多人 | 录制中途开/关多人时，没有 `verdicts[].hands` 的帧的整帧 hands 被静默跳过 | 报告告警，`coverage.mixedExport` 可见 |
+| E-17 | `ppe-eval` 报告 | 误报/小时没有显示分母（时长），无法复核数字 | 明细行加「时长 Xh（误报率分母）」 |
+
+### 21.3 未修（P2，需拍板或需实拍数据）
+
+| # | 位置 | 观察 | 为什么不现在改 |
+|---|---|---|---|
+| N-1 | `handkp-metrics.percentile` | 用 `floor(q*(n-1))`；主评估器 `evaluate.mjs` 的 `quantile` 用 `round`。小样本时 P90 会偏低 | 会改动 `docs/signals.md` 已记录的实测 P90；无原始素材复跑，先记录口径差异 |
+| N-2 | `ppe-eval.unknownAbstainRate` | 分子含「标签就是 unknown 且模型 unknown」的 TP，弃权率在 unknown 标注多的数据集上偏高 | 是「保持旧口径」的有意实现；需与 PPE 标注协议一起定 |
+| N-3 | `handkp-metrics.matchGT` | `--side-any` 下两只 GT 手可能匹配到同一条预测，PCK/MPJPE 重复计 | 默认同侧时不会发生；需真值数据验证后再加一对一分配 |
+| N-4 | `handkp-metrics.frameTimeMs` | 显式时间基缺值时会在 `ts`/`video_time`/`t` 之间回退，混用不同起点的时间轴 | 生产导出同时有 `ts`/`video_time`；加了严格模式会改变现有 hand-bench 兼容性 |
+| N-5 | `ppe-eval` | `--dir` 不支持 `--recursive`，也不认主评估器的裸 `.json` | 文档未承诺；先记录，等 PPE 实拍数据目录结构确定 |
+| N-6 | `mot17-eval.mjs` | 本轮未走读 | 按计划属于独立评估器，但用户本轮点名 PPE/头部/手部；留待下一批 |
+
+### 21.4 验证与文档
+
+- 自测：`ppe-eval` 25→**33**、`headpose-eval` 14→**18**、`handkp-eval` 18→**27**；
+  `npm test` 合计 1492→**1513**（本分支基线）。新增用例覆盖 E-1~E-17 的失败路径。
+- `npm test` 全绿；worktree 首次运行需把 gitignore 的 `web/vendor/` 从主工作区复制进来
+  （`vision_bundle.mjs`/`ort`/`wasm` 不在 git 里），否则 `multi-test` 起会 `ERR_MODULE_NOT_FOUND`。
+- 文档：README 验证清单与计数、`docs/eval.md`（head/hand 口径）、`docs/ppe-training.md` §10 已同步。
+- **没有变化的事实**：三者仍没有实拍精度数字；本轮只修「静默绿灯/重复计数/报告口径」，
+  不改任何阈值与模型。
+
+
 ---
 
-*文档维护：每完成一个阶段，更新本文件对应阶段的状态与实测数据，不另建文档。§13 的状态列随 R0~R10 推进更新；§16/§17 的 R12/R13 与 R11 状态随两线推进更新；§20 的审查发现修复后并入 §19，不保留临时审核报告。*
+*文档维护：每完成一个阶段，更新本文件对应阶段的状态与实测数据，不另建文档。§13 的状态列随 R0~R10 推进更新；§16/§17 的 R12/R13 与 R11 状态随两线推进更新；§20 的审查发现修复后并入 §19，不保留临时审核报告；§21 的独立评估器走读结论并入本节，不在 §19 重复。*
