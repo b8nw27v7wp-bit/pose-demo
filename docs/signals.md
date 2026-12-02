@@ -189,7 +189,8 @@
 > **同集调参**的结果；Hold 修正为「真值帧间隔超过 maxGap 也重置」后重新校准了 maxGap。
 > 当前代码+参数在 563 帧复核导出上：operating TP5/FN1/FP3（段级 R 0.833 / P 0.625）。
 > 2026-11-20 起 `npm run accuracy` 用 `pilot-panel`（panel-only）+ 290 帧 5fps 导出 +
-> 8 段硬负例：operating 3/3/3（R .5 / P .5），near 4/2/3；n<20，页面只显示「样本不足」。
+> 8 段硬负例：2026-12-01 复跑 operating 3/3/3（R .5 / P .5），near 3/3/1（R .5 / P .75）；
+> n<20，页面只显示「样本不足」。
 > 两组数字来自不同导出/fps，不可混用。
 > 样本很少、没有留出集，换机位必须重标重校；不要把它当全局默认。
 
@@ -731,6 +732,7 @@ yaw/pitch 是投影近似、未用实拍真值校准，只适合方向和量级�
 | `leg_vertical_pick` | **单腿**竖直延伸：两侧都可见时取可见性更高的一条（背身时远侧腿常被挡住）。缺字段的手搓信号退回 `leg_vertical` | `< 0.8`（髋明显下沉） |
 | `uprightness` | 躯干与竖直方向的 cos | `> 0.2`（排除躺卧/躯干水平） |
 | `hip_knee_drop` | 髋-膝高度差 / 躯干长；**正 = 髋在膝下方（蹲）**，负 = 髋在膝上方 | `> -0.8`（排除单膝跪地/弓步） |
+| `legs_trusted` | 腿几何是否可信：`knee_above_hip_pick`（膝在髋上方多少躯干长，看 pick 那条腿）≤ `signals.legs.kneeAboveHipMax` | 必须为 true（false 时蹲下/站/坐都弃权） |
 
 **为什么是 `leg_vertical < 0.8` 而不是「>0.8」**：`leg_vertical` 是踝-髋竖直距离 / 躯干长。
 站立约 1.3~1.8，坐在椅子上约 0.9~1.0（≈小腿长），深蹲/半蹲时髋明显下沉。
@@ -747,6 +749,25 @@ yaw/pitch 是投影近似、未用实拍真值校准，只适合方向和量级�
 `knee_pick`、`hip_knee_drop` 也逐侧退回（2D/3D 各自选可见的一侧）。
 所以「一条腿被挡、另一条腿可见」的背身工人仍能判蹲下；两条腿都不可见才弃权。
 `leg_vertical_pick_side` 导出实际用了哪条腿，便于排障。
+
+**腿证据可信度（2026-11-26，蹲下误报修复）**：背身 + 下半身被设备挡住或出画时，
+Pose 会把腿「折进躯干」——膝盖落到髋上方 0.33~0.58 个躯干长、脚踝悬在腰线附近，
+2D 膝角看着弯、腿竖直比看着小，3D world 也用同一批坏点拟合出一致的「蹲姿」，
+于是骨架被画成一副折腿的蹲姿、姿态判成蹲下。真人站立/半蹲/深蹲的膝都在髋下方
+（实测真蹲 `knee_above_hip_pick` −0.39~0，同一机位伪骨架 0.33~0.58），所以信号层加一道
+几何门：`knee_above_hip_pick > signals.legs.kneeAboveHipMax`（默认 0.3）→ `legs_trusted=false`，
+这时 `legs_visible` 也为 false（腿证据按不可用处理）：
+
+- 蹲下/站/坐都不吃这份腿信号，姿态退回上半身推断（正常输出「上半身直立/前倾」）；
+- 界面不画这条腿的骨架（`drawSkeleton` 的 `legs:false`），否则画出来仍像判出了蹲下。
+
+实测（`runs/b787-jar-demo-2026-11-26-r2` 的本机导出，`evaluate.mjs` 回放）：
+修复前 316.16–316.89s 判出 9 帧 `crouch`（`knee_above_hip_pick` 0.33~0.58、直立度 0.89~0.95），
+修复后 0 帧、同一段归 `upper_upright`；`transformer-crouch-seg2.jsonl` 的真蹲 17 帧不变
+（`knee_above_hip_pick` −0.39~−0.005、直立度 0.58~0.73）。低机位可能让真蹲的膝投影到髋上方，
+换机位要按 `signals.legs.kneeAboveHipMax` 重标；同理，坐得很矮（膝高于髋 0.3 个躯干长以上）
+的坐姿也会被按「腿证据不可信」弃权——这类姿势本来就与蹲分不开（已知歧义）。
+回放命令见本节末尾与 README 验证清单。
 
 `hip_knee_drop` 是 2026-11-26 新增的诊断信号，同时导出 2D/3D（`hip_knee_drop_2d/_3d`）：
 3D 用世界坐标在重力轴上的投影（背身时 2D 投影更容易骗人），2D 用
@@ -775,6 +796,18 @@ node web/test/evaluate.mjs --input eval-data/incoming/transformer-crouch-seg2.js
 `hip_knee_drop` 中位 0.02（p10 −0.22、p90 0.26），与蹲下的物理量级一致。
 浏览器 30fps 实播与 5fps 导出回放的滤波时间基不同，帧数/数值会有差异；引用时以这条回放命令为准。
 **没有背身蹲姿的人工段级真值**（该素材背身帧只有 2 帧），阈值仍需按甲方机位重标。
+
+腿证据可信度（`knee_above_hip_pick` / `legs_trusted`）的回归用另一份本机导出
+（`runs/` 不进 git，这里只记命令与数字）：
+
+```bash
+node web/test/evaluate.mjs --input runs/b787-jar-demo-2026-11-26-r2/b787-jar.frames.jsonl --timeline
+```
+
+修复前：判出 **9 帧** `crouch`——把「工人背身站在面板前、下半身被设备挡住」的
+316.16–316.89s 判成蹲下；修复后同一回放 `crouch` 0 帧，这些帧归 `upper_upright`，
+`legs_trusted=false`（`knee_above_hip_pick` 0.33~0.58，直立度 0.89~0.95）。
+`transformer-crouch-seg2.jsonl` 的 17 帧真蹲不变（见上）。
 
 ## 三·九、判定不可靠的原因（误差识别）
 
@@ -818,6 +851,7 @@ node web/test/evaluate.mjs --input eval-data/incoming/transformer-crouch-seg2.js
 | `leg_vertical` 站立 | > 0.8 | 踝明显在髋下方 | `actions.posture.stand.legVerticalGt` |
 | `leg_vertical_pick` 蹲下 | < 0.8 | 深蹲/半蹲时髋明显下沉（0~0.7）；坐椅约 0.9~1.0、站立 1.3+ | 与坐的分界；低凳坐着是已知歧义 |
 | `hip_knee_drop` 蹲下 | > -0.8 | 髋比膝高出太多是单膝跪地/弓步，不是蹲下；3D 优先 | `actions.posture.crouch.hipKneeDropGt` |
+| `knee_above_hip_pick` 腿证据可信 | ≤ 0.3 | 膝在髋上方超过 0.3 个躯干长多半是「腿被折进躯干」的伪骨架（实测伪 0.33~0.58、真蹲 ≤0）；超限时 `legs_trusted=false`，蹲下/站/坐弃权且不画腿 | `signals.legs.kneeAboveHipMax` |
 | `leg_vertical` 躺卧（已下线） | < 0.8 且 `uprightness` < 0.45 | 两个条件必须同时满足 | — |
 | 骨骼长度偏离 | > 20% 判不可靠 | 模型估计值的正常波动约 5~10%；20% 已明显是漂移 | `signals.world.boneCheck.tolerance` |
 | 骨骼样本数 | ≥ 10 帧才启用 | 太少的中位数本身不可信 | `signals.world.boneCheck.minSamples` |
@@ -843,7 +877,8 @@ node web/test/evaluate.mjs --input eval-data/incoming/transformer-crouch-seg2.js
 优先级高的更「具体」也更「危险」，误判代价更小。
 
 「坐」要求 `leg_vertical < 1.05`，且膝角落在 55°~135°；站要求膝角 > 150° 且腿竖直比 > 0.8；
-蹲下的判据见 §三·八·八。下半身不可见时三者都无法成立，姿态输出 `null` —— 这是信息不足，不是识别失败。
+蹲下的判据见 §三·八·八。下半身不可见或腿证据不可信（`legs_trusted=false`）时三者都无法成立，
+姿态输出 `null` 或上半身推断 —— 这是信息不足，不是识别失败。
 蹲下的优先级高于坐：坐与蹲的膝角/直立度量级相同，只能靠腿竖直比分；反过来蹲会被「坐」吃掉。
 代价是坐在椅子上（腿竖直比同样 >0.8）可能被判成蹲下，纯姿态无法区分。
 
@@ -1056,6 +1091,9 @@ node web/test/signal-compare.mjs --a front.frames.json --b side.frames.json --ac
   不要拿它的 yaw 当精确角度。多人时每人独立判朝向。
 - **蹲下**：需要膝/踝可见的全身构图，上半身构图下保持 `null`（信息不足，不是失败）。
   背身时 2D 膝角会被透视压扁，优先用 world 3D 膝角；缺 world 且 2D 投影恰好接近伸直时会漏判。
+  下半身被设备挡住/出画时 Pose 会把腿折进躯干（膝在髋上方），`legs_trusted=false` 把这类
+  伪骨架挡掉（§三·八·八），代价是「真蹲且膝投影到髋上方 >0.3 个躯干长」也会弃权；
+  低机位要按 `signals.legs.kneeAboveHipMax` 重标。
   「坐 vs 蹲」靠髋是否明显下沉（`leg_vertical_pick < 0.8`），低凳坐着几何上与蹲几乎相同，
   会被判成蹲下；反过来深蹲但躯干完全竖直也可能被归到坐/空。阈值必须按甲方机位重标。
 - 遮挡/出画：关键点置信度掉到 0.3 以下时该点退出计算，角度会变 NaN，

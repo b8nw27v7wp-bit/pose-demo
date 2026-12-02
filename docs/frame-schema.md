@@ -46,8 +46,13 @@
     // 髋-膝高度差 / 躯干长：正=髋在膝下方（蹲），负=髋在膝上方（站/跪）。
     // 蹲下姿态用它排除单膝跪地/弓步；3D 优先（背身时 2D 投影更容易骗人）。
     "hip_knee_drop": -0.42, "hip_knee_drop_2d": -0.42, "hip_knee_drop_3d": -0.4,
+    // 膝相对髋的高度（正 = 膝在画面里位于髋上方，单位躯干长），看 leg_vertical_pick 那条腿。
+    // 背身 + 下半身被设备挡住时 Pose 会把腿折进躯干，这个值会明显为正（实测 0.33~0.58）；
+    // 超过 signals.legs.kneeAboveHipMax（默认 0.3）→ legs_trusted=false。
+    "knee_above_hip_pick": -0.35,
+    "legs_trusted": true,           // 腿几何是否可信；false 时蹲下/站/坐弃权、界面不画腿
     "scale_world": 0.48,            // 世界躯干长（米）
-    "legs_visible": true,           // 膝角与腿竖直比是否都有值（false = 站/坐不可判）
+    "legs_visible": true,           // 膝角与腿竖直比都有值 **且腿几何可信**（false = 站/坐不可判）
     "upper_body": false,            // 肩+髋可信、腿不足：动作层据此判上半身直立/前倾
     "knee_vel": -12.4,              // 角速度（度/秒）
     "angle_source": { "knee_L": "3d", "knee_R": "3d", "elbow_L": "2d", "...": "..." },
@@ -233,7 +238,7 @@
 | `kp[][2]` | 0~1 | 置信度；< 0.3 的点不参与滤波与角度计算 |
 | `kp_head[][0..1]` | 像素 | 可选：9 个头部点（鼻/眼/耳），供 PPE 头部区域使用 |
 | `kp_head[][2]` | 0~1 | 头部点的 MediaPipe visibility；缺失时按可见处理（旧数据只有 `[x,y]`） |
-| `kp_world[][0..2]` | 米 | MediaPipe worldLandmarks：原点髋中心，**y 向下为正** |
+| `kp_world[][0..2]` | 米 | MediaPipe worldLandmarks：原点髋中心，**y 向下为正**。导出保留 3 位小数（毫米）：只存 2 位（1cm）会让骨长守卫在边界帧误判 `bone_blocked`，离线 replay 与页面判定出现 1~2 帧差异 |
 | `scale` | 像素 | 躯干长；2D 距离阈值的除数（保持像素以兼容既有数据） |
 | `scale_world` | 米 | 世界躯干长；3D 距离/比值的除数 |
 | `ts` | 毫秒 | 单调递增；同一帧内所有字段共用 |

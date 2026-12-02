@@ -9,7 +9,9 @@ export const stripBom = (s) => (s && s.charCodeAt(0) === 0xFEFF ? s.slice(1) : s
 export async function loadFrames(path) {
   const text = await readFile(path, 'utf8');
   const trimmed = stripBom(text).trim();
-  if (!trimmed) return [];
+  // 空文件不能当 0 帧返回：调用方（autolabel / headpose / ppe / signal-compare）
+  // 会把它读成「这份素材没有帧」，指标凭空变 0 或报告全绿，却没人知道文件是空的。
+  if (!trimmed) throw new Error(`${path}: 空文件`);
 
   // 整份文件先按 JSON 试一次。裸数组可能是格式化成多行的（`[\n {...},\n ...\n]`），
   // 只按行解析会一行都认不出来，静默返回空数组（signal-compare/autolabel 就白跑了）。
@@ -31,11 +33,16 @@ export async function loadFrames(path) {
     }
   }
   const frames = [];
-  for (const line of trimmed.split(/\r?\n/)) {
-    const s = line.trim();
+  const lines = trimmed.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    const s = lines[i].trim();
     if (!s) continue;
     let rec;
-    try { rec = JSON.parse(s); } catch { continue; }
+    try { rec = JSON.parse(s); } catch (e) {
+      // 静默跳过坏行等于把截断/损坏的导出当成功：后面的行要么更少、要么错位，
+      // 指标却照常出。明确报出行号，让坏文件变成可修的错误。
+      throw new Error(`${path}: 第 ${i + 1} 行不是合法 JSON（${e.message}）`);
+    }
     if (Array.isArray(rec)) frames.push(...rec);
     else if (rec && Array.isArray(rec.frames)) frames.push(...rec.frames);
     else if (rec && typeof rec.ts === 'number') frames.push(rec);

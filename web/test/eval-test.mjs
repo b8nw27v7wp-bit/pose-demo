@@ -11,13 +11,13 @@ import {
   wilson, postureConfusion, armCooccurrence, groupSummaries,
   evaluateGates, sweepVariants, diffSummary, compareSummaries, compareSegments,
   temporalStats, gestureFrames, gestureSummary, gestureSummaryIfAny,
-  fitToParams, resampleFrames, FIT_MIN_SAMPLES,
+  fitToParams, resampleFrames, estimateFps, FIT_MIN_SAMPLES,
   objectsInfo, objectModelChange, formatObject,
 } from './evaluate.mjs';
 import { DEFAULT_PARAMS, mergeParams, profileParams, profileName, paramsHash, validateParams } from '../js/params.js';
 import { SignalEngine } from '../js/signals.js';
 import { ActionEngine } from '../js/actions.js';
-import { videoTimeMonotonic } from './frame-io.mjs';
+import { videoTimeMonotonic, loadFrames as loadFramesIo } from './frame-io.mjs';
 import { ARM_ACTIONS, REP_ACTIONS, POSTURE_IDS } from '../js/actions.js';
 import { writeFile, readFile, mkdtemp, mkdir, rm } from 'node:fs/promises';
 import os from 'node:os';
@@ -277,6 +277,10 @@ console.log('\n[7] 时间线输出');
   }
   const text = toTimeline(recs, replay(recs), 10);
   check('时间线含表头', text.includes('视频秒') && text.includes('姿态'));
+  // 表头只列还在用的计数动作；蹲/俯卧撑已下线，不能再出现在标注表里。
+  check('时间线计数列只列在用动作',
+    text.split('\n')[0].includes('计数(掌/拿)') && !/蹲|俯/.test(text.split('\n')[0]),
+    text.split('\n')[0]);
   check('时间线行数受 --every 控制', text.split('\n').length === 5, `lines=${text.split('\n').length}`);
   check('时间线含判定结果', /stand|—/.test(text));
 }
@@ -634,6 +638,46 @@ console.log('\n[13] 失败区间');
     && s2.fail.falseAlarms.includes('stand'));
   check('误报区间落在标注窗口内', s2.fail.sec[0] >= 1.9 && s2.fail.sec[1] <= 4.2,
     `sec=${JSON.stringify(s2.fail.sec)}`);
+
+  // 放油取样：失败证据必须给出它真正依赖的信号（抬臂角/腕距/膝角），
+  // 不能因为没有 SIGNALS_FOR 条目就回退到 uprightness/knee。
+  const dsRow = (ts) => ({
+    ts,
+    empty: false,
+    sig: { armPose: { elev_L: 150, elev_R: 148, hands_close: 0.4 }, knee_pick: 70, uprightness: 0.5 },
+    act: { postureId: null, flags: { drainSample: true }, reps: { grasp: 0, clap: 0 } },
+  });
+  const ds = evaluateClip([{ ts: 0 }, { ts: 500 }], {
+    segments: [{ action: '!drainSample', start: 0, end: 500 }],
+  }, [dsRow(0), dsRow(500)]);
+  const dsSeg = ds.segments[0];
+  check('drainSample 失败证据含抬臂角/腕距/膝角', dsSeg.pass === false
+    && dsSeg.fail.signals?.elev_L?.min === 150
+    && dsSeg.fail.signals?.hands_close?.min === 0.4
+    && dsSeg.fail.signals?.knee?.min === 70,
+  JSON.stringify(dsSeg.fail?.signals));
+
+  // headpose-eval / ppe-eval 与主 labels 共用文件：主评估器必须跳过这两类，
+  // 不能把它们报成「未知动作名」并让 exit code 变成 2。
+  const mixed = evaluateClip(recs, {
+    segments: [
+      { action: 'head', start: 0, end: 1000, yaw: 'left' },
+      { action: 'ppe', start: 0, end: 1000, target: 'helmet', expect: 'worn' },
+      { action: 'stand', start: 0, end: 1000 },
+    ],
+  }, tl);
+  check('共用 labels 的 head/ppe 段被主评估器跳过',
+    mixed.segments.length === 1 && mixed.segments[0].action === 'stand' && mixed.segments[0].pass === true,
+    JSON.stringify(mixed.segments.map((s) => ({ type: s.type, action: s.action, pass: s.pass }))));
+
+  // 分位拟合同样不能把辅助段算进去：head/…、ppe/… 桶会污染阈值表。
+  const auxFit = fitThresholds(
+    [{ segments: [{ action: 'head', start: 0, end: 1000 }, { action: 'stand', start: 0, end: 1000 }] }],
+    [tl], [recs],
+  );
+  check('辅助段不进入分位桶',
+    !Object.keys(auxFit).some((k) => /^(head|ppe)\//.test(k)) && Object.keys(auxFit).some((k) => k.startsWith('stand/')),
+    Object.keys(auxFit).filter((k) => /^(head|ppe)\//.test(k)).join(',') || 'ok');
 }
 
 // —— 14. 自动标注草稿 ——
@@ -924,6 +968,24 @@ console.log('\n[20] 分组与门槛');
     { baseline: base, maxDrop: 0.05 },
   );
   check('下降未超过 maxDrop 时通过', bOk.passed === true);
+
+  // 空分组（有素材、但没有可评估的动作段）不渲染空表，只保留有数字的分组。
+  const gmd = toMarkdown({
+    clips: [], summary: summarize([cSide]), totalFrames: 60,
+    groups: {
+      camera: {
+        key: 'camera',
+        groups: [
+          { name: 'empty-cam', clips: 1, summary: [] },
+          { name: 'front', clips: 1, summary: summarize([cFront]) },
+        ],
+        degradation: [],
+      },
+      subject: { key: 'subject', groups: [], degradation: [] },
+    },
+  });
+  check('空分组不渲染空表', !gmd.includes('### empty-cam') && gmd.includes('### front'),
+    gmd.includes('### empty-cam') ? 'empty-cam 仍在' : 'ok');
 }
 
 // —— 21. 灵敏度扫描与 A/B 对比（纯函数） ——
@@ -1455,6 +1517,19 @@ console.log('\n[28] R4 拟合工具');
   const thin = fitToParams({ 'stand/knee': { n: FIT_MIN_SAMPLES - 1, p5: 160, p95: 175 } });
   check('样本不足不采用', !thin.params.actions && thin.warnings.length === 0,
     `params=${JSON.stringify(thin.params)}`);
+  // 有足够分位、但动作不在 v1 映射里（试点只有 operating/near_equipment）：
+  // --fit-out 会写出空 profile，必须明确告警，不能静默「拟合成功」。
+  const unmapped = fitToParams({ 'operating/reach_L': { n: 30, p5: 0.2, p50: 0.6, p95: 1.2 } });
+  check('有分位但无可翻译阈值 → 空 params 且告警',
+    !Object.keys(unmapped.params).length && unmapped.warnings.some((w) => /没有可自动转换/.test(w)),
+    JSON.stringify(unmapped.warnings));
+  const emptyFitMd = toMarkdown({
+    clips: [], summary: [], totalFrames: 0,
+    fitProfile: { params: {}, warnings: ['没有可自动转换的阈值：测试原因'] },
+  });
+  check('空拟合报告把具体原因写进报告',
+    emptyFitMd.includes('没有可自动转换的阈值：测试原因'),
+    emptyFitMd.slice(-200));
 
   const bad = fitToParams({
     'clap_baseline/hands_close': { n: 20, p5: 0.9, p95: 0.3 },
@@ -1478,6 +1553,10 @@ console.log('\n[28] R4 拟合工具');
     `n=${rs.length}`);
   check('重采样保留 meta', rs.meta?.model === 'lite');
   check('目标帧率高于源帧率时不丢帧', resampleFrames(recs, 60).length === 10);
+  check('estimateFps：10fps 合成帧', estimateFps(recs) === 10, `got=${estimateFps(recs)}`);
+  check('estimateFps：video_time 时间基', estimateFps(recs.map((r, i) => ({ ...r, video_time: i * 0.1 }))) === 10,
+    `got=${estimateFps(recs.map((r, i) => ({ ...r, video_time: i * 0.1 })))}`);
+  check('estimateFps：不足两帧返回 null', estimateFps([{ ts: 0 }]) === null);
   const vrecs = recs.map((r, i) => ({ ...r, video_time: i * 0.1 }));
   check('video_time 时间基同样抽帧', resampleFrames(vrecs, 5).length === 5);
   const center = resampleFrames([{ ts: 0 }, { ts: 50 }, { ts: 200 }], 5);
@@ -1567,6 +1646,17 @@ console.log('\n[28] R4 拟合工具');
       && Array.isArray(rrep.resample?.deltas),
       JSON.stringify(rrep.resample && {
         before: rrep.resample.framesBefore, after: rrep.resample.framesAfter, n: rrep.resample.deltas.length,
+      }));
+    // 素材是 10fps；目标 15fps 不能补帧，必须报「帧数不变 + 源帧率告警」。
+    const rHi = JSON.parse(runCli('--dir', dir, '--resample', '15', '--json').out);
+    check('--resample 目标高于源帧率：帧数不变并告警',
+      rHi.resample?.framesAfter === rHi.resample?.framesBefore
+      && (rHi.resample?.warnings || []).some((w) => /高于源帧率/.test(w)),
+      JSON.stringify({
+        before: rHi.resample?.framesBefore,
+        after: rHi.resample?.framesAfter,
+        sources: rHi.resample?.sources,
+        warnings: rHi.resample?.warnings,
       }));
   } finally {
     await rm(dir, { recursive: true, force: true }).catch(() => {});
@@ -2067,6 +2157,314 @@ console.log('\n[31] 审核 P0 回归');
   const labelsStr = armErr({ operating: { equipmentLabels: 'panel' } });
   check('equipmentLabels 写成字符串 → 加载即报错',
     /equipmentLabels/.test(labelsStr), labelsStr || '未抛错');
+}
+
+// —— 32. 输入矩阵与标注错误（2026-12-01 评估器审查） -----------------------
+// 文档承诺：{frames} / 裸数组 / {records} / 单条帧；BOM、CRLF；读不出来必须报错，
+// 不能当成 0 样本。标注起点晚于终点是标注错误，不能甩锅给模型。
+console.log('\n[32] 输入矩阵与标注错误');
+{
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'evalin-'));
+  try {
+    const f0 = frame(0, STAND);
+    const f1 = frame(100, STAND);
+    const cases = [
+      ['bare.json', JSON.stringify([f0, f1]), 2],
+      ['records.json', JSON.stringify({ records: [f0, f1] }), 2],
+      ['single.json', JSON.stringify(f0), 1],
+      ['crlf.jsonl', `${JSON.stringify(f0)}\r\n${JSON.stringify(f1)}\r\n`, 2],
+      ['bom.json', `﻿${JSON.stringify({ frames: [f0, f1] })}`, 2],
+    ];
+    for (const [name, body, want] of cases) {
+      const p = path.join(dir, name);
+      await writeFile(p, body, 'utf8');
+      const got = await loadFrames(p);
+      check(`输入格式：${name} → ${want} 帧`, got.length === want, `n=${got.length}`);
+    }
+    const bad = path.join(dir, 'bad.jsonl');
+    await writeFile(bad, `${JSON.stringify(f0)}\n{"ts":`, 'utf8');
+    let badErr = null;
+    try { await loadFrames(bad); } catch (e) { badErr = e; }
+    check('截断的 JSONL 明确报错（不当 0 样本）', !!badErr, badErr?.message || '未抛错');
+
+    const empty = path.join(dir, 'empty.jsonl');
+    await writeFile(empty, '', 'utf8');
+    let emptyErr = null;
+    try { await loadFrames(empty); } catch (e) { emptyErr = e; }
+    check('空文件明确报错', /空文件/.test(emptyErr?.message || ''), emptyErr?.message || '未抛错');
+
+    // 标注起点晚于终点：三种时间写法都要报错，而不是变成一段永远不命中的 FN。
+    const frames = [frame(0, STAND), frame(100, STAND), frame(200, STAND)];
+    const tl = replay(frames);
+    for (const seg of [
+      { action: 'stand', startSec: 0.2, endSec: 0.1 },
+      { action: 'stand', start: 200, end: 100 },
+      { action: 'stand', startFrame: 2, endFrame: 1 },
+    ]) {
+      let err = null;
+      try { evaluateClip(frames, { segments: [seg] }, tl); } catch (e) { err = e; }
+      check(`起点晚于终点报错：${JSON.stringify(seg)}`, /起点晚于终点/.test(err?.message || ''),
+        err?.message || '未抛错');
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+// —— 33. 空数据、空基线与手势门槛：不允许静默绿灯 --------------------------
+console.log('\n[33] 空数据 / 空基线 / 手势门槛');
+{
+  const gEmpty = evaluateGates([{ action: 'stand', recall: 1, precision: 1 }], {
+    baseline: { summary: [] },
+  });
+  check('空 baseline 判失败（不是没下降）', gEmpty.passed === false
+    && gEmpty.violations.some((v) => v.kind === 'baseline_empty'),
+    JSON.stringify(gEmpty.violations));
+
+  const fakeGesture = {
+    shapes: [{ shape: 'fist', recall: null, precision: 0.5, abstainRate: null }],
+    segments: 0,
+  };
+  const gNoPos = evaluateGates([], { gestureRows: fakeGesture, minGestureRecall: 0.8 });
+  check('只有 none 段手势误报、没有手势段 → 门槛报缺少数据', gNoPos.passed === false
+    && gNoPos.violations.some((v) => v.kind === 'missing'),
+    JSON.stringify(gNoPos.violations));
+  const gPos = evaluateGates([], {
+    gestureRows: { shapes: [{ shape: 'fist', recall: 0.9, precision: 1, abstainRate: 0.1 }], segments: 2 },
+    minGestureRecall: 0.8,
+  });
+  check('有手势段且达标 → 门槛通过', gPos.passed === true, JSON.stringify(gPos.violations));
+
+  const { execFileSync } = await import('node:child_process');
+  const cli = path.join(process.cwd(), 'web/test/evaluate.mjs');
+  const run = (...argv) => {
+    try {
+      return { code: 0, out: execFileSync(process.execPath, [cli, ...argv],
+        { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }), err: '' };
+    } catch (e) {
+      return { code: e.status, out: e.stdout || '', err: e.stderr || '' };
+    }
+  };
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'evalempty-'));
+  try {
+    const labels = path.join(dir, 'e.labels.json');
+    await writeFile(labels, JSON.stringify({
+      name: 'e', segments: [{ action: 'stand', start: 0, end: 100 }],
+    }), 'utf8');
+    // 空导出（有 labels、0 帧）：必须报数据错误，而不是每段 FN。
+    const zeroFrames = path.join(dir, 'e.frames.json');
+    await writeFile(zeroFrames, JSON.stringify({ frames: [] }), 'utf8');
+    const r0 = run('--dir', dir, '--json');
+    check('有 labels 但 0 帧 → 报错（不当漏判）', r0.code === 1 && /0 帧/.test(r0.err),
+      `code=${r0.code} err=${r0.err.split('\n')[0]}`);
+
+    // 只有 head 辅助段：主评估器没有可评分的动作段，门槛不能空跑成绿。
+    await writeFile(path.join(dir, 'h.frames.json'), JSON.stringify({ frames: [frame(0, STAND)] }), 'utf8');
+    await writeFile(path.join(dir, 'h.labels.json'), JSON.stringify({
+      name: 'h', segments: [{ action: 'head', start: 0, end: 100, yaw: 'front' }],
+    }), 'utf8');
+    // 先移除 0 帧的文件，避免上一个用例的错误抢先命中。
+    await rm(zeroFrames, { force: true }).catch(() => {});
+    await rm(labels, { force: true }).catch(() => {});
+    const r1 = run('--dir', dir, '--min-recall', '0.9', '--json');
+    check('只有 head 段 → 没有可评估动作段，门槛报错', r1.code === 1 && /没有可评估的标注段/.test(r1.err),
+      `code=${r1.code} err=${r1.err.split('\n')[0]}`);
+
+    // 一份 labels 都没有：同样不是「0 段素材评估通过」。
+    const bare = await mkdtemp(path.join(os.tmpdir(), 'evalbare-'));
+    try {
+      await writeFile(path.join(bare, 'x.frames.json'), JSON.stringify({ frames: [frame(0, STAND)] }), 'utf8');
+      const r2 = run('--dir', bare, '--json');
+      check('只有帧没有 labels → 报错（不当 0 样本）', r2.code === 1 && /没有可评估的标注段/.test(r2.err),
+        `code=${r2.code} err=${r2.err.split('\n')[0]}`);
+    } finally {
+      await rm(bare, { recursive: true, force: true }).catch(() => {});
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+// —— 34. CLI 参数组合：错误路径必须退出码 1 --------------------------------
+console.log('\n[34] CLI 参数组合与退出码');
+{
+  const { execFileSync } = await import('node:child_process');
+  const cli = path.join(process.cwd(), 'web/test/evaluate.mjs');
+  const run = (...argv) => {
+    try {
+      return { code: 0, out: execFileSync(process.execPath, [cli, ...argv],
+        { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }), err: '' };
+    } catch (e) {
+      return { code: e.status, out: e.stdout || '', err: e.stderr || '' };
+    }
+  };
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'evalcli-'));
+  try {
+    const frames = path.join(dir, 'a.jsonl');
+    await writeFile(frames, `${JSON.stringify(frame(0, STAND))}\n`, 'utf8');
+    const cases = [
+      [['--nope'], /未知参数/],
+      [['--input', path.join(dir, 'missing.jsonl'), '--labels', path.join(dir, 'missing.labels.json')], /ENOENT|no such file/],
+      [['--dir', dir, '--input', frames], /只能二选一/],
+      [['--dir', dir, '--labels', path.join(dir, 'x.labels.json')], /--labels 只能与 --input/],
+      [['--autolabel', '--timeline', '--input', frames], /只能二选一/],
+      [['--autolabel', '--out', path.join(dir, 'o.json')], /需要 --input|用法/],
+      [['--timeline'], /需要 --input|用法/],
+      [['--out', path.join(dir, 'o.json'), '--dir', dir], /--out 只用于 --autolabel/],
+      [['--sweep-actions', 'stand', '--dir', dir], /需要配合 --sweep/],
+      [['--fit-out', path.join(dir, 'fit.json'), '--dir', dir], /需要配合 --fit/],
+      [['--max-loso-drop', '0.1', '--dir', dir], /需要配合 --loso/],
+      [['--resample', '5', '--timeline', '--input', frames], /不能与 --timeline/],
+      [['--dir', dir, '--compare', 'a.json'], /需要两个 profile/],
+      [['--compare', 'a.json', 'b.json', '--baseline', 'c.json', '--dir', dir], /不支持：--baseline/],
+      [['--dir', dir, '--min-recall', '1.5'], /必须在 0~1 之间/],
+      [['--dir', dir, '--max-drop', '-1'], /必须在 0~1 之间/],
+      [['--dir', dir, '--resample', '0'], /正数/],
+      [['--dir', dir, '--min-recall', 'abc'], /需要数值/],
+    ];
+    for (const [argv, re] of cases) {
+      const r = run(...argv);
+      // 纯参数错误可能走 USAGE 分支（stdout），也可能抛错（stderr）；两者都算明确失败。
+      const msg = r.err || r.out || '';
+      check(`退出码 1：${argv.join(' ')}`, r.code === 1 && re.test(msg),
+        `code=${r.code} msg=${(msg.split('\n')[0] || '').slice(0, 100)}`);
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+// —— 35. 汇总不变量：TP+FN、FP 归因、Wilson 与 n --------------------------
+console.log('\n[35] 汇总不变量');
+{
+  const frames = Array.from({ length: 10 }, (_, i) => frame(i * 100, STAND));
+  const tl = replay(frames);
+  const labels = {
+    name: 'inv',
+    segments: [
+      { action: 'stand', start: 0, end: 400 },        // 通过的 stand 正例（Hold 到 400ms 才成立）
+      { action: 'stand', start: 500, end: 600 },      // 通过的 stand 正例
+      { action: 'sit', start: 700, end: 900 },        // 漏判的 sit 正例
+      { action: '!waving', start: 0, end: 900 },      // 通过的手臂反例
+      { action: '!stand', start: 600, end: 650 },     // 失败：stand 是 FP
+      { action: 'none', start: 500, end: 550 },       // 失败：stand 是 FP
+    ],
+  };
+  const clip = evaluateClip(frames, labels, tl);
+  const rows = summarize([clip]);
+  const by = new Map(rows.map((r) => [r.action, r]));
+  const posCount = (a) => labels.segments.filter((s) => s.action === a).length;
+  let invariantOk = true;
+  const problems = [];
+  for (const [action, row] of by) {
+    if (posCount(action) && row.tp + row.fn !== posCount(action)) {
+      invariantOk = false;
+      problems.push(`${action} tp+fn=${row.tp + row.fn} != ${posCount(action)}`);
+    }
+    if (row.nRecall !== row.tp + row.fn) { invariantOk = false; problems.push(`${action} nRecall`); }
+    if (row.nPrecision !== row.tp + row.fp) { invariantOk = false; problems.push(`${action} nPrecision`); }
+    if (row.recall !== null && Math.abs(row.recall * row.nRecall - row.tp) > 0.01) {
+      invariantOk = false;
+      problems.push(`${action} recall*n != tp`);
+    }
+    for (const [metric, ci] of [['recall', row.recallCI], ['precision', row.precisionCI]]) {
+      if (ci && row[metric] !== null && (ci[0] > row[metric] || ci[1] < row[metric])) {
+        invariantOk = false;
+        problems.push(`${action} ${metric} 不在 Wilson 区间内`);
+      }
+    }
+  }
+  check('TP+FN = 正例段数；n 与 Wilson 区间一致', invariantOk, problems.join('; '));
+  const stand = by.get('stand');
+  check('stand：2 个正例通过 + 2 个反例 FP', stand.tp === 2 && stand.fn === 0 && stand.fp === 2,
+    JSON.stringify(stand));
+  const sit = by.get('sit');
+  check('sit：漏判进 FN，不产生 FP', sit.tp === 0 && sit.fn === 1 && sit.fp === 0,
+    JSON.stringify(sit));
+  // 失败反例的 FP 总数 = 各反例段归因条数之和（本夹具：!stand 1 条 + none 1 条）
+  const failedNeg = clip.segments.filter((s) => !s.expect && !s.pass);
+  const expectedFp = failedNeg.reduce((n, s) => {
+    const attributions = s.fail?.falseAlarms?.length || 0;
+    const reps = Object.values(s.repFalseAlarms || {}).filter((v) => v > 0).length;
+    const negRep = s.type === 'rep' ? Math.max(0, s.got > 0 ? 1 : 0) : 0;
+    return n + attributions + reps + negRep;
+  }, 0);
+  const actualFp = rows.reduce((n, r) => n + r.fp, 0);
+  check('FP 总数 = 失败反例的归因条数之和', actualFp === expectedFp,
+    `fp=${actualFp} expected=${expectedFp} failedNeg=${JSON.stringify(failedNeg.map((s) => s.action))}`);
+  const conf = postureConfusion(tl, labels, frames);
+  const sum = conf.matrix.flat().reduce((a, b) => a + b, 0);
+  check('混淆矩阵总帧数 = 计入的标注帧', sum === conf.frames,
+    `sum=${sum} frames=${conf.frames}`);
+}
+
+// —— 36. frame-io 共享读取：坏文件必须响 ----------------------------------
+console.log('\n[36] frame-io 读取');
+{
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'evalio-'));
+  try {
+    const good = path.join(dir, 'good.jsonl');
+    await writeFile(good, `${JSON.stringify({ ts: 0 })}\r\n${JSON.stringify({ ts: 1 })}\r\n`, 'utf8');
+    check('JSONL + CRLF 可读', (await loadFramesIo(good)).length === 2);
+    const arr = path.join(dir, 'arr.json');
+    await writeFile(arr, JSON.stringify({ frames: [{ ts: 0 }, { ts: 1 }] }, null, 2), 'utf8');
+    check('格式化（多行）{frames} 可读', (await loadFramesIo(arr)).length === 2);
+    const empty = path.join(dir, 'empty.jsonl');
+    await writeFile(empty, '   \n', 'utf8');
+    let e1 = null;
+    try { await loadFramesIo(empty); } catch (e) { e1 = e; }
+    check('空文件报错', /空文件/.test(e1?.message || ''), e1?.message || '未抛错');
+    const bad = path.join(dir, 'bad.jsonl');
+    await writeFile(bad, `${JSON.stringify({ ts: 0 })}\n{"ts":`, 'utf8');
+    let e2 = null;
+    try { await loadFramesIo(bad); } catch (e) { e2 = e; }
+    check('坏行报错并带行号', /第 2 行/.test(e2?.message || ''), e2?.message || '未抛错');
+  } finally {
+    await rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+// —— 37. 快照回归：拆分 evaluate.mjs 前先锁住整份结果 ----------------------
+// 目的不是再测一遍单点语义，而是给「把 3345 行拆成 input/replay/metrics/report」一个
+// 行为基线：搬代码前后 summary / 混淆矩阵 / 共现 / 手势 / 时延抖动必须逐字节一致。
+// 默认阈值或规则**有意**改变时，更新下面的 SNAPSHOT，并在提交信息里说明原因。
+console.log('\n[37] 快照回归');
+{
+  const RAISED_SNAP = STAND.map((p) => [...p]);
+  RAISED_SNAP[5] = [80, 60, 1];
+  RAISED_SNAP[6] = [120, 60, 1];
+  const fist = { handedness: 'Right', shape: 'fist', score: 0.9, orient: { facing: 'front' }, bbox: [110, 50, 130, 90] };
+  const frames = [];
+  for (let i = 0; i < 60; i++) {
+    const raised = i >= 20 && i < 40;
+    const f = frame(i * 100, raised ? RAISED_SNAP : STAND);
+    if (raised) f.hands = [fist];
+    frames.push(f);
+  }
+  const labels = {
+    name: 'snap', camera: 'front', subject: 'S',
+    segments: [
+      { action: 'stand', startFrame: 0, endFrame: 19 },
+      { action: 'armRaised', startFrame: 24, endFrame: 39 },
+      { action: '!sit', startFrame: 40, endFrame: 59 },
+      { action: 'none', startFrame: 0, endFrame: 9 },
+      { action: 'gesture', hand: 'R', shape: 'fist', startFrame: 20, endFrame: 39 },
+      { action: '!gesture', hand: 'R', shape: 'open', startFrame: 20, endFrame: 39 },
+    ],
+  };
+  const tl = replay(frames);
+  const clip = evaluateClip(frames, labels, tl);
+  const snap = {
+    summary: summarize([clip]),
+    postures: postureConfusion(tl, labels, frames).matrix,
+    arms: armCooccurrence(tl).matrix,
+    gestures: gestureSummary([clip]),
+    temporal: temporalStats([clip]),
+  };
+  const SNAPSHOT = `{"summary":[{"action":"armRaised","tp":1,"fn":0,"fp":0,"nRecall":1,"nPrecision":1,"recall":1,"recallCI":[0.207,1],"precision":1,"precisionCI":[0.207,1],"countErr":null},{"action":"stand","tp":1,"fn":0,"fp":1,"nRecall":1,"nPrecision":2,"recall":1,"recallCI":[0.207,1],"precision":0.5,"precisionCI":[0.095,0.905],"countErr":null}],"postures":[[10,0,0,0,0,0],[0,0,0,0,0,0],[0,0,0,0,0,0],[0,0,0,0,0,0],[0,0,0,0,0,0],[0,0,0,0,0,0]],"arms":[[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],[0,15,0,0,10,0,10,0,0,10,10,0,0,0,0,0],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],[0,10,0,0,17,0,17,0,0,16,16,0,0,0,0,0],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],[0,10,0,0,17,0,17,0,0,16,16,0,0,0,0,0],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],[0,10,0,0,16,0,16,0,0,16,16,0,0,0,0,0],[0,10,0,0,16,0,16,0,0,16,16,0,0,0,0,0],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]],"gestures":{"shapes":[{"shape":"fist","decidedPos":20,"hits":20,"fp":0,"unknown":0,"edge":0,"unattributed":0,"noHand":0,"recall":1,"precision":1,"abstain":0,"abstainRate":0},{"shape":"open","decidedPos":0,"hits":0,"fp":0,"unknown":0,"edge":0,"unattributed":0,"noHand":0,"recall":null,"precision":null,"abstain":0,"abstainRate":0}],"attribution":{"hands":20,"attributed":20,"unattributed":0,"multiPersonFrames":0,"noPersonFrames":0,"rate":1},"segments":2},"temporal":{"minutes":0.098,"flicker":[{"action":"armRaised","runs":1,"perMinute":10.17},{"action":"bothHandsUp","runs":1,"perMinute":10.17},{"action":"carrying","runs":1,"perMinute":10.17},{"action":"handAtHead","runs":1,"perMinute":10.17},{"action":"oilSample","runs":1,"perMinute":10.17},{"action":"stand","runs":1,"perMinute":10.17}],"latency":[{"action":"armRaised","n":1,"medianMs":0,"p95Ms":0,"maxMs":0},{"action":"stand","n":1,"medianMs":400,"p95Ms":400,"maxMs":400}]}}`;
+  const actual = JSON.stringify(snap);
+  check('整份结果与快照一致（summary/混淆/共现/手势/时延）', actual === SNAPSHOT,
+    actual === SNAPSHOT ? '' : `实际：${actual.slice(0, 300)}…`);
 }
 
 console.log(`\n结果：${pass} 通过，${fail} 失败`);

@@ -133,6 +133,21 @@ console.log('\n[2] coverageReport');
     && alias.rows[0].pos === 1,
     JSON.stringify({ unknown: alias.unknownActions, row: alias.rows[0] }));
 
+  // headpose-eval / ppe-eval 与主 labels 共用文件：清单不能把 head / ppe 段报成未知动作。
+  await writeFile(path.join(dir, 'e.labels.json'), JSON.stringify({
+    segments: [
+      { action: 'head', start: 0, end: 1000, yaw: 'left' },
+      { action: 'ppe', start: 0, end: 1000, target: 'helmet', expect: 'worn' },
+      { action: 'stand', start: 0, end: 1000 },
+    ],
+  }));
+  const aux = await coverageReport({
+    clips: [{ clip: 'a.frames.json', labels: 'e.labels.json', camera: 'front', subject: 'A', model: 'full' }],
+  }, dir, { actions: ['stand'] });
+  check('head/ppe 辅助段不报未知动作',
+    aux.unknownActions.length === 0 && aux.rows[0].pos === 1,
+    JSON.stringify({ unknown: aux.unknownActions, row: aux.rows[0] }));
+
   // 上下文动作（nearEquipment）不是「做了什么」：none / noArm 反例不追究它，
   // 与 evaluate.mjs 的 culprits(includeContext=false) 同口径。
   const ctxRows = await coverageReport(manifest, dir, {
@@ -160,6 +175,73 @@ console.log('\n[2] coverageReport');
     clips: [{ clip: 'gone.frames.json', labels: 'gone.labels.json', camera: 'front', subject: 'A' }],
   }, dir, { actions: ['stand'] });
   check('缺文件不重复报解析错误', missing.labelErrors.length === 0);
+}
+
+// —— 3b. CLI 退出码（0 达标 / 1 文件有错 / 2 覆盖不足） --------------------
+console.log('\n[3b] CLI 退出码');
+{
+  const { execFileSync } = await import('node:child_process');
+  const cli = path.join(process.cwd(), 'web/test/manifest-check.mjs');
+  const run = (...argv) => {
+    try {
+      return { code: 0, out: execFileSync(process.execPath, [cli, ...argv],
+        { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }) };
+    } catch (e) {
+      return { code: e.status, out: e.stdout || '', err: e.stderr || '' };
+    }
+  };
+  const d = await mkdtemp(path.join(os.tmpdir(), 'pose-manifest-cli-'));
+  try {
+    const clipLabels = {
+      segments: [
+        { action: 'stand', start: 0, end: 500 },
+        { action: 'none', start: 600, end: 900 },
+      ],
+    };
+    for (const n of ['a', 'b']) {
+      await writeFile(path.join(d, `${n}.frames.json`), '{"frames":[]}');
+      await writeFile(path.join(d, `${n}.labels.json`), JSON.stringify(clipLabels));
+    }
+    const baseManifest = {
+      version: 1,
+      clips: [
+        { clip: 'a.frames.json', labels: 'a.labels.json', camera: 'front', subject: 'A', lighting: 'front', model: 'full', fps: 30 },
+        { clip: 'b.frames.json', labels: 'b.labels.json', camera: 'side', subject: 'B', lighting: 'back', model: 'lite', fps: 15 },
+      ],
+    };
+    const mpath = path.join(d, 'manifest.json');
+    await writeFile(mpath, JSON.stringify(baseManifest));
+
+    const okRun = run('--manifest', mpath, '--actions', 'stand',
+      '--min-pos', '1', '--min-neg', '1', '--min-subjects', '1', '--min-cameras', '1');
+    check('达标 → 退出码 0', okRun.code === 0, `code=${okRun.code}`);
+
+    const lowRun = run('--manifest', mpath, '--actions', 'stand');
+    check('覆盖不足 → 退出码 2', lowRun.code === 2, `code=${lowRun.code}`);
+
+    const bad = structuredClone(baseManifest);
+    bad.clips[0].camera = 'top';
+    const badPath = path.join(d, 'bad.json');
+    await writeFile(badPath, JSON.stringify(bad));
+    const badRun = run('--manifest', badPath, '--actions', 'stand');
+    check('清单有错 → 退出码 1', badRun.code === 1, `code=${badRun.code}`);
+
+    const truncPath = path.join(d, 'trunc.json');
+    await writeFile(truncPath, JSON.stringify({
+      version: 1,
+      clips: [{ clip: 'a.frames.json', labels: 'trunc.labels.json', camera: 'front', subject: 'A', lighting: 'front', model: 'full', fps: 30 }],
+    }));
+    await writeFile(path.join(d, 'trunc.labels.json'), '{"segments":[{"action":"stand",');
+    const truncRun = run('--manifest', truncPath, '--actions', 'stand',
+      '--min-pos', '1', '--min-neg', '1', '--min-subjects', '1', '--min-cameras', '1');
+    check('labels 截断 → 退出码 1（不是覆盖不足 2）', truncRun.code === 1, `code=${truncRun.code}`);
+
+    const missRun = run('--manifest', path.join(d, 'nope.json'));
+    check('清单不存在 → 退出码 1', missRun.code === 1 && /读不到或解析不了/.test(missRun.err || ''),
+      `code=${missRun.code}`);
+  } finally {
+    await rm(d, { recursive: true, force: true }).catch(() => {});
+  }
 }
 
 // —— 3. 清单骨架 ——

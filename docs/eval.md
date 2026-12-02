@@ -1,6 +1,7 @@
 # 评估与阈值拟合
 
-PLAN §12.3 的 A（评估集）与 B（阈值拟合）落地在这份文档 + `web/test/evaluate.mjs`。
+PLAN §12.3 的 A（评估集）与 B（阈值拟合）落地在这份文档 + `web/test/evaluate.mjs`
+（CLI 与公共 re-export）及其实现模块 `web/test/eval/*`（input / replay / metrics / fit / gates / report）。
 **没有这一步，"动作不准"永远是感觉，不是数字。**
 
 ## 一轮完整流程
@@ -45,14 +46,24 @@ node web/test/evaluate.mjs --dir eval-data --min-recall 0.9 --min-precision 0.85
 node web/test/evaluate.mjs --input eval-data/a.jsonl --labels eval-data/a.labels.json --json
 ```
 
-`--dir` 同时认 `.json`（旧版 `{frames}` 容器）和 `.jsonl`（当前导出格式，含 Windows 编辑器
-另存的「UTF-8 with BOM」）；
+`--dir` 同时认 `.json`（旧版 `{frames}` 容器、裸数组、`{records}`）和 `.jsonl`（当前导出格式，
+含 Windows 编辑器另存的「UTF-8 with BOM」）；
 `*.labels.json` 与 `*.labels.draft.json` 不会被当成帧文件。
 
 `--dir` 可以重复；`--recursive` 会递归子目录，但**只返回有同名 `.labels.json` 的配对**，
 不会把 `eval-data` 下的视频/训练图当成样本。同一目录里 `a.jsonl` 与 `a.frames.json`
 是同一段素材的两种导出，只配对一次（优先当前 JSONL）；Windows 上 labels/帧按大小写
-不敏感配对，同一份 labels 不会因多个帧别名被重复计数。当前试点口径直接跑：
+不敏感配对，同一份 labels 不会因多个帧别名被重复计数。
+
+`--dir` 与 `--input` 只能二选一（混用会报错，避免「以为评估了单个文件、实际扫了目录」）；
+`--labels` 只能配 `--input`，`--dir` 会自动配对同名 labels。`--autolabel` 与 `--timeline`
+也只能二选一。单文件输入还接受「单条帧记录」（带 `ts` 或 `persons` 的 JSON 对象），
+输出 `setFrame` 时可直接复算。
+
+**读不出来必须报错，不能当成 0 样本**：空文件报「空文件」；JSONL 某一行不是合法 JSON
+报出行号；有 labels 但帧文件是 0 帧（空导出/导出中断）报「0 帧」；目录里没有任何
+可评估的动作段（没 labels，或只有 `head`/`ppe` 辅助段）也会报错——空素材 + 门槛
+不会以 0 段「达标」收场。当前试点口径直接跑：
 
 ```bash
 npm run eval
@@ -60,10 +71,12 @@ npm run eval
 #   --profile web/profiles/pilot-panel.json
 ```
 
-> **2026-11-20 当前口径**：`pilot-panel`（固定机位/单人/panel-only）在 583 帧、9 段
-> （1 段 58s 正例演示 + 8 段硬负例）上：operating 3TP/3FN/3FP（R .5 / P .5），
-> near_equipment 4/2/3（R .667 / P .571）。n<20，页面只显示「样本不足」；
+> **2026-12-01 当前口径**（本机 `npm run eval` 复跑）：`pilot-panel`（固定机位/单人/panel-only）
+> 在 583 帧、9 段（1 段 58s 正例演示 + 8 段硬负例）上：operating 3TP/3FN/3FP（R .5 / P .5），
+> near_equipment 3/3/1（R .5 / P .75）。n<20，页面只显示「样本不足」；
 > 这组数字只说明“规则在这批素材上可用”，不是泛化准确率。
+> （2026-11-20 的旧记录是 near_equipment 4/2/3；labels 未变，11-20 审核修复后行为变了，
+> 以本机复跑为准。）
 
 想先确认工具本身是好的，用合成样例（**不是实拍，不能用来定阈值**）：
 
@@ -84,7 +97,7 @@ node web/test/evaluate.mjs --dir eval-data
   `docs/signals.md`「手部关键点质量」；**准确率**（PCK/MPJPE）需要 `handkp-gt v0` 真值，
   仍不在本轮验收范围。
 - **验收数字**：每个方向 n≥20 才报百分比；同时报 Wilson 95%CI、事件时延/抖动、误报/小时。
-  当前 `web/accuracy.json` 只有 operating/near 两项有数据，n=6/6、7，**样本不足**。
+  当前 `web/accuracy.json` 只有 operating/near 两项有数据（n=6/6、6/4），**样本不足**。
 - **跨机位**：labels 写 `camera`（clip 级或段级），报告按机位分组并给跨组退化；
   PPE 用 `ppe-eval.mjs` 的 `target×camera` 分组。换机位必须重画 ROI、重标、重跑。
 - **A/B 与帧率**：一律用 `scripts/deterministic-replay.mjs` 固定 fps 导出后再比；
@@ -106,7 +119,7 @@ node web/test/evaluate.mjs --dir eval-data
 9. **逐段明细与失败区间**
 10. **灵敏度扫描**（`--sweep`）
 11. **建议 profile 覆盖**（`--fit` 的自动转换结果，需人工复核）
-12. **信号分位**（`--fit`）
+12. **信号分位**（`--fit`；没有分位数据时不渲染空表）
 
 只想看汇总和失败段时，前 9 项就是一轮完整评估的全部输出；后三项按需开启。
 
@@ -122,7 +135,8 @@ npm run accuracy
 
 - 动作 id 用 `js/actions.js` 注册表映射（评估器 summary 里的 `armRaised` → 页面 `arm_raised`），
   不在页面里再抄一份。
-- `recall` / `precision` / `nRecall` / `nPrecision` / 95%CI 原样带过去；**每个方向 n < min-samples
+- `recall` / `precision` / `nRecall` / `nPrecision` / 95%CI 原样带过去（多人同一动作有多行时，
+  按 TP/FN/FP 池化后重算 n 与区间，不平均各 track 的比率）；**每个方向 n < min-samples
   不报百分比**，页面显示「样本不足(n=…)」；没有数据的动作显示「未评估」。
 - 合成样例（clip 名/备注含「合成」或 `make-sample`）会标 `source.synthetic=true`，
   页面写「合成样例自检，不代表实拍准确率」；实拍与合成混跑时 `source.realClips` /
@@ -149,7 +163,9 @@ node web/test/headpose-eval.mjs \
   --report eval-data/head.md --json
 ```
 
-labels 段格式（和主 labels 共用文件，`action:"head"`）：
+labels 段格式（和主 labels 共用文件，`action:"head"`）。主评估器会跳过 `action:"head"` 与
+`action:"ppe"` 段：它们分别由 headpose-eval / ppe-eval 评分，不参与动作 TP/FN/FP，也不会让
+主报告判失败。
 
 ```json
 {
@@ -178,7 +194,8 @@ labels 段格式（和主 labels 共用文件，`action:"head"`）：
 node web/test/evaluate.mjs --input eval-data/a.jsonl --autolabel --out eval-data/a.labels.draft.json
 ```
 
-- **只产出正例**：姿态、手臂 flag、计数周期（计数段带 `count`，起点取进入 down 相位那一帧）。
+- **只产出正例**：姿态、手臂 flag、计数周期（计数段带 `count`；起点取本周期最早能观测到的
+  起步相位帧——鼓掌/历史标签是 `down`，拿取是 `reach`）。
 - 合并窗口 500 ms、丢弃短于 300 ms 的碎片，把 Hold/streak 造成的 1~2 帧断裂接回去。
 - **反例必须人工补**：`none` / `!动作` / `noArm`。规则不知道"当时其实在做什么"，
   自动生成反例等于拿自己的判断给自己的准确率打分。
@@ -217,7 +234,10 @@ node web/test/evaluate.mjs --input eval-data/a.jsonl --autolabel --out eval-data
 | `camera` / `subject` / `lighting` / `note` | 可选。报告逐段回显；`camera`/`subject` 是后续分组统计与留一人验证的键 |
 | `track` | 可选。多人素材指定这段属于哪个 track（**优先 `track_uid`**，跨 id 稳定；找不到再按 `track_id`）。手势段同样支持。缺省时取段起点处**面积最大的主目标** |
 
-三种时间写法按 `startSec` → `start` → `startFrame` 的优先级取。
+三种时间写法按 `startSec` → `start` → `startFrame` 的优先级取。**起点必须不晚于终点**：
+`startSec > endSec`、`start > end`、`startFrame > endFrame` 会直接报错（退出码 1）并指出
+是哪一段——区间空着不命中，正例会被记成 FN、反例自动通过，那是标注错误，不能算模型漏判。
+`start` 与 `end` 相等（单帧窗口）合法。
 
 ### 多人素材（逐 track 评估）
 
@@ -252,8 +272,9 @@ node web/test/evaluate.mjs --input eval-data/a.jsonl --autolabel --out eval-data
 
 | 类别 | 取值 |
 |---|---|
-| 姿态 | `stand` / `sit` / `crouch` / `upper_upright` / `upper_lean`（`squat_static` / `lying` 已下线，写了会被 `parseSegment` 拒绝）。`crouch` 需要膝/踝可见的全身机位，背对相机时靠 3D 膝角；坐与蹲只能靠腿竖直比分，标注时要互配反例。后两个只用于上半身构图，标注时按「躯干直立/前倾」标，不要拿它们当站/坐 |
-| 手臂 | `armRaised` / `bothHandsUp` / `waving` / `crossed` / `onHips` / `armsOpen` / `handAtHead` / `oilSample` / `reaching` / `carrying` / `operating` / `near_equipment` / `pointing` / `armFront` / `armSide` |
+| 姿态 | `stand` / `sit` / `crouch` / `upper_upright` / `upper_lean`（`squat_static` / `lying` 已下线，写了会被当成「未知动作名」判失败段并退出码 2）。`crouch` 需要膝/踝可见的全身机位，背对相机时靠 3D 膝角；腿被设备挡住/膝落到髋上方
+（`legs_trusted=false`）时弃权，不会硬判。坐与蹲只能靠腿竖直比分，标注时要互配反例。后两个只用于上半身构图，标注时按「躯干直立/前倾」标，不要拿它们当站/坐 |
+| 手臂 | `armRaised` / `bothHandsUp` / `waving` / `crossed` / `onHips` / `armsOpen` / `handAtHead` / `oilSample` / `drainSample` / `reaching` / `carrying` / `operating` / `near_equipment` / `pointing` / `armFront` / `armSide`（也接受 id `drain_sample`） |
 | 上下文 | `near_equipment` 是上下文事件（人在设备旁），**不能**和 `operating` 互相替代 |
 | 计数 | `grasp`（`clap` 仅用于历史数据/旧标签；`squat` / `pushup` 已下线）|
 | 手势 | `gesture` —— 另给 `hand`（`L` / `R` / `any`）与 `shape`（`fist` / `open` / `victory` / `pointing` / `thumbs_up` / `ok` / `gun` / `rock`） |
@@ -393,7 +414,8 @@ labels 里写 `camera` / `subject`，报告会分别给出：
 - 每组一张按动作的汇总表（带 CI）；
 - **跨组退化**：每个动作在各组之间的 recall / precision 极差。
   只统计有名字的组；`(未标注)` 不参与极差，否则等于拿未知当对照组。
-- 只有一个组、或全是 `(未标注)` 时，这一节不渲染。
+- 只有一个有数据的分组、或全是 `(未标注)` 时，这一节不渲染；有素材但没有任何可评估
+  动作段的分组也不渲染空表（逐段明细仍保留）。
 
 ## 报告里的失败区间
 
@@ -407,9 +429,11 @@ labels 里写 `camera` / `subject`，报告会分别给出：
 | 误报的 `falseAlarms` | `!动作` 只记该动作（不牵连同时成立的 stand）；`noArm` 记抢占的手臂 flag；`none` 记所有在跳的姿态/flag。汇总时 FP 记到它们头上 |
 
 关键信号按动作选：姿态看 `uprightness / knee / leg_vertical`（蹲下另看 `leg_vertical_pick /
-hip_knee_drop`），抬臂看 `elev_* / elev_torso_*`，举手看 `elev_*`，油样取样看 `reach_head_* /
-azimuth_body_* / body_yaw`，指向看 `reach_* / elev_torso_* / azimuth_body_*`，操作设备/伸手/持物看
-`reach_*`，在设备旁看 `near_equipment_overlap`。完整映射见 `evaluate.mjs` 的 `SIGNALS_FOR`。
+hip_knee_drop / knee_above_hip_pick`——最后一个是腿证据可信度：>0.3 表示 Pose 把腿折进了躯干，
+蹲下会弃权），抬臂看 `elev_* / elev_torso_*`，举手看 `elev_*`，油样取样看 `reach_head_* /
+azimuth_body_* / body_yaw`，放油取样看 `hands_close / elev_* / knee / uprightness`，指向看
+`reach_* / elev_torso_* / azimuth_body_*`，操作设备/伸手/持物看 `reach_*`，在设备旁看
+`near_equipment_overlap`。完整映射见 `evaluate.mjs` 的 `SIGNALS_FOR`。
 `azimuth_body_*` 是受试者自身方位角（相机方位角减去 `body_yaw`），背身/侧身时与
 `azimuth_*` 不同；失败区间里两者一起看，才能区分「朝向判错」和「手臂不对」。
 
@@ -431,8 +455,9 @@ azimuth_body_* / body_yaw`，指向看 `reach_* / elev_torso_* / azimuth_body_*`
 
 - 时延和抖动按**动作**汇总，不按机位拆；分组看 recall/precision 就够了。
 - 抖动统计的是整段素材，不只是标注段。
-- 翻转的合并语义：连续 on 采样永远合并，off 间隙 ≤ `mergeMs` 才接回去。
-  如果把每一帧 on 都拆成一个区间，判定只用 overlap 看不出来，但翻转次数会直接失真。
+- 翻转的合并语义：连续 on 采样永远合并，off 间隙 ≤ `mergeMs` 才接回去；抖动统计用
+  `mergeMs=0`（只看真实的 off→on，不把短暂 off 接回去）。如果把每一帧 on 都拆成一个区间，
+  判定只用 overlap 看不出来，但翻转次数会直接失真。
 
 ## 阈值拟合（B 阶段）
 
@@ -462,7 +487,10 @@ node web/test/evaluate.mjs --dir eval-data --fit --fit-out /tmp/fitness-fit.json
 - `--margin R`（默认 `0.1`）是余量比例：角度按分位值 × R 留余量，比例类同理。
 - 只翻译**有信号来源、方向明确**的阈值；`--fit-out` 写出的文件与 profile 同格式，可直接用 `--profile` 加载。
 - 不会自动决定的：`onHips` / `head` / `carry` 的距离阈值、有符号方位角、2D/3D 分支开关。
-  这些仍要看分位表人工定（报告里会列出建议值与来源分位）。
+  表中未列出的键都不会自动决定，仍要看分位表人工定（报告里会列出建议值与来源分位）。
+- 如果分位表里**没有任何 v1 映射覆盖的动作**（例如当前试点只标了 `operating` /
+  `near_equipment`），`--fit-out` 会写出 `params: {}` 并告警「没有可自动转换的阈值」。
+  这不是拟合完成，仍需人工按分位表填写；报告末尾同样会列出这条警告。
 - **`--fit-out` 的文件不要放进 `--dir` 目录**：目录扫描会把任何 `.json` 当成帧文件。
 
 自动转换的映射（v1）：
@@ -473,7 +501,7 @@ node web/test/evaluate.mjs --dir eval-data --fit --fit-out /tmp/fitness-fit.json
 | `sit.kneeLt` / `sit.legVerticalLt` | 对应 `p95` | P95 + margin |
 | `stand/sit.uprightnessGt`、`stand.legVerticalGt` | 对应 `p5` | P5 − margin |
 | ~~`crouch.*`~~ | — | 暂不自动拟合，见上面「蹲下的阈值仍手动定」 |
-| `reps.clap.down/up` | `clap_baseline/hands_close.p5/p95` | P5 − / P95 + margin |
+| `reps.clap.down/up` | `clap_baseline/hands_close.p5/p95` | P5 − / P95 + margin（历史标签；新数据不再标鼓掌） |
 | ~~`reps.squat.*` / `reps.pushup.*` / `gates.*`~~ | — | 动作已下线，不再拟合 |
 | `signals.arm.elevTorso.raised` | `armRaised/elev_torso_L/R.p95` | 取两侧**较低** P95 + margin（上限型） |
 | `signals.arm.extend.minReach` | `reaching/reach_L/R.p5` | 取两侧**较高** P5 − margin（下限型） |
@@ -488,7 +516,7 @@ node web/test/evaluate.mjs --dir eval-data --fit --fit-out /tmp/fitness-fit.json
 node web/test/evaluate.mjs --dir eval-data --loso --max-loso-drop 0.1
 ```
 
-- 要求每份 labels 都填 `subject`，且至少有 **2 个受试**；缺 `subject` 的素材不参与 fold 并会告警。
+- 至少要有 **2 个带非空字符串 `subject` 的受试**；缺 `subject` 的素材不参与 fold 并会告警。
 - 每个 fold：用其余人的素材拟合阈值（同 `--margin`），在留出者上重放，报 `训练 recall/precision`、
   `留出 recall/precision` 与 **Δ = 留出 − 训练**（负数才是退化）。
 - `--max-loso-drop R`：Δ 低于 `−R` 即门槛失败、退出码 2（验收口径：留一人退化 ≤10 个百分点）。
@@ -501,8 +529,10 @@ node web/test/evaluate.mjs --dir eval-data --loso --max-loso-drop 0.1
 node web/test/evaluate.mjs --dir eval-data --resample 15
 ```
 
-- 按目标 fps 等间隔抽帧后重放；报告给出 `帧数 before → after` 与相对原始帧的指标 Δ。
+- 按目标 fps 等间隔抽帧后重放；报告给出 `帧数 before → after`、每段源帧率与相对原始帧的指标 Δ。
 - 目标 fps 等于源 fps 时是 no-op；5% 的间隔容差吸收 `video_time` 三位小数与时间戳取整造成的抖动。
+- **目标 fps 高于源帧率时只可能丢帧、不能补帧**：5 fps 素材跑 `--resample 15` 等于原始数据，
+  报告会按源帧率告警。15 fps 验收必须用 ≥15 fps 的素材。
 - 15 fps 下 120 ms 只有 2 帧，`minHalfMs` / Hold 会先失效；这正是帧率验收要看的。
 - 重采样会改变帧序号，`startFrame/endFrame` 标注会被拒绝，请改用 `start/end` 或 `startSec`。
 
@@ -546,11 +576,12 @@ node web/test/evaluate.mjs --dir eval-data --baseline base.json --max-drop 0.05
 
 - `--max-count-err` 的单位是**每 20 次**（PLAN §13.4）：20 次里错 1 次记 1；多算一倍或完全漏数是 20。
 - `--min-gesture-recall` / `--max-gesture-abstain`：手势门槛。只在**有手势段**的素材上判定；
-  配了门槛却没有任何手势标注时直接报「缺少数据」，不会空素材绿灯。
+  配了门槛却没有任何手势标注时直接报「缺少数据」，不会空素材绿灯。只有 `none` 段窗口里
+  判出的手势误报**不算**手势标注（它们只进 precision 的 FP），这种数据也会报缺少数据。
 - `--max-loso-drop R`：留一人退化门槛，需要配合 `--loso`；Δ 低于 `−R` 即失败。
 - 只判定**有数据**的动作（recall/precision 为 null 的跳过），否则只有误报、没有正例的动作会永远失败。
 - 未达标：报告里列出门槛表，进程退出码 **2**（和「有段没通过」一致）。
-- `--baseline` 读的是 `--json` 导出的报告（需要 `summary` 数组）。
+- `--baseline` 读的是 `--json` 导出的报告（`summary` 数组；也接受直接只含 summary 行的数组）。
 - **别把基线文件放进 `--dir` 目录**：目录扫描会把任何 `.json` 当成帧文件，空文件会直接报错。
 - 基线只比较 recall / precision 的下降；计数误差（每 20 次）用 `--max-count-err` 的绝对上限。
 - **多人素材按 (track, action) 比对**：baseline、灵敏度扫描、A/B 对比与 LOSO 的每一行都
@@ -559,6 +590,8 @@ node web/test/evaluate.mjs --dir eval-data --baseline base.json --max-drop 0.05
 - 精确键 `(action, track)` 查不到时，若该动作在 baseline 里**只有一行**就回退到它（兼容旧单人
   报告）；多 track 的基线不做回退，避免把某一条随机对到当前行上。当前报告与 baseline
   **一条都没匹配上**时，报告列为「baseline 未匹配」并判未达标——不能让格式变化静默全绿。
+  baseline 的 `summary` 为空（或全是无效行）同样判未达标（「baseline 为空」）：
+  没有可比数据不等于「没有下降」。
 - **跨模型基线**：数据的 `meta.objects.modelHash` 与 baseline 报告里的不同时，默认拒绝比较并报错；
   确认要比较（例如只改了阈值）才加 `--allow-model-change`。旧报告没有 `objects` 段时不做判断。
 - 报告头会打印 `物体模型：backend/model @inputSize sha256:… labels:…`；同一批素材混用两套物体模型
@@ -574,12 +607,12 @@ node web/test/evaluate.mjs --dir eval-data \
 - 同一批帧只读一次，换参数重放两遍；**Δ = B − A**。
 - 报告含两套参数指纹、每动作指标差、以及**判定发生变化的段**（哪一段从通过变失败）。
 - 这是信息性对比，不设退出码门槛；要卡门槛请对选定 profile 用上面的单次评估。
-- `--compare` 不接受 `--profile` / `--fit` / `--fit-out` / `--sweep` / `--loso` / `--max-loso-drop` / `--resample` / 门槛参数，避免「以为生效了其实没生效」。
+- `--compare` 不接受 `--profile` / `--fit` / `--fit-out` / `--baseline` / `--sweep` / `--loso` / `--max-loso-drop` / `--resample` / 门槛参数，避免「以为生效了其实没生效」。
 
 ## 灵敏度扫描
 
 ```bash
-node web/test/evaluate.mjs --dir eval-data --sweep actions.reps.clap.down
+node web/test/evaluate.mjs --dir eval-data --sweep actions.posture.stand.kneeGt
 node web/test/evaluate.mjs --dir eval-data --sweep actions.posture.stand.kneeGt --sweep-actions stand
 ```
 
@@ -640,6 +673,34 @@ node scripts/deterministic-replay.mjs \
 - **采样率会改变 Hold 语义**。5fps（200ms/帧）与 10fps（100ms/帧）下的 `operatingMaxGap=600ms`
   放过的丢帧数不同，**不同 fps 的导出不要直接比指标**；同一组 A/B 固定 `--fps`。
 - 它是「固定输入下比较感知/判定」的工具，不测真实播放的吞吐与丢帧；线上表现仍用 `throughput-probe.mjs`。
+
+## 页面 vs 离线逐帧对账（replay-consistency）
+
+评估器的结论只有在「离线 replay 与页面当场判定是同一套规则、同一结果」时才可信。
+`scripts/replay-consistency.mjs` 直接读导出里页面写入的 `actions` 快照，与
+`evaluate.replay()` 逐帧比较 posture / flags / reps：
+
+```bash
+node scripts/replay-consistency.mjs eval-data/incoming/xxx.jsonl
+# 旧导出没有 meta.params 时，必须显式指定页面当时用的 profile：
+node scripts/replay-consistency.mjs xxx.jsonl --profile web/profiles/pilot-panel.json
+```
+
+- 参数默认取导出首行 `meta.params`（页面当时用的那一套）；没有就必须给 `--profile`，
+  否则默认参数会把「参数不同」全部算成「规则漂移」。
+- 退出码 0 = 逐帧一致；1 = 有差异或读不出来；`--json` 给机器读，`--allow-diff` 只报告不判失败。
+- **0 个可比较帧不算一致**：旧导出缺 `actions` / `verdicts` 时直接判失败（否则就是
+  「什么都没比，却报告通过」）。
+- **2026-12-01 实测**（15s / 150 帧、`pilot-panel`、确定性回放）：`kp_world` 只保留 1cm 时，
+  `handAtHead` 有 7 帧不一致——骨长守卫在边界帧把可用的臂判成 `bone_blocked`，Hold 输出
+  因此滞后；世界坐标改存毫米（`r3`）后 posture / 全部 flags / reps **逐帧一致**。
+- **历史导出不要直接拿来比**：规则在 11-26 之后新增了 `upper_upright`、修过 `crouch`，
+  旧导出的 `actions` 与新代码的复算本来就会不同。对账要用同一版本导出的素材。
+- 多人导出（`meta.export_mode="multi"`）逐 `verdicts[]` 对各自的 track 时间线；实测
+  双人 30 帧 / 60 人帧（`safety` 档）0 差异。
+- 背身挡腿段（200 帧、122 个可比较帧）实测只剩 **1 帧** `handAtHead` 边界差异：
+  世界坐标即便存到毫米，骨长守卫（容差 20%）在个别帧仍可能因量化翻转，再经 350ms Hold
+  放大成 1 帧。它不影响 posture / 聚合动作与段级指标；逐帧完全相等不是当前导出的保证。
 
 ## 已知限制
 

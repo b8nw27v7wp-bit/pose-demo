@@ -52,6 +52,17 @@ export const DEFAULT_PARAMS = {
     // 被模型当成人（refuel 样例实测：手+油枪特写 bbox 220×147、scale 100，被凑成躯干）。
     // minAspect = 高/宽 的下限；bbox 缺失时不设门。
     upperBody: { minAspect: 0.9 },
+    // 腿证据可信度（2026-11-26 蹲下误报修复）：背身 + 下半身被设备挡住/出画时，Pose 会
+    // 把腿「折进躯干」——膝盖落到髋上方、脚踝悬在腰线附近，2D 骨架看着就是一个蹲姿，
+    // 3D 膝角也跟着弯（world 由同一批坏点拟合）。真人站立/半蹲/深蹲的膝盖都在髋下方；
+    // 低机位/俯拍只会让它略高（实测真蹲 ≤0，伪骨架 0.33~0.58）。
+    // kneeAboveHipMax：单腿（leg_vertical_pick 用的那条）(髋 y − 膝 y)/躯干长 的上限，
+    // 正 = 膝在画面里位于髋上方。超过即判 legs_trusted=false：
+    //   · 蹲下不吃这份腿证据；· legs_visible=false → 姿态退回「上半身直立/前倾」；
+    //   · 界面不画这条腿的骨架（画出来会让人以为判出了蹲姿）。
+    // 换机位（尤其低机位）后要按新素材重标；不是「膝在髋上方就一定是假的」，只是离得
+    // 这么远时更可能是模型凑出来的。
+    legs: { kneeAboveHipMax: 0.3 },
     // 人体朝向（正面/背面/侧对）：肩线方向 + 肩宽/躯干长。背对相机时 MediaPipe 仍可能
     // 给高可见度的鼻/眼点，但头部几何不可信；朝向只信躯干。yaw 符号：0=正对镜头，
     // ±180=背对，正=面向画面右。见 docs/signals.md §三·八·七 与 js/bodyfacing.js。
@@ -721,6 +732,29 @@ function validateBodyFacingParams(cfg = null) {
 }
 
 /**
+ * 腿证据可信度（`signals.legs`）的值域校验。
+ *
+ * `kneeAboveHipMax` 写错不会报错，只会让腿证据静默恒可信（过大）或恒不可信（过小）：
+ * 恒可信 = 2026-11-26 的蹲下误报原样回来；恒不可信 = 蹲下/站/坐永远判不出来。
+ * 允许小负值：低机位素材里可以收紧到「膝必须明确低于髋」。
+ *
+ * @param {object} legs 已合并默认值的 signals.legs
+ * @throws {Error} 值非法时
+ */
+function validateLegsParams(legs = null) {
+  if (!isPlain(legs)) {
+    throw new Error(`参数组合非法：signals.legs=${JSON.stringify(legs)} 必须是对象。`);
+  }
+  const v = legs.kneeAboveHipMax;
+  if (typeof v !== 'number' || !Number.isFinite(v) || v < -1 || v > 2) {
+    throw new Error(
+      `参数组合非法：signals.legs.kneeAboveHipMax=${JSON.stringify(v)} 必须在 -1~2 之间`
+      + '（单位：躯干长；正 = 膝盖在髋上方多少）。',
+    );
+  }
+}
+
+/**
  * 蹲下姿态（`actions.posture.crouch`）的值域校验。
  *
  * 这些阈值写错不会报错，只会让蹲下静默恒为 false（或恒为 true）：
@@ -816,7 +850,9 @@ function validateArmStructure(arm = null) {
  *      写错时朝向静默恒一档或逐帧翻转。
  *   4. 蹲下姿态（`actions.posture.crouch`）：膝角区间不能为空，腿竖直比/髋-膝差/保持窗
  *      值域；写错时蹲下静默恒 false 或把跪姿放进来。
- *   5. 设备框的时序确认要求框的有效期覆盖检测间隔：
+ *   5. 腿证据可信度（`signals.legs`）：`kneeAboveHipMax` 值域；写错时腿证据恒可信
+ *      （背身伪骨架又能判成蹲下）或恒不可信（蹲下/站/坐全部失效）。
+ *   6. 设备框的时序确认要求框的有效期覆盖检测间隔：
  *   `equipmentLabels` 非空 且（`boxMinHits > 1` 或 fail-closed `equipmentFallbackRoi=false`）时，
  *   `boxMaxAgeMs >= objects.intervalMs + 300`。
  * 违反时，两次检测之间的普通帧会先把轨迹过期：`boxMinHits > 1` 时下一次检测又从 hits=1 开始，
@@ -836,6 +872,7 @@ export function validateParams(overrides = {}) {
   validateDrainParams(resolved.signals?.arm?.drain);
   validateHeadParams(resolved.signals?.head);
   validateBodyFacingParams(resolved.signals?.bodyFacing);
+  validateLegsParams(resolved.signals?.legs);
   validateCrouchParams(resolved.actions?.posture?.crouch);
   validateArmStructure(resolved.signals?.arm);
   const op = resolved.signals?.arm?.operating || {};

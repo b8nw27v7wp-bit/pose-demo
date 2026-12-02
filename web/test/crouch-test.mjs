@@ -6,7 +6,9 @@
 //   1) 背身 + 3D 膝角弯、2D 膝角直 → 判「蹲下」；
 //   2) 只有 2D 的深蹲也能判；
 //   3) 站姿 / 单膝跪地 / 腿不可见 → 不判蹲下；
-//   4) 坐姿不会被更高优先级的蹲下吃掉；profile 覆盖阈值生效。
+//   4) 坐着的人不会被更高优先级的蹲下吃掉；profile 覆盖阈值生效；
+//   5) 站着上半身背身、下半身被设备挡住时，Pose 会把腿折进躯干（膝在髋上方）——
+//      legs_trusted=false，不判蹲下、退回上半身直立；同一骨架膝在髋下方时照常判蹲下。
 
 import { SignalEngine } from '../js/signals.js';
 import { ActionEngine, ACTION_CATALOG, POSTURE_IDS } from '../js/actions.js';
@@ -179,6 +181,52 @@ console.log('\n[5] 注册表 / 导出与 profile 覆盖');
   };
   check('legVerticalLt 越界 → 加载时报错',
     throws({ actions: { posture: { crouch: { legVerticalLt: 5 } } } }));
+}
+
+console.log('\n[6] 站着上半身背身（下半身被设备挡住）→ 伪骨架不判蹲下');
+{
+  // 实拍数值（runs/b787-jar-demo-2026-11-26-r2 的 t≈316.3s，airport-profile）：
+  // 工人背对相机站在面板前，下半身被设备挡住；Pose 把腿折进躯干——膝在髋上方
+  // 0.37 个躯干长、踝悬在腰线下方 0.5 个躯干长，2D/3D 膝角都弯、腿竖直比 0.48。
+  // 旧判据据此判出「蹲下」并画出一副折腿骨架；这里锁住修复后的行为。
+  const kp = [
+    [1306.4, 403.4, 1],                    // nose
+    [1441.9, 475.5, 1], [1294.1, 495.8, 1],// shoulders（背身）
+    [1368.0, 593.6, 0.67], [1240.2, 598.4, 0.19],
+    [1205.7, 576.8, 0.48], [1131.6, 626.2, 0.30],
+    [1393.7, 728.7, 1], [1313.0, 736.9, 1],// hips
+    [1274.8, 637.8, 0.73], [1214.4, 678.1, 0.41], // knees（在髋上方）
+    [1181.6, 847.7, 0.53], [1189.1, 865.9, 0.31], // ankles
+  ];
+  const { sig, act } = run(kp, null);
+  check('腿证据不可信（膝在髋上方）', sig.legs_trusted === false,
+    `knee_above_hip=${sig.knee_above_hip_pick?.toFixed(2)}`);
+  check('膝确实在髋上方（>0.3 躯干长）', sig.knee_above_hip_pick > 0.3,
+    `knee_above_hip=${sig.knee_above_hip_pick?.toFixed(2)}`);
+  check('腿证据不可用 → legs_visible=false', sig.legs_visible === false);
+  check('退回上半身推断 → upper_body=true', sig.upper_body === true);
+  check('不判蹲下', act.postureId !== 'crouch', `posture=${act.postureId}`);
+  check('上半身直立照常成立', act.postureId === 'upper_upright', `posture=${act.postureId}`);
+
+  // 同一份骨架把膝拉回髋下方（真蹲的方向）→ 腿证据恢复可信、照常判蹲下：
+  // 证明门槛只挡「膝在髋上方」的伪骨架，不会把背身蹲下整段挡掉。
+  const real = kp.map((p) => p.slice());
+  real[9] = [1150.0, 790.0, 0.73]; real[10] = [1080.0, 800.0, 0.41];
+  const ok = run(real, null);
+  check('膝在髋下方 → 腿证据可信', ok.sig.legs_trusted === true,
+    `knee_above_hip=${ok.sig.knee_above_hip_pick?.toFixed(2)}`);
+  check('膝在髋下方 → 仍判蹲下', ok.act.postureId === 'crouch', `posture=${ok.act.postureId}`);
+}
+
+console.log('\n[7] signals.legs.kneeAboveHipMax 值域校验');
+{
+  const throws = (over) => {
+    try { validateParams(over); return false; } catch { return true; }
+  };
+  check('kneeAboveHipMax=5 → 加载时报错',
+    throws({ signals: { legs: { kneeAboveHipMax: 5 } } }));
+  check('kneeAboveHipMax=0.2 → 通过',
+    !throws({ signals: { legs: { kneeAboveHipMax: 0.2 } } }));
 }
 
 console.log(`\n结果：${pass} 通过，${fail} 失败`);

@@ -43,6 +43,16 @@ const facingTag = (sig) => {
   return '';
 };
 const facingWord = (sig) => facingTag(sig).replace('·', '');
+
+/**
+ * 这条骨架画不画腿（髋以下）。腿证据不可信时（背身/下半身被设备挡住，Pose 把腿折进
+ * 躯干）不画：画出来是一副「蹲姿」骨架，会让人以为判出了蹲下。判定在信号层
+ * （signals.legs_trusted），这里只读结论。看不到该 track 的信号时保持旧行为（画）。
+ */
+function legsDrawable(trackId) {
+  const vd = (lastVerdicts || []).find((v) => v.track_id === trackId);
+  return vd?.sig?.legs_trusted !== false;
+}
 const videoEl = $('video');
 const photoEl = $('photo');
 const canvas = $('overlay');
@@ -394,6 +404,8 @@ applyStoredSettings();
 
 const r1 = (v) => (Number.isFinite(v) ? Math.round(v * 10) / 10 : null);
 const r2 = (v) => (Number.isFinite(v) ? Math.round(v * 100) / 100 : null);
+// r3 = 毫米。世界坐标用 r3：骨长守卫的容差是 20%，1cm 取整（r2）在边界帧会把可用的臂
+// 误判成 bone_blocked，离线回放与页面当场判定出现 1~2 帧差异（2026-12-01 评估器审查实测）。
 const r3 = (v) => (Number.isFinite(v) ? Math.round(v * 1000) / 1000 : null);
 
 function setStatus(text, kind = '') {
@@ -625,7 +637,7 @@ function desiredMultiKey() {
   return `${numPoses}|${cfg.detConf}|${cfg.presenceConf}`;
 }
 
-async function ensureMultiEstimator({ quiet = false } = {}) {
+async function ensureMultiEstimator({ quiet = false, keepForFallback = false } = {}) {
   if (multiReady) return true;
   if (multiInitPromise) return multiInitPromise;
   multiInitPromise = (async () => {
@@ -645,8 +657,12 @@ async function ensureMultiEstimator({ quiet = false } = {}) {
           const key = `${multiNumPoses}|${cfg.detConf}|${cfg.presenceConf}`;
           multiCfgKey = key;
           multiError = null;
-          if (!multiOn) {
+          if (!multiOn && !keepForFallback) {
             // 创建期间用户关掉了多人：实例没人消费，别白占显存；下次打开重新建。
+            // keepForFallback=true 是单人漏检补救（fallbackPersons）：它要的正是
+            // 「没开多人时也有实例」。不保留的话实例建完立刻被关掉、multiReady 仍为 false，
+            // 下一帧再建一次——每帧建/关一个 GPU 图会把 WebGL context 耗尽，
+            // context 被回收后 MediaPipe 会 Aborted、页面主线程卡死（b787_jar 片头实测）。
             closeMultiEstimator();
             multiReady = false;
             multiCfgKey = '';
@@ -692,9 +708,12 @@ function fallbackPersons(v, w, h) {
   if (!singleCfg.fallback || fallbackPoseFailed) return [];
   if (!multiReady) {
     if (!multiInitPromise) {
-      // quiet：用户没开多人，补救失败不该把状态栏改成「多人模型加载失败」
-      ensureMultiEstimator({ quiet: true }).then((ok) => {
-        if (!ok) fallbackPoseFailed = true;
+      // quiet：用户没开多人，补救失败不该把状态栏改成「多人模型加载失败」。
+      // keepForFallback：补救要的实例必须留住（见 ensureMultiEstimator 的同名分支），
+      // 否则每帧重建/关闭 GPU 图，把 WebGL context 耗尽后页面会卡死。
+      ensureMultiEstimator({ quiet: true, keepForFallback: true }).then((ok) => {
+        // 建好但没留住（multiReady 仍为 false）也算失败：补救不能变成每帧重试。
+        if (!ok || !multiReady) fallbackPoseFailed = true;
       }).catch(() => { fallbackPoseFailed = true; });
     }
     return [];
@@ -1481,6 +1500,7 @@ async function analyzeStill(img) {
         for (const p of drawable) {
           drawSkeleton(ctx, p.kp_raw, w, h, {
             points: show.points, clear: first, alpha: p === target ? 1 : 0.4,
+            legs: legsDrawable(p.track_id),
           });
           first = false;
         }
@@ -1955,7 +1975,9 @@ async function loop() {
         // 先画非主目标（淡），最后画主目标（实）：主目标永远在最上层
         let first = true;
         for (const p of nonTarget) {
-          drawSkeleton(ctx, p.kp_raw, w, h, { points: show.points, clear: first, alpha: 0.45 });
+          drawSkeleton(ctx, p.kp_raw, w, h, {
+            points: show.points, clear: first, alpha: 0.45, legs: legsDrawable(p.track_id),
+          });
           first = false;
         }
         for (const p of others) {
@@ -1963,7 +1985,9 @@ async function loop() {
           first = false;
         }
         if (drawTarget) {
-          drawSkeleton(ctx, drawTarget.kp_raw, w, h, { points: show.points, clear: first });
+          drawSkeleton(ctx, drawTarget.kp_raw, w, h, {
+            points: show.points, clear: first, legs: legsDrawable(drawTarget.track_id),
+          });
         }
       }
     } else {
@@ -2080,7 +2104,7 @@ function exportPerson(p) {
     // 世界坐标（米制）：3D 抬臂角/举手判定依赖它。不导出的话，离线评估永远只能走 2D 分支，
     // 评估结果就和页面实际执行的规则不是一回事（见 evaluate.mjs 文件头）。
     kp_world: p.kp_world && p.kp_world.length
-      ? p.kp_world.map(([x, y, z]) => [r2(x), r2(y), r2(z)]) : null,
+      ? p.kp_world.map(([x, y, z]) => [r3(x), r3(y), r3(z)]) : null,
     scale: r2(p.scale),
     score: r2(p.score),
     // 帧尺寸：operating 的设备 ROI 是归一化坐标，离线回放（evaluate.mjs）没有它
@@ -2122,6 +2146,10 @@ function pushLog(ts, p, sig, act, personCount = 1, hands = [], extra = null) {
       // 单腿竖直延伸（蹲下姿态用；背身时远侧腿常被挡住）
       leg_vertical_pick: r2(sig.leg_vertical_pick),
       leg_vertical_pick_side: sig.leg_vertical_pick_side ?? null,
+      // 膝相对髋的高度（正 = 膝在画面里位于髋上方）与腿证据可信度。
+      // 背身 + 下半身被挡时 Pose 会把腿折进躯干：这两个字段说明「为什么判/不判蹲下」。
+      knee_above_hip_pick: r2(sig.knee_above_hip_pick),
+      legs_trusted: sig.legs_trusted !== false,
       // 髋-膝高度差 / 躯干长：蹲下的深度（正=髋在膝下方），也用于排除跪姿/弓步
       hip_knee_drop: r2(sig.hip_knee_drop),
       hip_knee_drop_2d: r2(sig.hip_knee_drop_2d),
@@ -2797,8 +2825,13 @@ function updateUI() {
       const src = kneeSrc === '3d' ? `3D·${kneeSide}` : kneeSrc === '2d' ? `2D·${kneeSide}` : '—';
       const legV = Number.isFinite(sig?.leg_vertical_pick) ? sig.leg_vertical_pick : sig?.leg_vertical;
       const legSide = sig?.leg_vertical_pick_side;
+      const legTrust = sig?.legs_trusted === false
+        ? `，腿证据不可信：膝在髋上方 ${Number.isFinite(sig.knee_above_hip_pick)
+          ? sig.knee_above_hip_pick.toFixed(2) : '?'} 个躯干长（多为人被挡住时模型把腿折进躯干）`
+        : '';
       postureEl.title = `姿态：${postureEl.textContent}（${knee}，${src}`
-        + `${Number.isFinite(legV) ? `，腿竖直比 ${legV.toFixed(2)}${legSide ? `（${legSide} 腿）` : ''}` : ''}）`;
+        + `${Number.isFinite(legV) ? `，腿竖直比 ${legV.toFixed(2)}${legSide ? `（${legSide} 腿）` : ''}` : ''}`
+        + `${legTrust}）`;
     }
   }
 

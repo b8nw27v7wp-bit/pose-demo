@@ -91,6 +91,9 @@
 手势清单来自 `web/js/handshape.js` 的 `SHAPE_LABELS`；
 `manifest-check`、自动标注、评估器都从那里派生。新增动作后先跑 `npm test` 的一致性断言，再采数据。
 
+`head` / `ppe` 是**辅助评估段**（分别给 `headpose-eval` / `ppe-eval`），与动作段共用同一份
+labels；主评估器、自动标注和 `manifest-check` 会跳过它们，不计入动作 TP/FN/FP 或覆盖度。
+
 **变形执行**（每个动作 5~10 次）也要录，并在 labels 里如实标：幅度更小、速度更快/更慢、手臂换一侧。
 它们决定阈值留多少余量，不是"脏数据"。
 
