@@ -10,10 +10,14 @@ import { GESTURE } from './metrics.mjs';
  * 退化成 action。只按 action 建 Map 会让多 track 的行互相覆盖，baseline/sweep/A-B/LOSO
  * 只剩最后一条 track —— 门槛会假绿。
  */
-const rowKey = (r) => `${r?.action ?? ''}\u0000${r?.track ?? ''}`;
+// 行的唯一键：动作 + track + 侧。旧报告没有 side 时该段为空，与聚合行同键（向后兼容）。
+const rowKey = (r) => `${r?.action ?? ''}\u0000${r?.track ?? ''}\u0000${r?.side ?? ''}`;
 
 /** 行在报告里的显示名：多人时带 #track，避免两张表里的同名动作分不清。 */
-const rowLabel = (r) => (r?.track != null ? `${r.action} #${r.track}` : `${r?.action ?? ''}`);
+const rowLabel = (r) => {
+  const side = r?.side ? `/${r.side}` : '';
+  return r?.track != null ? `${r.action}${side} #${r.track}` : `${r?.action ?? ''}${side}`;
+};
 
 function baselineRows(raw) {
   const rows = Array.isArray(raw) ? raw : (Array.isArray(raw?.summary) ? raw.summary : null);
@@ -31,11 +35,16 @@ export function evaluateGates(summary, opts = {}) {
   const {
     minRecall = null, minPrecision = null, maxCountErr = null, maxDrop = 0.05, baseline = null,
     gestureRows = null, minGestureRecall = null, maxGestureAbstain = null,
+    abstain = null, minAbstainPass = null, maxWrongAssert = null,
+    handsOnly = null, minHandsOnlyDecided = null,
     loso = null, maxLosoDrop = null,
   } = opts;
   const violations = [];
   for (const row of summary || []) {
-    const at = row.track != null ? { track: row.track } : {};
+    const at = {
+      ...(row.track != null ? { track: row.track } : {}),
+      ...(row.side ? { side: row.side } : {}),
+    };
     if (row.recall !== null && Number.isFinite(minRecall) && row.recall < minRecall) {
       violations.push({ action: row.action, ...at, metric: 'recall', value: row.recall, threshold: minRecall, kind: 'min' });
     }
@@ -75,6 +84,50 @@ export function evaluateGates(summary, opts = {}) {
       }
     }
   }
+  // 弃权门槛：只对「真的标了 abstain 段」的数据生效。没有数据就报 missing，
+  // 否则空素材会全绿——这与手势门槛同一理由。
+  const abstainGate = Number.isFinite(minAbstainPass) || Number.isFinite(maxWrongAssert);
+  if (abstainGate) {
+    if (!abstain || !abstain.segments) {
+      violations.push({
+        action: '(abstain)', metric: 'abstainPass', kind: 'missing',
+        threshold: minAbstainPass ?? maxWrongAssert,
+        message: '门槛需要带 abstain 标注的素材（信息不足时应当弃权的段）',
+      });
+    } else {
+      if (Number.isFinite(minAbstainPass) && abstain.passRate !== null
+        && abstain.passRate < minAbstainPass) {
+        violations.push({
+          action: '(abstain)', metric: 'abstainPass', value: abstain.passRate,
+          threshold: minAbstainPass, kind: 'min',
+        });
+      }
+      if (Number.isFinite(maxWrongAssert) && abstain.wrongFrameRate !== null
+        && abstain.wrongFrameRate > maxWrongAssert) {
+        violations.push({
+          action: '(abstain)', metric: 'wrongAssert', value: abstain.wrongFrameRate,
+          threshold: maxWrongAssert, kind: 'max',
+        });
+      }
+    }
+  }
+  // hands-only：手势判成 decided 的比例（unknown/edge 是弃权，不算错，但太高说明
+  // 「只有手」这条路径实际没给出信息）。
+  const handsOnlyGate = Number.isFinite(minHandsOnlyDecided);
+  if (handsOnlyGate) {
+    if (!handsOnly || !handsOnly.hands) {
+      violations.push({
+        action: '(hands_only)', metric: 'handsOnlyDecided', kind: 'missing',
+        threshold: minHandsOnlyDecided,
+        message: '门槛需要带 hands_only 帧的导出（perception.handsOnly 打开）',
+      });
+    } else if (handsOnly.decidedRate !== null && handsOnly.decidedRate < minHandsOnlyDecided) {
+      violations.push({
+        action: '(hands_only)', metric: 'handsOnlyDecided', value: handsOnly.decidedRate,
+        threshold: minHandsOnlyDecided, kind: 'min',
+      });
+    }
+  }
   if (baseline) {
     const base = baselineRows(baseline);
     // 精确键（action + track）查不到时，若该动作在 baseline 里只有一行，回退到它：
@@ -102,6 +155,7 @@ export function evaluateGates(summary, opts = {}) {
         if (row[metric] < floor) {
           violations.push({
             action: row.action, ...(row.track != null ? { track: row.track } : {}),
+            ...(row.side ? { side: row.side } : {}),
             metric, value: row[metric],
             threshold: floor, baseline: b[metric], kind: 'baseline',
           });
@@ -132,6 +186,7 @@ export function evaluateGates(summary, opts = {}) {
             violations.push({
               action: `${d.action}（留出 ${fold.subject}）`,
               ...(d.track != null ? { track: d.track } : {}),
+              ...(d.side ? { side: d.side } : {}),
               metric: `loso_${metric}`,
               value: delta, threshold: -maxLosoDrop, kind: 'loso',
             });
@@ -142,13 +197,16 @@ export function evaluateGates(summary, opts = {}) {
   }
   const configured = Number.isFinite(minRecall) || Number.isFinite(minPrecision)
     || Number.isFinite(maxCountErr) || !!baseline || gestureGate
+    || abstainGate || handsOnlyGate
     || Number.isFinite(maxLosoDrop);
   return {
     configured,
     passed: violations.length === 0,
     thresholds: {
       minRecall, minPrecision, maxCountErr, maxDrop, baseline: !!baseline,
-      minGestureRecall, maxGestureAbstain, maxLosoDrop,
+      minGestureRecall, maxGestureAbstain,
+      minAbstainPass, maxWrongAssert, minHandsOnlyDecided,
+      maxLosoDrop,
     },
     violations,
   };
@@ -204,13 +262,17 @@ export function diffSummary(baseRows, rows, actionsFilter = null) {
     const a = base.get(ka) || byKey.get(ka);
     const b = base.get(kb) || byKey.get(kb);
     return String(a?.action ?? '').localeCompare(String(b?.action ?? ''))
-      || ((a?.track ?? -1) - (b?.track ?? -1));
+      || ((a?.track ?? -1) - (b?.track ?? -1))
+      || String(a?.side ?? '').localeCompare(String(b?.side ?? ''));
   });
   return keys.map((key) => {
     const r = byKey.get(key);
     const b = base.get(key) || {};
     const meta = r || b;
-    const extra = meta?.track != null ? { track: meta.track } : {};
+    const extra = {
+      ...(meta?.track != null ? { track: meta.track } : {}),
+      ...(meta?.side ? { side: meta.side } : {}),
+    };
     // 变体里整行消失（例如误报被压到 0）也是一种变化，不能静默丢掉
     if (!r) {
       return {
@@ -240,7 +302,8 @@ export function compareSummaries(aRows, bRows) {
     const a = aMap.get(ka) || bMap.get(ka);
     const b = aMap.get(kb) || bMap.get(kb);
     return String(a?.action ?? '').localeCompare(String(b?.action ?? ''))
-      || ((a?.track ?? -1) - (b?.track ?? -1));
+      || ((a?.track ?? -1) - (b?.track ?? -1))
+      || String(a?.side ?? '').localeCompare(String(b?.side ?? ''));
   });
   return keys.map((key) => {
     const a = aMap.get(key) || {};
@@ -249,6 +312,7 @@ export function compareSummaries(aRows, bRows) {
     const row = {
       action: meta.action,
       ...(meta.track != null ? { track: meta.track } : {}),
+      ...(meta.side ? { side: meta.side } : {}),
       recallA: a.recall ?? null, recallB: b.recall ?? null, recallDelta: deltaOrNull(a.recall, b.recall),
       precisionA: a.precision ?? null, precisionB: b.precision ?? null, precisionDelta: deltaOrNull(a.precision, b.precision),
       countErrA: a.countErr ?? null, countErrB: b.countErr ?? null, countErrDelta: deltaOrNull(a.countErr, b.countErr),
@@ -257,6 +321,62 @@ export function compareSummaries(aRows, bRows) {
       .some((x) => x !== null && Math.abs(x) > 1e-9);
     return row;
   });
+}
+
+/**
+ * 场景 / 条件分组的 A/B：每组下逐动作比较（Δ = B − A）。
+ * 两套 profile 用的是同一份 labels，所以分组标签本身不变，变的是每组的判定结果；
+ * 某一组只在 A 或 B 里出现时也保留（段数变化本身就是信息）。
+ */
+export function compareGroupSummaries(a, b, key = 'scene') {
+  const rowsA = new Map((a?.rows || []).map((g) => [g[key], g]));
+  const rowsB = new Map((b?.rows || []).map((g) => [g[key], g]));
+  const names = [...new Set([...rowsA.keys(), ...rowsB.keys()])].sort((x, y) => {
+    const xx = String(x); const yy = String(y);
+    if (xx.startsWith('(')) return 1;    // (未标注)/(无条件) 放最后
+    if (yy.startsWith('(')) return -1;
+    return xx.localeCompare(yy);
+  });
+  return names.map((name) => {
+    const ga = rowsA.get(name);
+    const gb = rowsB.get(name);
+    return {
+      [key]: name,
+      segmentsA: ga?.segments ?? null,
+      segmentsB: gb?.segments ?? null,
+      deltas: compareSummaries(ga?.summary || [], gb?.summary || []),
+    };
+  });
+}
+
+const abstainPick = (x) => (x ? {
+  segments: x.segments, passed: x.passed, failed: x.failed,
+  frames: x.frames, wrongFrames: x.wrongFrames,
+  passRate: x.passRate ?? null, wrongFrameRate: x.wrongFrameRate ?? null,
+} : null);
+
+/** 弃权段 A/B：通过率与误断言率是「越大/越小越好」的两个方向，只报 Δ，不在这里判好坏。 */
+export function compareAbstain(a, b) {
+  if (!(a?.segments > 0) && !(b?.segments > 0)) return null;
+  return {
+    a: abstainPick(a), b: abstainPick(b),
+    passRateDelta: deltaOrNull(a?.passRate, b?.passRate),
+    wrongFrameRateDelta: deltaOrNull(a?.wrongFrameRate, b?.wrongFrameRate),
+  };
+}
+
+/** hands-only A/B：decided 比例是唯一可比的连续量；帧/手数只做提示（采样可能不同）。 */
+export function compareHandsOnly(a, b) {
+  if (!(a?.frames > 0) && !(b?.frames > 0)) return null;
+  const pick = (x) => (x ? {
+    clips: x.clips, frames: x.frames, hands: x.hands,
+    decided: x.decided, unknown: x.unknown, edge: x.edge,
+    decidedRate: x.decidedRate ?? null,
+  } : null);
+  return {
+    a: pick(a), b: pick(b),
+    decidedRateDelta: deltaOrNull(a?.decidedRate, b?.decidedRate),
+  };
 }
 
 /** 同一批素材、同一份 labels，逐段比较两份参数下的判定是否变化。 */
@@ -274,6 +394,7 @@ export function compareSegments(clipsA, clipsB) {
       out.push({
         clip: a.clip,
         action: sa.action,
+        ...(sa.side ? { side: sa.side } : {}),
         sec: sa.fail?.sec ?? sb.fail?.sec ?? null,
         aPass: sa.pass,
         bPass: sb.pass,

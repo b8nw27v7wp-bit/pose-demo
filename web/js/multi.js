@@ -186,6 +186,58 @@ export function classifyHandsByTrack(hands, ts, stabilizers, ownerOf, classify =
 }
 
 /**
+ * 无人体可归属时的手势分类（hands-only）。
+ *
+ * 与 `classifyHandsByTrack` 的区别：
+ *   1) 归属一律忽略（`ownerOf = () => 0`）；
+ *   2) 侧别回到**模型原始输出**。适用场景里手可能刚被 `assignHands()` 按「伪人」
+ *      的腕点纠正过左右（`handedness` 被改写、`handedness_raw` 保留原值）——
+ *      伪人的腕点本身就是坏的，不能拿它决定左右。`side_from`/`side` 一并清掉，
+ *      表示「没有人体几何可用，侧别只来自手部模型」。
+ * 适用两种帧：
+ *   a) 姿态模型整帧 0 人，只剩手（手伸进画面、设备特写）；
+ *   b) 姿态模型凑出一个「人」但被 `personGate` 的手部包含门剔除——伪人是假的，
+ *      手是真的，不能跟着伪人一起丢掉。
+ * 调用方必须传**独立**的稳定器实例（不要用 track 的），否则人重新出现时会串手势。
+ *
+ * @returns {Array} 分类后的手列表（每项带 cls.shape / cls.label）
+ */
+export function classifyHandsOnly(hands, ts, stabilizers, { classify = classifyHand } = {}) {
+  const raw = (hands || []).map((hd) => {
+    if (!hd) return hd;
+    const out = { ...hd };
+    if (hd.handedness_raw && hd.handedness !== hd.handedness_raw) {
+      out.handedness = hd.handedness_raw;
+    }
+    delete out.side;
+    delete out.side_from;
+    return out;
+  });
+  return classifyHandsByTrack(raw, ts, stabilizers, () => 0, classify).list;
+}
+
+/**
+ * 静态图片的手势收敛：用合成时间戳把稳定器推进到 `streak` 满足为止。
+ *
+ * 为什么需要：`HandShapeStabilizer` 冷启动的 `last='unknown'`，同一手势要连续命中
+ * `streak`（默认 3）次才切换。静态图片只推理一帧，只调一次 `classifyHandsByTrack`
+ * 会永远返回 unknown——「只有手」的图片因此一直显示「—」。
+ * 有人时的静态路径已经把同一帧重复喂 `STILL_SETTLE_FRAMES` 次，这里给 hands-only
+ * 路径同一口径。stepMs 必须小于稳定器的 keepMs（默认 250ms），否则每次都被过期重置。
+ *
+ * @returns {Array} 最后一次分类后的整帧列表
+ */
+export function classifyHandsByTrackSettled(
+  hands, ts, stabilizers, ownerOf, { frames = 12, stepMs = 100, classify = classifyHand } = {},
+) {
+  let list = [];
+  for (let i = 0; i < frames; i++) {
+    list = classifyHandsByTrack(hands, ts + i * stepMs, stabilizers, ownerOf, classify).list;
+  }
+  return list;
+}
+
+/**
  * 把 assignHands() 的槽位重新绑定到分类后的手对象。
  * 槽位结构 {L,R,list} 不变，PersonPipelines 读的仍是 hands.L.cls.shape。
  */

@@ -30,6 +30,9 @@ export const DEFAULT_PARAMS = {
     // 实测（MediaPipe world）肩宽 0.315m / 躯干长 0.489m ≈ 1.55；2D 正面视角会更小，
     // 取 1.4 折中。只影响尺度归一化，阈值仍按躯干长拟合。
     shoulderToTorso: 1.4,
+    // 髋刚离开画面（遮挡/上半身构图）时，沿用本人最后一次实测躯干长的时长（ms）。
+    // 超过后改用 shoulderToTorso 估算；0 = 关闭（立即改用肩宽比例）。
+    scaleHoldMs: 800,
     // —— 3D（worldLandmarks）——
     // 默认只开「语义与 2D 直接可比」的两类：关节角、直立度。
     // legVertical / ratios 的量纲相对 2D 有系统性偏移（3D 腿长/躯干 ≈2.0，2D 约 1.3），
@@ -46,12 +49,22 @@ export const DEFAULT_PARAMS = {
     },
     // 一阶差分：角速度（度/秒）
     velocity: { minCutoff: 3.0, beta: 0.05, minDtMs: 8, maxDtMs: 500 },
-    // 短时遮挡外推：可见性掉下去但不超过这个时长时，按最后速度外推并标记 extrapolated
-    occlusion: { maxExtrapMs: 300 },
-    // 上半身姿态的几何门：人体上半身框通常「高于宽」。横着的框多半是手臂/设备特写
-    // 被模型当成人（refuel 样例实测：手+油枪特写 bbox 220×147、scale 100，被凑成躯干）。
-    // minAspect = 高/宽 的下限；bbox 缺失时不设门。
-    upperBody: { minAspect: 0.9 },
+    // 短时遮挡外推：可见性掉下去但不超过这个时长时，按最后速度外推并标记 extrapolated。
+    // boneConstraint：外推点同时受「父关节 + 最后已知骨长」约束（腕/肘/膝/踝），
+    // 避免常速度外推把被挡住的腕点漂到躯干另一侧。min/maxRatio 是骨长容差倍数。
+    occlusion: {
+      maxExtrapMs: 300,
+      boneConstraint: { enabled: true, minRatio: 0.6, maxRatio: 1.5 },
+    },
+    // 上半身姿态的几何门：以「躯干明确朝上」为主要判据，高宽比只在躯干接近水平/倒置时兜底。
+    //   之前只用高/宽 ≥ minAspect：手臂张开、背身手肘外张、伏在设备上作业都会让 bbox
+    //   比高还宽，于是真实上半身被整段判成 null（2026-11-27 在 b787/变压器素材回放：
+    //   270/730、126/183 个「肩+髋可见」帧被这一道门挡掉）。
+    //   minAspect：高/宽的下限，仅在 uprightness ≤ wideMinUpright 时生效。
+    //   wideMinUpright：宽框仍算上半身的最小直立度。0.2≈78°（距竖直），
+    //   能放进「伏身作业」但挡住躯干横向/倒置的「手+设备特写伪人」。
+    //   bbox 缺失时不设门。
+    upperBody: { minAspect: 0.9, wideMinUpright: 0.2 },
     // 腿证据可信度（2026-11-26 蹲下误报修复）：背身 + 下半身被设备挡住/出画时，Pose 会
     // 把腿「折进躯干」——膝盖落到髋上方、脚踝悬在腰线附近，2D 骨架看着就是一个蹲姿，
     // 3D 膝角也跟着弯（world 由同一批坏点拟合）。真人站立/半蹲/深蹲的膝盖都在髋下方；
@@ -70,6 +83,9 @@ export const DEFAULT_PARAMS = {
     bodyFacing: {
       enabled: true,
       visMin: 0.3,        // 0~1，肩点可见性下限
+      // 肩线不可用、退回髋线时的髋点可见性下限。默认取信号层的 minTorsoVis(0.4)：
+      // 髋点低于这个值连 scale 都不采信，拿它判朝向只会把方位角转错。
+      hipVisMin: 0.4,
       frontMax: 45,       // |yaw| ≤ 此值 → 正面（度）
       backMin: 135,       // |yaw| ≥ 此值 → 背面（度）；两者之间为侧对
       sideRatio: 0.3,     // 2D 肩宽/躯干长 < 此值 → 侧对（实测侧面 P90≈0.27、正面 P50≈0.51）
@@ -77,6 +93,10 @@ export const DEFAULT_PARAMS = {
       // 低于此置信度只报告朝向、不参与方位角换算（宁可退回相机口径，也别用坏肩线转角度）
       minConfidence: 0.35,
       holdMs: 200,        // 朝向状态去抖：稳定这么久才切换（只影响 UI/导出）
+      // 3D yaw 的圆周平滑时间常数（ms）。肩线在遮挡/特写下逐帧抖，直接进
+      // azimuth_body 会让背身的前伸/指向断续命中。0 = 关闭（用原始 yaw）。
+      // 只影响方位角换算用的 yaw_smooth，导出的 body.yaw 仍是原始值。
+      yawSmoothMs: 200,
     },
     // 头部朝向（yaw/pitch/roll）：不依赖躯干/髋，只有头部 9 点也能判。
     // 用于设备特写、头~胸构图、只有半个头出镜的场景。
@@ -387,6 +407,11 @@ export const DEFAULT_PARAMS = {
       target: 'largest',
       targetMinAspect: 0.9,
     },
+    // 画面里只有手（手伸进画面、设备特写、头肩以下全出画）时，姿态模型检出 0 人，
+    // 手部推理原本被整段跳过。打开后无人的帧仍跑整帧 HandLandmarker：结果只用于
+    // 显示手型/手势，不归属到任何人、不判定任何身体动作（没有人体就没有信号）。
+    // 关闭可恢复旧行为（无人帧不付手部推理成本）。
+    handsOnly: { enabled: true },
 
     // 人物有效性门：低清晰度特写里 MediaPipe 会把「手 + 取样管/瓶子」补成一个完整的人
     // （2026-11-17 light_tube 实测：鼻子/双肩/双髋可见性都接近 1，但 bbox 是 62×599 的
@@ -713,6 +738,7 @@ function validateBodyFacingParams(cfg = null) {
     return v;
   };
   num('visMin', 0, 1);
+  num('hipVisMin', 0, 1);
   const frontMax = num('frontMax', 0, 90);
   const backMin = num('backMin', 90, 180);
   if (!(frontMax < backMin)) {
@@ -727,6 +753,106 @@ function validateBodyFacingParams(cfg = null) {
   if (cfg.holdMs < 0 || !Number.isFinite(cfg.holdMs)) {
     throw new Error(
       `参数组合非法：signals.bodyFacing.holdMs=${JSON.stringify(cfg.holdMs)} 必须 >= 0（0 = 关闭去抖）。`,
+    );
+  }
+  if (cfg.yawSmoothMs != null && (!Number.isFinite(cfg.yawSmoothMs) || cfg.yawSmoothMs < 0)) {
+    throw new Error(
+      `参数组合非法：signals.bodyFacing.yawSmoothMs=${JSON.stringify(cfg.yawSmoothMs)} `
+      + '必须 >= 0（0 = 关闭 yaw 平滑）。',
+    );
+  }
+}
+
+/**
+ * 遮挡外推参数校验（`signals.occlusion`）。
+ *
+ * `boneConstraint` 的容差写反（minRatio > maxRatio、或区间不含 1）时，外推点会被
+ * 夹到不可能的距离上，腕/膝角会持续漂；`occlusion: null` 则让 SignalEngine 构造时
+ * 读 `maxExtrapMs` 抛 TypeError，整页停摆。两者都在加载期拦住。
+ *
+ * @param {object} occ 已合并默认值的 signals.occlusion
+ * @throws {Error} 结构或值域非法时
+ */
+function validateOcclusionParams(occ = null) {
+  if (!isPlain(occ)) {
+    throw new Error(`参数组合非法：signals.occlusion=${JSON.stringify(occ)} 必须是对象。`);
+  }
+  const maxExtrapMs = occ.maxExtrapMs;
+  if (typeof maxExtrapMs !== 'number' || !Number.isFinite(maxExtrapMs) || maxExtrapMs < 0) {
+    throw new Error(
+      `参数组合非法：signals.occlusion.maxExtrapMs=${JSON.stringify(maxExtrapMs)} 必须 >= 0。`,
+    );
+  }
+  const bc = occ.boneConstraint;
+  if (bc == null) return;
+  if (!isPlain(bc)) {
+    throw new Error(`参数组合非法：signals.occlusion.boneConstraint=${JSON.stringify(bc)} 必须是对象。`);
+  }
+  // 必须是真布尔：`"false"` 在 KpFilter 的 `enabled !== false` 里会被当成开启。
+  if (bc.enabled != null && typeof bc.enabled !== 'boolean') {
+    throw new Error(
+      `参数组合非法：signals.occlusion.boneConstraint.enabled=${JSON.stringify(bc.enabled)} `
+      + '必须是布尔值。',
+    );
+  }
+  if (bc.enabled === false) return;
+  const minR = bc.minRatio;
+  const maxR = bc.maxRatio;
+  if (typeof minR !== 'number' || !Number.isFinite(minR) || !(minR > 0 && minR <= 1)) {
+    throw new Error(
+      `参数组合非法：signals.occlusion.boneConstraint.minRatio=${JSON.stringify(minR)} `
+      + '必须在 (0, 1] 之间。',
+    );
+  }
+  if (typeof maxR !== 'number' || !Number.isFinite(maxR) || !(maxR >= 1 && maxR <= 3)) {
+    throw new Error(
+      `参数组合非法：signals.occlusion.boneConstraint.maxRatio=${JSON.stringify(maxR)} `
+      + '必须在 [1, 3] 之间。',
+    );
+  }
+  if (!(minR < maxR)) {
+    throw new Error(
+      `参数组合非法：signals.occlusion.boneConstraint.minRatio=${minR} 必须小于 maxRatio=${maxR}。`,
+    );
+  }
+}
+
+/** `signals.scaleHoldMs`：髋离开画面后沿用本人躯干长的时长。 */
+function validateScaleParams(signals = null) {
+  const v = signals?.scaleHoldMs;
+  if (typeof v !== 'number' || !Number.isFinite(v) || v < 0) {
+    throw new Error(
+      `参数组合非法：signals.scaleHoldMs=${JSON.stringify(v)} 必须 >= 0（0 = 立即改用肩宽比例）。`,
+    );
+  }
+}
+
+/**
+ * 上半身姿态几何门（`signals.upperBody`）的值域校验。
+ *
+ * `wideMinUpright` 写成负数会让所有宽框都算上半身（包括横向的设备/手特写伪人）；
+ * 写成 ≥1 则等效于关闭「宽框放行」，真实伏身作业重新被判成 null。两者都不会报错，
+ * 只会静默改变姿态输出，所以在加载期拦住。
+ *
+ * @param {object} ub 已合并默认值的 signals.upperBody
+ * @throws {Error} 值非法时
+ */
+function validateUpperBodyParams(ub = null) {
+  if (!isPlain(ub)) {
+    throw new Error(`参数组合非法：signals.upperBody=${JSON.stringify(ub)} 必须是对象。`);
+  }
+  const minAspect = ub.minAspect;
+  if (typeof minAspect !== 'number' || !Number.isFinite(minAspect) || !(minAspect > 0)) {
+    throw new Error(
+      `参数组合非法：signals.upperBody.minAspect=${JSON.stringify(minAspect)} 必须 > 0`
+      + '（单位：高/宽）。',
+    );
+  }
+  const wide = ub.wideMinUpright;
+  if (typeof wide !== 'number' || !Number.isFinite(wide) || wide < 0 || wide > 1) {
+    throw new Error(
+      `参数组合非法：signals.upperBody.wideMinUpright=${JSON.stringify(wide)} 必须在 0~1 之间`
+      + '（cos 值；0.2≈78°，越大越严）。',
     );
   }
 }
@@ -873,6 +999,16 @@ export function validateParams(overrides = {}) {
   validateHeadParams(resolved.signals?.head);
   validateBodyFacingParams(resolved.signals?.bodyFacing);
   validateLegsParams(resolved.signals?.legs);
+  validateOcclusionParams(resolved.signals?.occlusion);
+  validateScaleParams(resolved.signals);
+  validateUpperBodyParams(resolved.signals?.upperBody);
+  const handsOnly = resolved.perception?.handsOnly;
+  if (!isPlain(handsOnly) || typeof handsOnly.enabled !== 'boolean') {
+    throw new Error(
+      `参数组合非法：perception.handsOnly=${JSON.stringify(handsOnly)} 必须是 `
+      + '{ enabled: boolean }（写 null/字符串会在主循环里静默失效）。',
+    );
+  }
   validateCrouchParams(resolved.actions?.posture?.crouch);
   validateArmStructure(resolved.signals?.arm);
   const op = resolved.signals?.arm?.operating || {};

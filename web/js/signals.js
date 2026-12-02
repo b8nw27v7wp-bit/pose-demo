@@ -11,7 +11,7 @@ import {
 } from './geometry.js';
 import { EquipmentBoxTracker } from './equipment.js';
 import { headPose, headDirection, headDirWord, DirectionHold } from './headpose.js';
-import { bodyFacing } from './bodyfacing.js';
+import { bodyFacing, YawSmoother } from './bodyfacing.js';
 
 // MediaPipe worldLandmarks：米制、原点在髋中心、**y 向下为正**（docs/signals.md §一·五）。
 // 重力方向向量因此是 [0,1,0]；「竖直向上」是 [0,-1,0]。
@@ -339,53 +339,135 @@ export class PhaseSequence {
   }
 }
 
+/** 肢体末端 → 父关节（KPT 名）。只有这些点做骨长约束。 */
+const KPT_PARENT = {
+  elbow_L: 'shoulder_L', wrist_L: 'elbow_L',
+  elbow_R: 'shoulder_R', wrist_R: 'elbow_R',
+  knee_L: 'hip_L', ankle_L: 'knee_L',
+  knee_R: 'hip_R', ankle_R: 'knee_R',
+};
+/** 下标版：父关节在 KPT 里总是排在子点之前，逐点处理时可以直接用已算好的输出。 */
+const PARENT_IDX = Object.fromEntries(
+  Object.entries(KPT_PARENT).map(([child, parent]) => [IDX[child], IDX[parent]]),
+);
+/**
+ * 外推时允许「抬到 visMin」的肢体末端：只有上肢。
+ *
+ * 为什么只放上肢：腕/肘被身体挡住时，用最后骨长 + 父关节位置兜住，可以维持手臂信号的
+ * 连续性（动作层本来就用 `extrapolated` 冻结计数）；下肢则相反——遮挡时把膝/踝
+ * 「补」出来会让站/坐/蹲凭猜测成立，这是文档里明确禁止的失败模式（腿被桌子挡住被判蹲）。
+ * 所以腿仍按原口径给低可见度，保持 fail-closed。
+ */
+const ARM_ENDPOINTS = new Set(['elbow_L', 'elbow_R', 'wrist_L', 'wrist_R']);
+
 /**
  * 关键点滤波器组：每个点两个一维滤波器（x/y）。
  * 可见性掉到阈值以下时：
  *  - 遮挡不超过 maxExtrapMs：按最后一帧速度**常速度外推**，并标记该点 extrapolated；
+ *    启用骨长约束时，外推点还会被拉回「父关节 + 最后已知骨长」的范围内（见下）；
  *  - 超过：退回「保持上一次滤波值」，不再外推。
  * 外推点参与的计数由动作层冻结（signals.extrapolated → 不推进 RepCounter）。
+ *
+ * 为什么加骨长约束：常速度外推只保证「沿最后方向继续走」，不保证「还长在肢体上」。
+ * 腕被身体挡住时，线性外推 300ms 会漂到躯干另一侧，肘角/方位角随之乱跳。用「父关节
+ * （肘/膝）当前可见位置 + 最后已知骨长」约束后，外推点始终落在该肢体应有的半径上，
+ * 方向仍由速度决定——遮挡结束回到真值时跳变更小。
+ *
+ * 约束生效时，上肢末端（肘/腕）的输出可见度抬到 `visMin`：否则下游全部按
+ * `vis >= visMin` 门控，受约束的坐标根本进不了角度/手臂信号（本轮 code review 发现
+ * 的「死计算」）。下肢不抬，遮挡时仍保持不可见，避免站/坐/蹲凭猜测成立。
  */
 export class KpFilter {
-  constructor(opts, visMin = 0.3, maxExtrapMs = 300) {
+  /**
+   * @param {object} opts OneEuro 参数
+   * @param {number} visMin 可见性阈值
+   * @param {number} maxExtrapMs 外推窗口
+   * @param {{enabled?:boolean, minRatio?:number, maxRatio?:number}|null} boneConstraint
+   *   骨长约束（默认 null = 关闭；SignalEngine 从 signals.occlusion.boneConstraint 传入）。
+   */
+  constructor(opts, visMin = 0.3, maxExtrapMs = 300, boneConstraint = null) {
     this.opts = opts;
     this.visMin = visMin;
     this.maxExtrapMs = maxExtrapMs;
+    this.boneCfg = boneConstraint && boneConstraint.enabled !== false
+      ? {
+        minRatio: Number.isFinite(boneConstraint.minRatio) ? boneConstraint.minRatio : 0.6,
+        maxRatio: Number.isFinite(boneConstraint.maxRatio) ? boneConstraint.maxRatio : 1.5,
+      }
+      : null;
     this.fx = {}; this.fy = {};
     this.lastGoodT = {};
+    this.lastBone = {};   // name → { len, ux, uy }：最后一次「子点和父关节都可信」的骨向量
   }
 
   run(kp, tSec) {
-    const out = [];
+    const out = new Array(kp.length);
     const extrapolated = [];
+    const constrained = [];
     kp.forEach(([x, y, v], i) => {
       const name = KPT[i];
       if (!this.fx[name]) { this.fx[name] = new OneEuro(this.opts); this.fy[name] = new OneEuro(this.opts); }
       const fx = this.fx[name];
       const fy = this.fy[name];
+      const pIdx = PARENT_IDX[i];
+      const parentGood = pIdx != null && Array.isArray(kp[pIdx]) && (kp[pIdx][2] ?? 0) >= this.visMin;
       if (v < this.visMin) {
         // 低置信度：不喂滤波器（否则把噪声写进历史）
         const px = fx.xPrev;
         const py = fy.xPrev;
-        if (!Number.isFinite(px) || !Number.isFinite(py)) { out.push([x, y, v]); return; }
+        if (!Number.isFinite(px) || !Number.isFinite(py)) { out[i] = [x, y, v]; return; }
         const lastT = this.lastGoodT[name];
         const gapMs = lastT == null ? Infinity : (tSec - lastT) * 1000;
         if (lastT != null && gapMs <= this.maxExtrapMs) {
           const dt = tSec - lastT;
-          out.push([px + fx.dxPrev * dt, py + fy.dxPrev * dt, v]);
+          let ex = px + fx.dxPrev * dt;
+          let ey = py + fy.dxPrev * dt;
+          // 骨长约束：父关节当前可信时，把外推点投到「父关节 + 骨长」的圆环上。
+          // 方向沿用外推方向；距离被夹在 [minRatio, maxRatio]×最后骨长。
+          let applied = false;
+          const bone = name in this.lastBone ? this.lastBone[name] : null;
+          const pp = parentGood ? out[pIdx] : null;
+          if (this.boneCfg && bone && bone.len > 1e-6 && pp
+            && Number.isFinite(pp[0]) && Number.isFinite(pp[1])) {
+            let ux = ex - pp[0];
+            let uy = ey - pp[1];
+            const d = Math.hypot(ux, uy);
+            if (d < 1e-6) { ux = bone.ux; uy = bone.uy; } else { ux /= d; uy /= d; }
+            const lo = bone.len * this.boneCfg.minRatio;
+            const hi = bone.len * this.boneCfg.maxRatio;
+            const dc = Math.max(lo, Math.min(hi, d || bone.len));
+            ex = pp[0] + ux * dc;
+            ey = pp[1] + uy * dc;
+            applied = true;
+            constrained.push(name);
+          }
+          // 受约束的上肢外推点抬到 visMin，才能进入下游的角度/手臂信号；
+          // 下肢（applied 但不在 ARM_ENDPOINTS）保持低可见度，维持 fail-closed。
+          const vOut = applied && ARM_ENDPOINTS.has(name) ? Math.max(v, this.visMin) : v;
+          out[i] = [ex, ey, vOut];
           extrapolated.push(name);
         } else {
-          out.push([px, py, v]);
+          out[i] = [px, py, v];
         }
         return;
       }
       this.lastGoodT[name] = tSec;
-      out.push([fx.filter(x, tSec), fy.filter(y, tSec), v]);
+      const gx = fx.filter(x, tSec);
+      const gy = fy.filter(y, tSec);
+      out[i] = [gx, gy, v];
+      // 子点和父关节都可信时刷新骨向量（父关节先处理，out[pIdx] 已就绪）。
+      if (pIdx != null && parentGood && out[pIdx]) {
+        const pp = out[pIdx];
+        const bx = gx - pp[0];
+        const by = gy - pp[1];
+        const len = Math.hypot(bx, by);
+        if (len > 1e-6) this.lastBone[name] = { len, ux: bx / len, uy: by / len };
+      }
     });
-    return { kp: out, extrapolated };
+    return { kp: out, extrapolated, constrained };
   }
 
-  reset() { this.fx = {}; this.fy = {}; this.lastGoodT = {}; }
+  reset() { this.fx = {}; this.fy = {}; this.lastGoodT = {}; this.lastBone = {}; }
 }
 
 /** 固定长度中值滤波：抑制尺度锚点的单帧跳变 */
@@ -474,7 +556,9 @@ export class SignalEngine {
       minHits: p.arm.operating.boxMinHits,
       maxAgeMs: p.arm.operating.boxMaxAgeMs,
     });
-    this.kpFilter = new KpFilter(p.smoothing, p.visMin, p.occlusion.maxExtrapMs);
+    this.kpFilter = new KpFilter(
+      p.smoothing, p.visMin, p.occlusion.maxExtrapMs, p.occlusion.boneConstraint,
+    );
     this.angleOpts = { minCutoff: p.smoothing.angleCutoff, beta: p.smoothing.angleBeta };
     this.angleFilters = {};
     this.angleLast = {};       // 每个角度上一次的有效原始值（用于突变剔除）
@@ -486,9 +570,14 @@ export class SignalEngine {
     this.prevElbowSide = null;
     this.scaleWin = new MedianWindow(p.scaleMedianFrames);
     this.scaleWorldWin = new MedianWindow(p.scaleMedianFrames);
-    // 髋不可信时用肩宽换算躯干长；lastScale 记住最后一次可信的躯干长（肩也侧对镜头时兜底）
+    // 髋不可信时用肩宽换算躯干长；lastScale 记住最后一次可信的躯干长（肩也侧对镜头时兜底）。
+    // lastTorsoTs 用来判断「刚离开全身画面」的短时遮挡：这时沿用本人实测的躯干长，
+    // 比换成通用 shoulderToTorso 比例更准（不同体型差 ±15%）。
     this.shoulderToTorso = p.shoulderToTorso;
+    this.scaleHoldMs = Number.isFinite(p.scaleHoldMs) ? p.scaleHoldMs : 800;
     this.lastScale = 0;
+    this.lastTorsoTs = null;
+    this.scaleSource = null;
     this.upFilter2 = new OneEuro(p.smoothing.upright);
     this.upFilter3 = new OneEuro(p.smoothing.upright);
     this.upFilterHead2 = new OneEuro(p.smoothing.upright);
@@ -514,6 +603,11 @@ export class SignalEngine {
     // 腿证据可信度：背身/下半身被挡时 Pose 会把腿折进躯干（膝落到髋上方），
     // 这样凑出来的「蹲姿」不该进判定，也不该画出来（见 params.js signals.legs）。
     this.legsCfg = p.legs || {};
+    // 3D yaw 的圆周平滑：肩线在遮挡/特写下会逐帧抖，方向抖动会直接进入 azimuth_body。
+    // yaw 本身保持原始值导出，平滑值另给 yaw_smooth（只用于方位角换算）。
+    this.bodyYawSmoother = new YawSmoother(
+      Number.isFinite(this.bodyFacingCfg.yawSmoothMs) ? this.bodyFacingCfg.yawSmoothMs : 200,
+    );
   }
 
   reset() {
@@ -528,6 +622,8 @@ export class SignalEngine {
     this.scaleWin.reset();
     this.scaleWorldWin.reset();
     this.lastScale = 0;
+    this.lastTorsoTs = null;
+    this.scaleSource = null;
     this.upFilter2.reset();
     this.upFilter3.reset();
     this.upFilterHead2.reset();
@@ -538,6 +634,7 @@ export class SignalEngine {
     this.headPrev = { yawDir: null, pitchDir: null };
     this.headDirHold.reset();
     this.bodyFacingHold.reset();
+    this.bodyYawSmoother.reset();
   }
 
   /**
@@ -625,25 +722,49 @@ export class SignalEngine {
 
     // 尺度锚点：优先用躯干长（肩中点↔髋中点），滤波 + 中值平滑，异常时退回检测层的值。
     // 上半身构图里髋点不可信（模型是猜的，位置会随躯干一起漂），躯干长会忽大忽小；
-    // 这时改用肩宽 × 人体比例（肩宽≈躯干长/1.4），它同样随距离缩放，量纲保持一致。
-    let scale = Math.hypot(shoulderMid[0] - hipMid[0], shoulderMid[1] - hipMid[1]);
-    if (visHip < this.minTorsoVis) {
+    // 这时分两档：
+    //   1) 刚离开全身画面（≤ scaleHoldMs）→ 沿用本人最后一次实测的躯干长。体型差异
+    //      （肩宽/躯干长）在同一人身上是常量，比换成通用 1.4 比例更准；
+    //   2) 超过保持窗 → 肩宽 × shoulderToTorso（同样随距离缩放，量纲保持一致）。
+    // scale_source 记录本帧原始锚点：上半身/遮挡切换时排障先看它。
+    const torsoScale = Math.hypot(shoulderMid[0] - hipMid[0], shoulderMid[1] - hipMid[1]);
+    let scale;
+    let scaleSource;
+    if (visHip >= this.minTorsoVis && torsoScale > 5) {
+      scale = torsoScale;
+      this.lastScale = torsoScale;
+      this.lastTorsoTs = tSec;
+      scaleSource = 'torso';
+    } else {
+      const heldMs = this.lastTorsoTs == null ? Infinity : (tSec - this.lastTorsoTs) * 1000;
       const shoulderW = Math.hypot(
         P('shoulder_L')[0] - P('shoulder_R')[0],
         P('shoulder_L')[1] - P('shoulder_R')[1],
       );
-      if (shoulderW > 5) scale = shoulderW * this.shoulderToTorso;
-      else if (this.lastScale > 0) scale = this.lastScale;
-    } else if (scale > 5) {
-      this.lastScale = scale;
+      if (this.lastScale > 0 && heldMs <= this.scaleHoldMs) {
+        scale = this.lastScale;
+        scaleSource = 'torso_hold';
+      } else if (shoulderW > 5) {
+        scale = shoulderW * this.shoulderToTorso;
+        scaleSource = 'shoulder';
+      } else if (this.lastScale > 0) {
+        scale = this.lastScale;
+        scaleSource = 'torso_stale';
+      } else {
+        scale = torsoScale;
+        scaleSource = null;
+      }
     }
     scale = this.scaleWin.push(scale);
     // 旧导出/手搓数据可能没有 scale：不能把 undefined 传进 Math.max（结果是 NaN，
     // 后面所有距离比值都会变成 NaN）。没有可用尺度时退回 1，至少保证信号是有限数。
     if (!(scale > 5)) {
       const fallback = Number(person.scale);
-      scale = Number.isFinite(fallback) && fallback > 0 ? Math.max(fallback, 1) : 1;
+      const ok = Number.isFinite(fallback) && fallback > 0;
+      scale = ok ? Math.max(fallback, 1) : 1;
+      scaleSource = ok ? 'detector' : 'fallback';
     }
+    this.scaleSource = scaleSource;
 
     // —— worldLandmarks（米制 3D）：有则优先，无则逐信号退回 2D ——
     const w3 = WC.enabled && person.kp_world && person.kp_world.length >= 33
@@ -750,13 +871,14 @@ export class SignalEngine {
     // 高可见度的鼻/眼点，头部几何不可信（see headpose.js 的门控）。
     let body = {
       enabled: false, facing: 'unknown', facing_raw: 'unknown',
-      yaw: null, yaw_source: null, confidence: 0,
-      side: null, shoulder_ratio: null, width_ratio: null, reasons: [],
+      yaw: null, yaw_smooth: null, yaw_source: null, confidence: 0,
+      side: null, shoulder_ratio: null, hip_ratio: null, width_ratio: null,
+      landmark: null, reasons: [],
     };
     if (this.bodyFacingCfg.enabled !== false) {
       // 2D 侧对判据要的是「躯干长」尺度。髋不可见时 scale 会退回「肩宽 × 1.4」——
       // 用肩宽去除肩宽是循环论证（比值恒 ≈0.71，侧对被判成正/背面）。这种情况把
-      // scale 传 null，让 bodyFacing 明确给 unknown；3D 肩线不受影响。
+      // scale 传 null，让 bodyFacing 明确给 unknown；3D 肩线/髋线不受影响。
       const bodyScale = visHip >= this.minTorsoVis ? scale : null;
       const raw = bodyFacing(kp, w3, { ...this.bodyFacingCfg, scale: bodyScale });
       // 朝向状态去抖只影响 UI/导出；yaw 本身仍是原始值（下游按连续角换算方位）。
@@ -764,7 +886,21 @@ export class SignalEngine {
         'facing', raw.facing, tSec,
         Number.isFinite(this.bodyFacingCfg.holdMs) ? this.bodyFacingCfg.holdMs : 200,
       );
-      body = { enabled: true, ...raw, facing: held, facing_raw: raw.facing };
+      // 只平滑置信度达标的 3D yaw：低置信肩线/髋线本身可能是坏的，喂进去会污染下一帧。
+      // 2D 粗档 yaw（0/±90/180）不平滑。
+      const minConf = Number.isFinite(this.bodyFacingCfg.minConfidence)
+        ? this.bodyFacingCfg.minConfidence : 0.35;
+      let yawSmooth = null;
+      if (raw.yaw_source === '3d' && Number.isFinite(raw.yaw) && raw.confidence >= minConf) {
+        const s = this.bodyYawSmoother.update(raw.yaw, ts);
+        yawSmooth = Number.isFinite(s) ? Math.round(s * 10) / 10 : null;
+      } else if (raw.yaw_source !== '3d') {
+        this.bodyYawSmoother.reset();
+      }
+      body = {
+        enabled: true, ...raw, yaw_smooth: yawSmooth,
+        facing: held, facing_raw: raw.facing,
+      };
     }
 
     // 直立度：优先用躯干轴（髋中点→肩中点），四点都得够可见（单点飘了，中点就在乱动）。
@@ -963,7 +1099,9 @@ export class SignalEngine {
         src = 'blocked';
       } else if (WC.angles && Number.isFinite(a3)) {
         v = a3; src = '3d';
-      } else if (Number.isFinite(a2)) {
+      } else if (ok2d && Number.isFinite(a2)) {
+        // 必须再看 ok2d：OneEuro.filter(NaN) 返回 xPrev，若只判 Number.isFinite(a2)，
+        // 三点不可见时会把上一帧角度当当前值（腿被桌子挡住仍沿用站立膝角 → 误判站立）。
         v = a2; src = '2d';
       }
       angles[k] = v;
@@ -1349,10 +1487,13 @@ export class SignalEngine {
     // 里是 ±180°，原来的相机方位角会把「手在身前」判成「手在身后」（反之亦然）。
     // 没有可信 yaw 时保持 NaN，下游退回相机方位角（与旧行为一致）。
     // 置信度不足的朝向只做 UI/导出，不拿去旋转方位角（坏肩线会把「身前」转到任意方向）。
-    const bodyYawOk = Number.isFinite(body.yaw)
+    // 方位角换算优先用平滑后的 3D yaw（yaw_smooth）；2D 粗档没有平滑值，用原始 yaw。
+    // body.yaw 仍导出原始值，UI/导出与旧数据口径不变。
+    const bodyYawUsed = Number.isFinite(body.yaw_smooth) ? body.yaw_smooth : body.yaw;
+    const bodyYawOk = Number.isFinite(bodyYawUsed)
       && body.confidence >= (Number.isFinite(this.bodyFacingCfg.minConfidence)
         ? this.bodyFacingCfg.minConfidence : 0.35);
-    const bodyYaw = bodyYawOk ? body.yaw : null;
+    const bodyYaw = bodyYawOk ? bodyYawUsed : null;
     const azimBodyOf = (a) => (bodyYaw != null && Number.isFinite(a) ? norm180(a - bodyYaw) : NaN);
     const azimBodyL = azimBodyOf(azimL);
     const azimBodyR = azimBodyOf(azimR);
@@ -1484,13 +1625,24 @@ export class SignalEngine {
     const legsVisible = Number.isFinite(kneePick) && Number.isFinite(legVertical) && legsTrusted;
     // 只有上半身可用：肩、髋都可信（躯干轴成立），但膝/踝不足。
     // 这是「上半身直立/前倾」的唯一依据——没有髋就不猜躯干朝向（见 actions.buildPostures）。
-    // 几何门：上半身框通常高于宽；横着的框多半是手臂/设备特写被模型凑成了人。
+    //
+    // 几何门分两层（2026-11-27）：
+    //   1) 高/宽比 ≥ minAspect：挡住「手+设备特写被凑成人」的横框；
+    //   2) 但只要躯干明确朝上（uprightness > wideMinUpright），宽框就不再否决——
+    //      手臂张开/背身手肘外张/伏在设备上作业都会让 bbox 比高还宽，那仍是真人。
+    //      伏身作业的 uprightness 0.4~0.75，横向/倒置的伪人在 0 以下，两者可分。
     // bbox 缺失（手搓信号/旧数据）时不设门，保持纯逻辑可测。
     const bb = person.bbox;
     const bh = Array.isArray(bb) && bb.length >= 4 ? bb[3] - bb[1] : NaN;
     const bw = Array.isArray(bb) && bb.length >= 4 ? bb[2] - bb[0] : NaN;
-    const uprightBox = !(bw > 0 && bh > 0)
-      || bh >= bw * C.upperBody.minAspect;
+    const ubCfg = C.upperBody || {};
+    const minAspect = Number.isFinite(ubCfg.minAspect) ? ubCfg.minAspect : 0.9;
+    const wideMinUpright = Number.isFinite(ubCfg.wideMinUpright) ? ubCfg.wideMinUpright : 0.2;
+    // 严格的框形状门：near_equipment 的上下文门继续用它（横向框=特写误检的证据），
+    // 行为与旧版逐位一致。upper_body 另用放宽后的 uprightBox（见上）。
+    const uprightBoxStrict = !(bw > 0 && bh > 0) || bh >= bw * minAspect;
+    const uprightBox = uprightBoxStrict
+      || (Number.isFinite(uprightness) && uprightness > wideMinUpright);
     const upperBody = Number.isFinite(uprightness)
       && visShoulder >= this.minTorsoVis
       && visHip >= VIS_MIN
@@ -1560,7 +1712,7 @@ export class SignalEngine {
       && nearOverlap >= nearCfg.minOverlap
       && visShoulder >= nearCfg.minShoulderVis
       && score >= this.minScore
-      && (!nearCfg.requireUprightBox || uprightBox)
+      && (!nearCfg.requireUprightBox || uprightBoxStrict)
       && nearValidity.ok;
 
     // 有效锚点：肩必须在画面里；髋可见时也要求可信。
@@ -1574,6 +1726,9 @@ export class SignalEngine {
       score,
       kp,
       scale,
+      // 本帧尺度锚点：torso / torso_hold / shoulder / torso_stale / detector / fallback。
+      // 上半身构图与遮挡切换时，阈值漂移先查这里（README「已知限制」）。
+      scale_source: this.scaleSource,
       scale_world: scaleWorld,
       bbox: person.bbox,
       angles,

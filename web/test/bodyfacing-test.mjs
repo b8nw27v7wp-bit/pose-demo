@@ -9,7 +9,7 @@
 //   4) 动作层：指向/前平举用 arm_front_body_*，没有该字段的旧信号退回相机版本；
 //   5) profile 值域校验。
 
-import { bodyFacing, bodyFacingText } from '../js/bodyfacing.js';
+import { bodyFacing, bodyFacingText, bodyFacingSourceText, YawSmoother } from '../js/bodyfacing.js';
 import { SignalEngine } from '../js/signals.js';
 import { ActionEngine } from '../js/actions.js';
 import { validateParams } from '../js/params.js';
@@ -127,10 +127,46 @@ console.log('\n[2] 3D 肩线：正面 / 背面 / 左 / 右');
   check('yaw=45 → front（边界含）', bodyFacing(kp, mkWorld({ yaw: 45 }), { scale: 100 }).facing === 'front');
   check('yaw=135 → back（边界含）', bodyFacing(kp, mkWorld({ yaw: 135 }), { scale: 100 }).facing === 'back');
 
-  // 世界肩点不可见时退回 2D
+  // 肩点不可见时：不采信肩线，但髋线可用就退回髋线（背身/遮挡场景）。
+  // mkWorld 的髋点是固定的正/背朝向（w[23] 在画面左、w[24] 在画面右 → 背对）。
   const lowVis = bodyFacing(baseKp({ 1: [120, 100, 0.1], 2: [80, 100, 0.1] }),
     mkWorld({ yaw: 180 }), { scale: 100 });
-  check('肩点不可见 → 不采信 3D', lowVis.yaw_source === null && lowVis.facing === 'unknown');
+  check('肩点不可见 → 不采信肩线 3D', lowVis.landmark === 'hip'
+    && lowVis.reasons.includes('low_shoulder_vis') && lowVis.reasons.includes('hip_line'),
+    `landmark=${lowVis.landmark} reasons=${lowVis.reasons.join(',')}`);
+  check('肩不可见 + 髋线可用 → 仍判出朝向', lowVis.facing === 'back' && lowVis.yaw_source === '3d',
+    `facing=${lowVis.facing} yaw=${lowVis.yaw}`);
+  check('髋线置信度低于肩线（×0.8）', lowVis.confidence <= 0.8, `conf=${lowVis.confidence}`);
+
+  // 肩、髋都不可见才弃权
+  const noLines = bodyFacing(baseKp({
+    1: [120, 100, 0.1], 2: [80, 100, 0.1], 7: [110, 200, 0.1], 8: [90, 200, 0.1],
+  }), mkWorld({ yaw: 180 }), { scale: 100 });
+  check('肩+髋都不可见 → unknown', noLines.facing === 'unknown' && noLines.yaw_source === null,
+    `facing=${noLines.facing} reasons=${noLines.reasons.join(',')}`);
+
+  // 髋线 3D 的 yaw 符号：world 髋线旋转到正面 → front
+  const hipWorld = mkWorld({ yaw: 0 });
+  hipWorld[23] = [0.1, 0, 0]; hipWorld[24] = [-0.1, 0, 0];
+  // 注意：世界坐标左髋应在画面右（x 正）→ front（与肩线同约定）
+  const hipFront = bodyFacing(baseKp({ 1: [120, 100, 0.1], 2: [80, 100, 0.1] }),
+    hipWorld, { scale: 100 });
+  check('髋线 3D：左髋在画面右 → front', hipFront.facing === 'front' && hipFront.landmark === 'hip',
+    `facing=${hipFront.facing} yaw=${hipFront.yaw}`);
+
+  // 髋线退回要求更严的可见度（hipVisMin 默认 0.4，与 signals.minTorsoVis 对齐）：
+  // 0.3~0.4 之间信号层自己都不信这组髋点，朝向层不能比它松。
+  const hipCfgs = (vis) => baseKp({
+    1: [120, 100, 0.1], 2: [80, 100, 0.1],
+    7: [120, 200, vis], 8: [80, 200, vis],
+  });
+  const lowHipVis = bodyFacing(hipCfgs(0.35), null, { scale: 100 });
+  check('髋点可见性 0.35 < hipVisMin(0.4) → unknown', lowHipVis.facing === 'unknown',
+    `facing=${lowHipVis.facing} reasons=${lowHipVis.reasons.join(',')}`);
+  const okHipVis = bodyFacing(hipCfgs(0.45), null, { scale: 100 });
+  check('髋点可见性 0.45 ≥ hipVisMin → 用髋线判朝向',
+    okHipVis.landmark === 'hip' && okHipVis.facing === 'front',
+    `facing=${okHipVis.facing} landmark=${okHipVis.landmark}`);
 
   // 肩宽/躯干长越界 → 置信度下调并记原因
   const wide = mkWorld({ yaw: 0 });
@@ -283,6 +319,17 @@ console.log('\n[5] UI 文案与 profile 值域校验');
   check('背面文案', bodyFacingText({ facing: 'back', yaw: 178, yaw_source: '3d' }).startsWith('背面'));
   check('2D 文案标近似', bodyFacingText({ facing: 'back', yaw: 180, yaw_source: '2d' }).includes('≈'));
   check('未知朝向不编角度', bodyFacingText({ facing: 'unknown', yaw: null }) === '—');
+  // 证据来源必须跟实际用的线走（code review：髋线退回时不能再写「3D 肩线」）
+  check('来源文案：3D 肩线',
+    bodyFacingSourceText({ yaw_source: '3d', landmark: 'shoulder' }) === '3D 肩线');
+  check('来源文案：3D 髋线',
+    bodyFacingSourceText({ yaw_source: '3d', landmark: 'hip' }) === '3D 髋线');
+  check('来源文案：2D 髋宽投影',
+    bodyFacingSourceText({ yaw_source: '2d', landmark: 'hip' }) === '2D 髋宽投影');
+  check('来源文案：无角度 → 无角度', bodyFacingSourceText(null) === '无角度'
+    && bodyFacingSourceText({ yaw_source: null }) === '无角度');
+  check('来源文案：旧数据无 landmark 按肩线处理',
+    bodyFacingSourceText({ yaw_source: '3d' }) === '3D 肩线');
 
   const throws = (over) => {
     try { validateParams(over); return false; } catch { return true; }
@@ -290,9 +337,49 @@ console.log('\n[5] UI 文案与 profile 值域校验');
   check('frontMax >= backMin → 加载时报错', throws({ signals: { bodyFacing: { frontMax: 140 } } }));
   check('sideRatio <= 0 → 报错', throws({ signals: { bodyFacing: { sideRatio: 0 } } }));
   check('holdMs < 0 → 报错', throws({ signals: { bodyFacing: { holdMs: -1 } } }));
+  check('hipVisMin 越界 → 报错', throws({ signals: { bodyFacing: { hipVisMin: 2 } } }));
   check('enabled=false 时不校验其余阈值',
     !throws({ signals: { bodyFacing: { enabled: false, frontMax: 999 } } }));
   check('合法覆盖 → 通过', !throws({ signals: { bodyFacing: { frontMax: 40, backMin: 140 } } }));
+}
+
+console.log('\n[6] yaw 圆周平滑（背身/遮挡时抑制肩线抖动）');
+{
+  const ys = new YawSmoother(200);
+  check('首帧原样返回', near(ys.update(170, 0), 170, 1e-9));
+  const mid = ys.update(190, 100);
+  check('平滑值落在新旧之间', mid > 170 && mid < 190, `yaw=${mid.toFixed(1)}`);
+
+  // 179 → -179 只差 2°；线性滤波会当成 358° 跳变，圆周平滑不会。
+  const wrap = new YawSmoother(200);
+  wrap.update(179, 0);
+  const w = wrap.update(-179, 100);
+  check('±180 环绕不被当成大跳变', Math.abs(Math.abs(w) - 180) < 5, `yaw=${w.toFixed(1)}`);
+
+  // 时间回绕/长断档：直接接受新值，不被旧向量拖住
+  const reset = new YawSmoother(200);
+  reset.update(-170, 0);
+  const jumped = reset.update(10, 5000);
+  check('长断档后直接采用新朝向', near(jumped, 10, 1e-9), `yaw=${jumped}`);
+
+  check('tauMs=0 → 关闭', new YawSmoother(0).update(123, 0) === 123);
+
+  // 信号层：3D yaw 逐帧抖动时，方位角换算用平滑值；body.yaw 仍导出原始值。
+  const mkPerson = (yaw) => ({
+    kp: baseKp(), kp_raw: [], kp_world: mkWorld({ yaw, wristL: [0.16, -0.6, 0.2] }),
+    bbox: [60, 40, 140, 400], scale: 100, score: 0.9, track_id: 0, frame_w: 1000, frame_h: 1000,
+  });
+  const se = new SignalEngine();
+  se.update(mkPerson(170), 0);
+  const jitter = se.update(mkPerson(190), 100);
+  check('body.yaw 仍是原始值', near(Math.abs(jitter.body.yaw), 170, 1), `yaw=${jitter.body.yaw}`);
+  check('yaw_smooth 已平滑（介于 170~190）',
+    Number.isFinite(jitter.body.yaw_smooth) && jitter.body.yaw_smooth > 170 && jitter.body.yaw_smooth < 190,
+    `yaw_smooth=${jitter.body.yaw_smooth}`);
+  check('方位角换算用平滑 yaw',
+    Number.isFinite(jitter.armPose.azimuth_body_L)
+      && Math.abs(jitter.armPose.azimuth_body_L - (jitter.armPose.azimuth_L - jitter.body.yaw_smooth)) < 1e-6,
+    `azim_body=${jitter.armPose.azimuth_body_L}`);
 }
 
 console.log(`\n结果：${pass} 通过，${fail} 失败`);

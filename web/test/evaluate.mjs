@@ -32,13 +32,16 @@ import { replay, personsFromFrame } from './eval/replay.mjs';
 import {
   evaluateClip, summarize, postureConfusion, armCooccurrence, mergeConfusions, mergeArms,
   gestureSummaryIfAny, groupSummaries, temporalStats, parseSegment, gestureFrames,
-  gestureSummary, wilson,
+  gestureSummary, wilson, normalizeScene, mergeSceneLabels, assertionsInRange,
+  conditionTags, sceneFacingOf, summarizeByScene, abstainSummary, handsOnlySummary,
+  conditionSummary, normalizeSide,
 } from './eval/metrics.mjs';
 import {
   fitThresholds, FIT_MIN_SAMPLES, fitToParams, resampleFrames, estimateFps,
 } from './eval/fit.mjs';
 import {
   evaluateGates, sweepVariants, diffSummary, compareSummaries, compareSegments,
+  compareGroupSummaries, compareAbstain, compareHandsOnly,
 } from './eval/gates.mjs';
 import {
   toTimeline, toMarkdown, toCompareMarkdown, autoLabelClip,
@@ -55,6 +58,7 @@ function parseArgs(argv) {
     minRecall: null, minPrecision: null, maxCountErr: null, maxDrop: 0.05,
     allowModelChange: false,
     minGestureRecall: null, maxGestureAbstain: null,
+    minAbstainPass: null, maxWrongAssert: null, minHandsOnlyDecided: null,
     loso: false, maxLosoDrop: null, margin: 0.1, fitOut: null, resample: null,
     fit: false, json: false, quiet: false, timeline: false, autolabel: false, every: 1,
   };
@@ -87,6 +91,9 @@ function parseArgs(argv) {
     else if (a === '--max-count-err') out.maxCountErr = num(next(), '--max-count-err');
     else if (a === '--min-gesture-recall') out.minGestureRecall = num(next(), '--min-gesture-recall');
     else if (a === '--max-gesture-abstain') out.maxGestureAbstain = num(next(), '--max-gesture-abstain');
+    else if (a === '--min-abstain-pass') out.minAbstainPass = num(next(), '--min-abstain-pass');
+    else if (a === '--max-wrong-assert') out.maxWrongAssert = num(next(), '--max-wrong-assert');
+    else if (a === '--min-hands-only-decided') out.minHandsOnlyDecided = num(next(), '--min-hands-only-decided');
     else if (a === '--max-drop') out.maxDrop = num(next(), '--max-drop');
     else if (a === '--loso') out.loso = true;
     else if (a === '--max-loso-drop') out.maxLosoDrop = num(next(), '--max-loso-drop');
@@ -106,6 +113,9 @@ function parseArgs(argv) {
     ['minRecall', '--min-recall'], ['minPrecision', '--min-precision'],
     ['minGestureRecall', '--min-gesture-recall'], ['maxGestureAbstain', '--max-gesture-abstain'],
     ['maxLosoDrop', '--max-loso-drop'], ['margin', '--margin'], ['maxDrop', '--max-drop'],
+    ['minAbstainPass', '--min-abstain-pass'], ['maxWrongAssert', '--max-wrong-assert'],
+    ['minHandsOnlyDecided', '--min-hands-only-decided'],
+    ['maxLosoDrop', '--max-loso-drop'], ['margin', '--margin'],
   ]) {
     if (out[k] !== null && (out[k] < 0 || out[k] > 1)) throw new Error(`${flag} 必须在 0~1 之间`);
   }
@@ -136,6 +146,9 @@ const USAGE = `用法:
   --max-count-err E 计数误差上限（每 20 次的绝对误差）
   --min-gesture-recall R   每种手势的 recall 下限（0~1，帧级）
   --max-gesture-abstain P  手势弃权率上限（unknown / 侧对 / 未检出，0~1）
+  --min-abstain-pass R     abstain 段（信息不足、应弃权）的通过率下限（0~1）
+  --max-wrong-assert P     abstain 段内出现确定姿态/手臂动作的帧占比上限（0~1）
+  --min-hands-only-decided R  hands-only 帧里手势判成 decided 的比例下限（0~1）
   --baseline <报告> 用 --json 导出的旧报告做基线，下降超过 --max-drop（默认 0.05）即失败
   --max-drop R      recall / precision 相对基线允许的下降（0~1，默认 0.05）
   --allow-model-change  允许 baseline 与当前数据使用不同物体模型（默认拒绝比较）
@@ -150,9 +163,12 @@ const USAGE = `用法:
   --resample <fps>  把素材按目标帧率重采样后再评估，报告帧率敏感性（15 fps 验收用）
 
 labels 文件格式见 docs/eval.md。反例写法：{\"action\":\"onHips\",\"expect\":false} 或 \"!onHips\"；
-\"none\" = 姿态和手臂都不许出现；\"noArm\" = 姿态不限，但不许有手臂动作。
+\"none\" = 姿态和手臂都不许出现；\"noArm\" = 姿态不限，但不许有手臂动作；
+\"abstain\" = 信息不足：不许出现确定姿态（站/坐/蹲）和手臂动作，upper_* 与 null 允许。
 手势段：{\"action\":\"gesture\",\"hand\":\"L\",\"shape\":\"fist\",\"startSec\":1,\"endSec\":3}；
-\"!gesture\" 或 expect:false 是反例，shape 仍写在段里。`;
+\"!gesture\" 或 expect:false 是反例，shape 仍写在段里。
+scene 标签（back / occluded / lost_kp / upper_body / hands_only …）可写在素材或段上，
+报告按标签分组；一个段可以属于多个场景，各场景 n 不可相加。`;
 
 // —— 主流程 -------------------------------------------------------------
 
@@ -169,7 +185,7 @@ function runEvaluation(loaded, params, { confusion = true } = {}) {
     totalFrames += item.frames.length;
     if (!item.labels) continue;
     const timeline = replay(item.frames, params);
-    clips.push(evaluateClip(item.frames, item.labels, timeline));
+    clips.push(evaluateClip(item.frames, item.labels, timeline, { params }));
     if (confusion) {
       confusions.push(postureConfusion(timeline, item.labels, item.frames));
       arms.push(armCooccurrence(timeline));
@@ -183,6 +199,10 @@ function runEvaluation(loaded, params, { confusion = true } = {}) {
     confusion: confusion ? { postures: mergeConfusions(confusions), arms: mergeArms(arms) } : null,
     temporal: temporalStats(clips),
     gestures: gestureSummaryIfAny(clips),
+    scenes: summarizeByScene(clips),
+    abstain: abstainSummary(clips),
+    handsOnly: handsOnlySummary(clips),
+    conditions: conditionSummary(clips),
   };
 }
 
@@ -318,6 +338,16 @@ async function runSingle(args, loaded, profile) {
   }
 
   const run = runEvaluation(evalLoaded, profile.params);
+  // 新门槛（弃权 / hands-only）也必须算进「没有素材就不准绿灯」的判断。
+  const gatesWanted = args.minRecall !== null || args.minPrecision !== null
+    || args.maxCountErr !== null || !!args.baseline
+    || args.minGestureRecall !== null || args.maxGestureAbstain !== null
+    || args.minAbstainPass !== null || args.maxWrongAssert !== null
+    || args.minHandsOnlyDecided !== null
+    || args.maxLosoDrop !== null;
+  // 完全没有带 labels 的素材：报「门槛需要带 labels」，不要只说「没有可评估的段」。
+  if (gatesWanted && !run.clips.length) throw new Error('门槛需要带 labels 的素材');
+  if (args.sweep && !run.clips.length) throw new Error('--sweep 需要带 labels 的素材');
   // 空素材 + 门槛 = 假通过。宁可报错，也不要让 CI 在"什么都没测"时给绿灯。
   // 注意 clips 非空只代表「有 labels 文件」：labels 里只有空 segments 或只有 head/ppe
   // 辅助段时，评估段数是 0，门槛同样会空跑成绿。
@@ -396,6 +426,11 @@ async function runSingle(args, loaded, profile) {
     confusion: run.confusion,
     temporal: run.temporal,
     gestures: run.gestures,
+    // 场景 / 弃权 / hands-only / 条件分桶：全部来自同一次 replay，不需要额外跑模型。
+    scenes: run.scenes,
+    abstain: run.abstain,
+    handsOnly: run.handsOnly,
+    conditions: run.conditions,
     groups: {
       camera: groupSummaries(run.clips, 'camera'),
       subject: groupSummaries(run.clips, 'subject'),
@@ -409,6 +444,11 @@ async function runSingle(args, loaded, profile) {
       gestureRows: run.gestures,
       minGestureRecall: args.minGestureRecall,
       maxGestureAbstain: args.maxGestureAbstain,
+      abstain: run.abstain,
+      minAbstainPass: args.minAbstainPass,
+      maxWrongAssert: args.maxWrongAssert,
+      handsOnly: run.handsOnly,
+      minHandsOnlyDecided: args.minHandsOnlyDecided,
       loso,
       maxLosoDrop: args.maxLosoDrop,
     }),
@@ -456,16 +496,25 @@ async function runCompare(args, loaded, a, b) {
       label: a.label, model: a.model, paramsHash: a.hash,
       models: infoA.models, modelWarning: infoA.warning,
       summary: summaryA, confusion: runA.confusion, temporal: runA.temporal,
+      scenes: runA.scenes, abstain: runA.abstain, handsOnly: runA.handsOnly,
+      conditions: runA.conditions,
     },
     b: {
       label: b.label, model: b.model, paramsHash: b.hash,
       models: infoB.models, modelWarning: infoB.warning,
       summary: summaryB, confusion: runB.confusion, temporal: runB.temporal,
+      scenes: runB.scenes, abstain: runB.abstain, handsOnly: runB.handsOnly,
+      conditions: runB.conditions,
     },
     totalFrames: runA.totalFrames,
     clipCount: runA.clips.length,
     deltas: compareSummaries(summaryA, summaryB),
     changes: compareSegments(runA.clips, runB.clips),
+    // 场景 / 条件 / 弃权 / hands-only 的 A/B：以前只比较按动作汇总，A/B 时这些口径看不见。
+    sceneDeltas: compareGroupSummaries(runA.scenes, runB.scenes, 'scene'),
+    conditionDeltas: compareGroupSummaries(runA.conditions, runB.conditions, 'condition'),
+    abstain: compareAbstain(runA.abstain, runB.abstain),
+    handsOnly: compareHandsOnly(runA.handsOnly, runB.handsOnly),
   };
 
   if (args.json) {
@@ -515,6 +564,9 @@ async function main() {
       args.maxCountErr !== null && '--max-count-err',
       args.minGestureRecall !== null && '--min-gesture-recall',
       args.maxGestureAbstain !== null && '--max-gesture-abstain',
+      args.minAbstainPass !== null && '--min-abstain-pass',
+      args.maxWrongAssert !== null && '--max-wrong-assert',
+      args.minHandsOnlyDecided !== null && '--min-hands-only-decided',
     ].filter(Boolean);
     if (unsupported.length) {
       throw new Error(`--compare 是信息性的对比，不支持：${unsupported.join('、')}`);
@@ -578,6 +630,10 @@ export {
   evaluateGates, sweepVariants, diffSummary, compareSummaries, compareSegments,
   toMarkdown, toCompareMarkdown, autoLabelClip, pairsFromDir,
   objectsInfo, formatObject, objectModelChange,
+  compareGroupSummaries, compareAbstain, compareHandsOnly,
+  normalizeScene, mergeSceneLabels, assertionsInRange, conditionTags, sceneFacingOf,
+  summarizeByScene, abstainSummary, handsOnlySummary, conditionSummary,
+  normalizeSide,
 };
 
 // 只有直接运行时才走 CLI；被单测 import 时只暴露函数

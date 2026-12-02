@@ -24,7 +24,7 @@
 | `leg_vertical` | (踝中点 y − 髋中点 y) / `scale` | 无量纲 | 站立≈1.3~1.8，躺平≈0 |
 | `leg_vertical_3d` | (踝−髋) 在重力轴上的投影 / `scale_world` | 无量纲 | 站立≈1.8~2.0，**量纲与 2D 不同** |
 | `knee_vel` / `elbow_vel` | 选中侧角速度（一阶差分） | 度/秒 | 区分「快速往返」与「抖动」 |
-| `extrapolated` | 本帧按最后速度外推的关键点名单 | 名称数组 | 外推期间冻结计数 |
+| `extrapolated` | 本帧按最后速度外推的关键点名单 | 名称数组 | 外推期间冻结计数；上肢约束外推点可进入角度/手臂信号（§一·五） |
 
 **诊断字段**（随信号对象一起给出，不参与阈值）：
 
@@ -95,9 +95,21 @@
 
 - 距最后一次好帧 ≤ `occlusion.maxExtrapMs`（300 ms）：按最后速度**常速度外推**，
   该点进入 `extrapolated`；
+  启用 `occlusion.boneConstraint`（默认开）时，肘/腕/膝/踝这类肢体末端还会被约束在
+  「父关节当前可信位置 + 最后一次好帧的骨长」的圆环上：方向仍由常速度外推决定，距离
+  被夹在 `[minRatio, maxRatio]×骨长`（默认 0.6~1.5）。没有骨长约束时，线性外推 300ms
+  可能把被身体挡住的腕点带到躯干另一侧，肘角/方位角随之跳变；约束的作用是把外推点
+  限制在该肢体应有的半径上，降低这种漂移。父关节也不可见时不做约束（没有可信锚点）。
+- 约束生效时，**上肢末端（肘/腕）的输出可见度抬到 `visMin`**。这不是可选优化：下游
+  的角度/手臂信号全部按 `vis >= visMin` 门控，输出可见度不抬，受约束的坐标就会被全部
+  丢掉，约束等于没算。**下肢不抬**：膝/踝在遮挡时仍保持低可见度，站/坐/蹲不会凭外推点
+  成立（腿被桌子挡住被判蹲是明确要避免的失败模式）。`boneConstraint.enabled=false` 时
+  完全回到旧行为（位置外推但不进入门控信号）。
 - 超过：退回「保持上一次滤波值」，不再外推。
 
 动作层在 `extrapolated` 命中时**冻结相关计数**（不推进、不 abort），见 §六。
+上肢外推点可以维持 ≤300ms 的手臂信号连续性（`reach`/`point`/`oil_sample` 等仍可能成立），
+但 `unreliable` 会带 `extrapolated`、计数不推进；这是「连续性」与「宁可漏判」之间的折中。
 
 ## 二、原语
 
@@ -450,8 +462,9 @@ near_equipment 3/3/2），证明多边形接线没有改变旧语义；`refuel-s
 这是刻意的降级：**宁可漏判，不要拿姿态去猜手的开合**。
 
 动作输出同时给**聚合 flag** 和**逐侧 flag**（`reachingL/R`、`pointingL/R`、`armRaisedL/R`、
-`wavingL/R`、`handAtHeadL/R`、`carryingL/R`、`oilSampleL/R`、`operatingL/R`）。聚合 flag
-保持旧语义，评估器/标签不受影响；逐侧 flag 供界面说明「是哪只手」，也为后续按手拆准确率留好导出字段。
+`wavingL/R`、`handAtHeadL/R`、`carryingL/R`、`oilSampleL/R`、`drainSampleL/R`、`operatingL/R`）。
+聚合 flag 保持旧语义；逐侧 flag 供界面说明「是哪只手」。评估器 labels 写 `"side":"L"|"R"`
+即按 `(动作, 侧)` 单独报 recall/precision（见 `docs/eval.md`「逐侧粒度」）；不写时行为不变。
 
 这些条件与已知误判会显示在 Demo 的「动作识别」面板：悬停动作名看 tooltip，面板下方一行
 按当前帧提示能力缺失（手部模型/3D/髋/单帧）或当前动作最可能错在哪（`web/js/armhint.js`）。
@@ -469,8 +482,11 @@ UI 上要显示这一点，否则用户会怀疑「为什么我蹲了他没数�
    置信度 < 0.3 的点**不喂滤波器**，避免把噪声写进历史。
 2. **角度信号再滤一次**（`minCutoff=1.5, beta=0.02`）：关键点平滑后角度仍会抖 1~2°，
    而阈值判定对 1° 的抖动很敏感（尤其滞回的上阈）。
-   2D 角在三点中任一点可见性 < `visMin` 时直接给 **NaN**（该帧不喂滤波器，也不沿用上一次的值）：
+   2D 角在三点中任一点可见性 < `visMin` 时直接给 **NaN**：`angles2d` 与最终的 `angles`
+   都由 `ok2d` 挡住——即使 OneEuro 内部保留了上一帧值，也不会被当成当前角度：
    否则腿被桌子挡住、脚出画时，会拿漂移坐标或陈旧值凑出一个膝角，姿态层据此判成「下蹲」。
+   唯一例外是 §一·五 的上肢约束外推：输出可见度被抬到 `visMin` 后才参与角度计算，
+   该帧带 `extrapolated` 且计数冻结。
 3. **尺度锚点做 5 帧中值滤波**：单帧关键点跳变会让 `scale` 突变，进而让所有 ratio 类信号跳变。
    3D 的 `scale_world` 同样做中值滤波，但它不替代像素 `scale`。
 4. **2D / 3D 各自一套滤波器**：同一条信号不要在两套实现之间来回喂同一个滤波器，
@@ -512,12 +528,20 @@ UI 上要显示这一点，否则用户会怀疑「为什么我蹲了他没数�
 
 | 信号 | 常规锚点 | 髋不可信时（`visHip < minTorsoVis`） |
 |---|---|---|
-| `scale` | 肩中点↔髋中点 | 肩宽 × `signals.shoulderToTorso`（默认 1.4） |
+| `scale` | 肩中点↔髋中点 | ① 离开全身画面 ≤ `signals.scaleHoldMs`（默认 800ms）→ 沿用本人最后一次实测躯干长；② 超过 → 肩宽 × `signals.shoulderToTorso`（默认 1.4）；③ 肩宽也不可用 → 沿用旧值 |
+| `scale_source` | `torso` | `torso_hold` / `shoulder` / `torso_stale` / `detector` / `fallback`（本帧实际用的锚点）；本帧没有原始锚点、但中值窗仍返回旧值时是 `null` |
 | `uprightness` | 髋中点→肩中点（2D/3D） | **仅 2D** 鼻尖→肩中点 |
 | `ok` 的锚点 | 肩/髋四点 `min` | 肩两点 `min` |
 | `chest_height` 的下界 | 髋中点 y | 肩中点 y + `scale`（髋的几何位置） |
 | `on_hips` | 腕贴髋 + 肘外张 | **恒为 false**（髋是模型猜的，判了只会误报） |
 | 膝角 / 肘角 / 腿竖直比 | 原规则 | 不变；膝/踝不可见时仍为 NaN |
+
+`scaleHoldMs` 的理由：同一个人「肩宽/躯干长」近似常量，而 `shoulderToTorso=1.4` 是人群
+量级折中（没有按人群实测）。人从全身走到只露上半身（或设备挡住髋）时，头几帧继续用本人
+实测的躯干长，更贴近本人尺度；超过保持窗才切比例，避免人走远/走近后旧尺度失效。
+这条是合成单测覆盖的稳定性改动，**没有实拍准确率**。
+换锚点时 `scale` 仍过 5 帧中值滤波，不会出现单帧台阶。`scale_source` 是排障入口：
+上半身动作阈值漂移时先看它是不是在 `torso_hold` / `shoulder` 之间来回切。
 
 为什么 `uprightness` 的退路不做 3D：鼻尖在 3D 里位于肩平面之前（脸向前突出约 0.1m），
 世界坐标的「鼻→肩」向量带一个大 z 分量，直立人被算成 0.62；2D 投影更接近「画面里是否竖着」。
@@ -527,6 +551,16 @@ UI 上要显示这一点，否则用户会怀疑「为什么我蹲了他没数�
 （`0 < uprightness ≤ 0.75`）；页面标「仅上半身可见 · 推断」。髋也不可见时 `posture` 保持 `null`，
 页面显示「上半身 · 下半身不可见（出画/遮挡），站/坐无法判定」——这是信息不足，不是识别失败。
 手臂动作（操作设备 / 油样取样 / 伸手 / 持物 / 指向 / 举手）和拿取计数照常工作；已下线动作的底层信号仍在，见 §六·五。
+
+**宽框（2026-11-27 修订）**：以前要求上半身框「高/宽 ≥ 0.9」，否则 `upper_body=false`。
+实测发现这条会误杀真实上半身：手臂张开、背身手肘外张、伏在设备/发动机上作业都会让
+bbox 比高还宽。现在分两层——高/宽比通过，**或者**躯干明确朝上（`uprightness > wideMinUpright`，
+默认 0.2≈78°）就放行；只有「宽框 + 躯干接近水平/倒置」才继续判成非人。
+`near_equipment` 的上下文门仍用严格的高/宽比（横向框是特写误检的证据），行为不变。
+本机导出回放（无标注，只统计姿态输出变化）：变压器片段 160→42 帧 `null`（新增 118 帧
+`upper_lean`）、b787 面板片段 496→487、real-xfmr 251→187；`oilsample`/`light_tube`
+误检素材只增加 0~2 帧 `upper_lean`，没有出现新的姿态误报。**没有段级真值**，
+`upper_lean` 在伏身作业上是否正确仍需人工标注（见 §九 的限制）。
 
 ## 三·八·五、人物有效性门（personGate）
 
@@ -543,6 +577,9 @@ UI 上要显示这一点，否则用户会怀疑「为什么我蹲了他没数�
 - 缺 bbox/kp/手数据时 **fail-open**：旧导出和测试夹具不会因为少字段被剔除。
 - 被剔除的人不进入 `persons[]` / `verdicts[]` / 动作判定；带 `owner_track_id` 的手会
   一并过滤，未归属的整帧手部原始检出仍可能留在帧级 `hands[]` 里（不再归属给被剔除的人）。
+- **所有人都被手部包含门剔除时**（典型：手+取样管被姿态凑成一个伪人），如果
+  `perception.handsOnly` 开着，主循环会把门前的整帧手接回来按 hands-only 输出
+  （`hands_only=true`，手势用独立稳定器）。伪人是假的，手是真的——不跟着伪人一起丢。
 - 单人道里腕点被取样管挡住时 `assignHands` 会放弃归属；手部包含门会退而用**整帧手**
   判定，否则「手+取样管」正好漏掉。多人只用手部归属到该 track 的结果，避免拿别人的手误杀。
 - 阈值来自 4 段真实人物 + light_tube 误检的对比（真实人物 0% 误杀），**换机位必须用
@@ -655,19 +692,29 @@ yaw/pitch 是投影近似、未用实拍真值校准，只适合方向和量级�
 不可信（§三·八·六 的门控会挡住）。**能不能判「这个人是背面」，最稳的证据是躯干**：
 肩线在水平面的朝向，以及 2D 下肩宽/躯干长的投影比（侧对时肩线被压扁）。`signals.body`
 只吃 `persons[].kp`（肩/髋/鼻）和可选的 `kp_world`，不看脸、不依赖膝/踝。
+**肩线不可用时退回髋线**：一侧肩被挡住/贴边（`min(vis_L,vis_R) < visMin`）而双髋可信时，
+用左髋→右髋的同一条判据（3D 优先，2D 需有尺度）；髋线置信度 ×0.8，`reasons` 同时给出
+`low_shoulder_vis`/`no_shoulders` 与 `hip_line`。髋点可见性要求
+**`max(visMin, hipVisMin)`（`hipVisMin` 默认 0.4）**，默认与信号层 `minTorsoVis`(0.4) 对齐
+（两者是独立参数，改一个时另一个要同步）——低于 0.4 的髋点连 scale 都不采信，
+不能拿来转方位角。
+两条线都不可用才 `unknown`。
 
 | 字段 | 含义 |
 |---|---|
 | `enabled` | 配置是否启用；关闭时 `facing='unknown'` |
 | `facing` | 去抖后的朝向：`front` / `back` / `left` / `right` / `side` / `unknown`。`left/right` = 面向**画面**左/右；`side` = 侧对但鼻子不可见、定不了朝哪边 |
 | `facing_raw` | 本帧未去抖的分类（排障用；UI/导出用 `facing`） |
-| `yaw` | 度。0=正对镜头，±180=背对；正=面向画面右，负=左。可为 `null`（2D 侧对且无鼻、或数据不足） |
-| `yaw_source` | `3d`（world 肩线）/ `2d`（肩顺序+肩宽比，幅值是粗档 0/±90/180）/ `null` |
-| `confidence` | 0~1，肩点可见性、world 肩宽/躯干长是否在正常范围、鼻深是否与肩线矛盾；不是概率。低于 `minConfidence`（默认 0.35）时只报告朝向，**不参与方位角换算**（退回相机口径，宁可不用也别用坏肩线） |
+| `yaw` | 度。0=正对镜头，±180=背对；正=面向画面右，负=左。可为 `null`（2D 侧对且无鼻、或数据不足）。**原始值，未平滑** |
+| `yaw_smooth` | 可选：3D yaw 的圆周平滑值（`yawSmoothMs` 默认 200ms）。方位角换算用它；`yaw` 仍原样导出 |
+| `yaw_source` | `3d`（world 肩线/髋线）/ `2d`（线左右顺序 + 线宽比，幅值是粗档 0/±90/180）/ `null` |
+| `landmark` | 本帧实际用于判朝向的线：`shoulder`（首选）/ `hip`（肩不可用时退回）/ `null`。旧导出没有该字段 |
+| `confidence` | 0~1，线点可见性、world 线宽/躯干长是否在正常范围、鼻深是否与肩线矛盾；不是概率。低于 `minConfidence`（默认 0.35）时只报告朝向，**不参与方位角换算**（退回相机口径，宁可不用也别用坏线） |
 | `side` | 侧对时的朝向 `left/right`，其余为 `null` |
 | `shoulder_ratio` | 2D 肩宽 / 躯干长（侧对判据；实测侧面 P90≈0.27、正面 P50≈0.51） |
-| `width_ratio` | 3D 肩宽 / 躯干长（正常约 0.32~0.68；越界只降置信，不推翻朝向） |
-| `reasons` | `no_shoulders` / `low_shoulder_vis` / `no_scale` / `world_degenerate` / `no_world_hips` / `shoulder_width_outlier` / `nose_depth_disagree` / `disabled` |
+| `hip_ratio` | 用髋线时的 2D 髋宽 / 躯干长；肩线可用时为 `null` |
+| `width_ratio` | 3D 线宽 / 躯干长（肩线正常约 0.32~0.68；髋线 0.18~1.4；越界只降置信，不推翻朝向） |
+| `reasons` | `no_shoulders` / `low_shoulder_vis` / `no_hips` / `low_hip_vis` / `hip_line` / `no_scale` / `world_degenerate` / `no_world_hips` / `no_world_shoulders` / `shoulder_width_outlier` / `hip_width_outlier` / `nose_depth_disagree` / `disabled` |
 
 **符号**：`yaw` 与 §三·八·六 的头部朝向不同——头部 yaw 是**受试者自身**的转头方向，
 人体朝向的 yaw 是**受试者面向相机画面哪一边**。0/±180 的含义是「正面/背面」，
@@ -676,24 +723,36 @@ yaw/pitch 是投影近似、未用实拍真值校准，只适合方向和量级�
 **3D（优先）**：世界坐标 x 向右、z 指向屏幕内。肩线 = 受试者左肩→右肩，`yaw=atan2(s_z,s_x)`。
 正对镜头时左肩在画面右 → `s_x>0` → yaw≈0；背对时左肩在画面左 → yaw≈±180。
 这条不依赖脸，也不依赖画面镜像。实测在 419 个 person-frame 上与 2D 肩左右顺序的一致率约 99%
-（只在 `|yaw|` 明显落在正面/背面档时比较）。额外用「鼻子相对肩中线的深度」做次要证据：
-正对时鼻子更靠近相机、背对时更远；矛盾只降置信，不推翻肩线（头可能转过去看别处）。
+（只在 `|yaw|` 明显落在正面/背面档时比较）。**但这条一致率只证明 3D/2D 不互相冲突，
+不能证明朝向本身正确**：两者共用 MediaPipe 的左右肩标签。实测反例（2026-11-27 b787 pilot）：
+工人在面板前**背对相机**作业，12/12 个 `back` 段被判成 `front`，3D 路径 confidence 0.95——
+MediaPipe 把背身者的左右肩按「正对镜头」标了，2D 与 3D 一起错。纯关键点无法消除这个 180°
+歧义（把左右肩互换后骨架同样自洽），除非引入人脸/外观证据。因此：**`body.facing` 不是真值**，
+评估/验收必须用人工 `scene` 标签；条件分桶已改为 `scene` 优先，信号与人工矛盾时单列
+`facing_conflict`（`docs/eval.md`「条件分桶」）。
+额外用「鼻子相对肩中线的深度」做次要证据：正对时鼻子更靠近相机、背对时更远；矛盾只降置信，
+不推翻肩线（头可能转过去看别处）。背身时鼻子点本身也可能是模型补出来的，这条证据不能救上述反例。
 
-**2D 退回**（无 world / world 肩点不可信）：肩宽投影比 = `|x_L−x_R| / scale`。
-比值 < `sideRatio`（默认 0.3）判侧对，再用鼻尖相对肩中线的横向偏移定 `left/right`；
-否则按肩的左右顺序判 `front/back`（正对时受试者左肩在画面右）。**输入不镜像**：
+**2D 退回**（无 world / world 线点不可信）：线宽投影比 = `|x_L−x_R| / scale`。
+比值 < `sideRatio`（默认 0.3）判侧对，再用鼻尖相对肩中线的横向偏移定 `left/right`
+（只有肩线能用鼻尖；髋线在鼻下方一个躯干，横向偏移没有方向含义，所以只报 `side`）；
+否则按线的左右顺序判 `front/back`（正对时受试者左肩/左髋在画面右）。**输入不镜像**：
 页面 `.stage.mirror` 只翻转显示，`kp` 始终是原始视频坐标。没有 `scale` 且髋点不可见时
 直接 `unknown`——不从肩宽反推躯干长（那会把任意肩宽都判成正/背面）。
 
-**朝向去抖**：`facing` 经过 `DirectionHold`（`holdMs` 默认 200ms）；`yaw` 仍是原始值，
-下游按连续角换算。朝向状态只影响 UI/导出与下面这些信号，不参与动作 Hold。
+**朝向去抖与 yaw 平滑**：`facing` 经过 `DirectionHold`（`holdMs` 默认 200ms）；`yaw` 本身
+仍是原始值（导出/UI 不变），但方位角换算改用 `yaw_smooth`——单位向量 (cos,sin) 的指数滑动
+平均（`yawSmoothMs` 默认 200ms）。线性滤波在 ±180° 处会把 179→−179（只差 2°）当成 358°
+跳变，圆周平滑不会。只平滑 `yaw_source='3d'` 且置信度达标的帧；2D 粗档与低置信帧不喂
+滤波器，跨 ≥1s 的断档（seek/人重新出现）直接重置。朝向状态只影响 UI/导出与下面这些信号，
+不参与动作 Hold。
 
 ### 背对/侧对时用身体坐标的「前方」
 
 | 信号 | 定义 | 用途 |
 |---|---|---|
 | `armPose.azimuth_L/R` | 相机方位角：肩→腕，0°=朝镜头，±180°=远离镜头 | 诊断/旧口径 |
-| `armPose.azimuth_body_L/R` | **受试者自身**方位角 = `azimuth − body.yaw`（归一到 ±180°）；没有可信 yaw 时为 `NaN` | 油样取样「手在身体前方」、背身的前伸/指向 |
+| `armPose.azimuth_body_L/R` | **受试者自身**方位角 = `azimuth − body.yaw_smooth`（无平滑值时用 `body.yaw`；归一到 ±180°）；没有可信 yaw 时为 `NaN` | 油样取样「手在身体前方」、背身的前伸/指向 |
 | `armPose.arm_front_body_L/R` | 与 `arm_front_*` 同判据，但方位角用 `azimuth_body` | 前平举/指向；背身时前进方向与相机相反 |
 | `arm.sample_L/R` | 油样取样的瞬时判据；「手在身体前方」**优先用 `azimuth_body`**，无人体朝向时退回相机方位角 | oil_sample |
 
@@ -704,19 +763,20 @@ yaw/pitch 是投影近似、未用实拍真值校准，只适合方向和量级�
 
 **限制**：这条信号只判「躯干面向哪边」，不判头转向、不判眼睛看哪；背身回头时
 `body.facing=back` 但 `head.yaw` 可能仍有值，两者不矛盾。2D 退回的 yaw 只有粗档
-（0/±90/180），幅值不要当真。world 肩线在人物被遮挡/低清晰度特写时也会抖，
+（0/±90/180），幅值不要当真。world 肩线/髋线在人物被遮挡/低清晰度特写时也会抖，
 看 `confidence` 与 `reasons`；`shoulder_width_outlier` 是「肩线或躯干估计坏了」的提示。
-`yaw` 本身**没有时间平滑**（只有 `facing` 做了 200ms 去抖），抖动会直接进入
-`azimuth_body_*`；指向/前平举的保持窗只有 250–300ms，背身素材若断续命中，先查肩线抖动
-再调阈值。
+`yaw_smooth` 只压高频抖动（200ms 圆周平滑），不改变朝向本身；侧身快速转身时仍会有
+一个时间常数的滞后。指向/前平举的保持窗只有 250–300ms，背身素材若断续命中，先看
+`body.confidence`/`reasons`（肩线是否被判为 `shoulder_width_outlier`）再调阈值；把
+`yawSmoothMs` 调到 0 可退回原始 yaw 排查。
 多人时每人一套独立状态：
 
 ```json
 "body": {
   "enabled": true, "facing": "back", "facing_raw": "back",
-  "yaw": 176.3, "yaw_source": "3d", "confidence": 0.89,
-  "side": null, "shoulder_ratio": 0.21, "width_ratio": 0.57,
-  "reasons": []
+  "yaw": 176.3, "yaw_smooth": 176.5, "yaw_source": "3d", "confidence": 0.89,
+  "side": null, "shoulder_ratio": 0.21, "hip_ratio": null, "width_ratio": 0.57,
+  "landmark": "shoulder", "reasons": []
 }
 ```
 
@@ -817,7 +877,7 @@ node web/test/evaluate.mjs --input runs/b787-jar-demo-2026-11-26-r2/b787-jar.fra
 | 值 | 含义 | 对判定的影响 |
 |---|---|---|
 | `low_confidence` | 置信门控失败（§三·五） | 动作层冻结，沿用上一帧结论 |
-| `extrapolated` | 有短时遮挡外推点（§一·五） | 相关计数冻结 |
+| `extrapolated` | 有短时遮挡外推点（§一·五） | 相关计数冻结；上肢外推点可能让手臂 flag 短暂成立 |
 | `bone_blocked` | 骨骼长度一致性判某肢不可靠 | 相关 3D 信号为 NaN，手臂动作可能不成立 |
 | `angle_outlier` | 本帧角度因角速度过大被剔除（§三 第 10 条）；头部 `head:yaw` / `head:pitch` / `head:roll` 共用同一道门 | 该角度为 NaN/`null`，依赖它的判定本帧不成立；头部帧的 `head.reasons` 会带 `angle_outlier`，但**不**把整帧标成 `unreliable`（头部角度不参与动作判定） |
 
@@ -842,12 +902,13 @@ node web/test/evaluate.mjs --input runs/b787-jar-demo-2026-11-26-r2/b787-jar.fra
 | `uprightness` 躺卧（已下线） | < 0.45 | 躯干近水平 | 上半身构图里仍用于判「站/坐都不可判」 |
 | `uprightness` 上半身直立 | > 0.75 | 躯干偏离竖直 < ≈41° | `actions.posture.upper.uprightGt` |
 | `uprightness` 上半身前倾 | 0 ~ 0.75 | 前倾；≤0（躯干水平/倒置）不判，可能是躺卧或髋点漂移 | `actions.posture.upper.leanGt` |
-| 上半身框高宽比 | ≥ 0.9 | 上半身框通常高于宽；横向大框多半是手臂/设备特写被凑成人（refuel 实测 220×147） | `signals.upperBody.minAspect` |
+| 上半身框高宽比 | 高/宽 ≥ 0.9，**或** `uprightness > 0.2` | 手臂张开/伏身作业会把真实上半身撑宽；宽框只在躯干接近水平/倒置时才继续当伪人。两条都不过才 `upper_body=false`。`near_equipment` 仍只用严格的高/宽比 | `signals.upperBody.minAspect` / `wideMinUpright` |
 | 头部可见 | 头部 9 点中 ≥2 点可见，且鼻/眼对/耳对至少一个 | 只有鼻+单眼时能确认「有头」，但定不了左右朝向 | `signals.head.minPoints` / `visMin` |
 | 头部方向 | 2D：yaw 0.3/0.18、pitch 0.25/0.12（原始归一化量）；3D：yaw 15°/8°、pitch 12°/6°（度） | 阈值附近抖动用滞回，再过 `dirHoldMs=200ms` 去抖；方向只是状态，不参与动作 Hold | `signals.head.*` |
 | 头部角度门控 | 眼对/耳对 ≥10px；鼻-眼 drop ∈ [-0.3, 1.8]；眼耳 yaw 差 ≤105°；`abs(roll) ≤ 75°` | 任一越界 → 对应轴（或三轴）置 `null`，不输出伪角度 | `signals.head.minPairPx/noseDrop*/maxPairDisagree/maxRoll` |
 | 头部角速度坏点 | >1500°/s 且间隔 ≤250ms | 与关节角同一道门；本帧 `head.yaw/pitch/roll` 为 `null`，`reasons` 带 `angle_outlier` | `signals.angleJump.*` |
-| 人体朝向 | 3D 肩线：\|yaw\|≤45° 正面、≥135° 背面；2D 肩宽/躯干长 <0.3 侧对，鼻偏移 ≥0.08·scale 定左右 | 肩点可见性 ≥0.3；world 肩宽/躯干长越界或鼻深矛盾只降置信；置信 <0.35 不参与方位角换算；facing 去抖 200ms | `signals.bodyFacing.{visMin,frontMax,backMin,sideRatio,sideNoseRatio,minConfidence,holdMs}` |
+| 人体朝向 | 3D 肩线/髋线：\|yaw\|≤45° 正面、≥135° 背面；2D 线宽/躯干长 <0.3 侧对，鼻偏移 ≥0.08·scale 定左右 | 肩点可见性 ≥`visMin`；髋线退回要求髋点 ≥`max(visMin, hipVisMin)`（默认 0.4）；world 线宽/躯干长越界或鼻深矛盾只降置信；置信 <0.35 不参与方位角换算；facing 去抖 200ms；肩线不可用时退回髋线（置信 ×0.8） | `signals.bodyFacing.{visMin,hipVisMin,frontMax,backMin,sideRatio,sideNoseRatio,minConfidence,holdMs}` |
+| 朝向 yaw 平滑 | 200 ms 时间常数（单位向量） | 只平滑 3D、置信达标的 yaw；2D 粗档与低置信帧不喂滤波器；跨 ≥1s 断档重置 | `signals.bodyFacing.yawSmoothMs` |
 | `leg_vertical` 站立 | > 0.8 | 踝明显在髋下方 | `actions.posture.stand.legVerticalGt` |
 | `leg_vertical_pick` 蹲下 | < 0.8 | 深蹲/半蹲时髋明显下沉（0~0.7）；坐椅约 0.9~1.0、站立 1.3+ | 与坐的分界；低凳坐着是已知歧义 |
 | `hip_knee_drop` 蹲下 | > -0.8 | 髋比膝高出太多是单膝跪地/弓步，不是蹲下；3D 优先 | `actions.posture.crouch.hipKneeDropGt` |
@@ -856,6 +917,9 @@ node web/test/evaluate.mjs --input runs/b787-jar-demo-2026-11-26-r2/b787-jar.fra
 | 骨骼长度偏离 | > 20% 判不可靠 | 模型估计值的正常波动约 5~10%；20% 已明显是漂移 | `signals.world.boneCheck.tolerance` |
 | 骨骼样本数 | ≥ 10 帧才启用 | 太少的中位数本身不可信 | `signals.world.boneCheck.minSamples` |
 | 遮挡外推 | ≤ 300 ms | 超过 0.3 s 的常速度假设不成立 | `signals.occlusion.maxExtrapMs` |
+| 外推骨长约束 | 最后骨长的 0.6~1.5 倍 | 只约束腕/肘/膝/踝；父关节必须本帧可见。约束生效时**上肢**末端可见度抬到 `visMin` 进入信号，**下肢保持低可见度**。容差是几何量级，没有实拍标定 | `signals.occlusion.boneConstraint.{enabled,minRatio,maxRatio}` |
+| 尺度保持窗 | 800 ms | 髋刚离开画面（遮挡/上半身构图）时沿用本人最后一次实测躯干长；超过后优先肩宽×1.4，肩宽也不可用则沿用旧值 | `signals.scaleHoldMs` |
+| hands-only | 姿态 0 人时仍跑手部；**手部包含门把伪人全部剔除后也回退到 hands-only** | 只显示/导出 21 点与手势（`hands_only=true`），不判动作；空镜头成本 ~13ms/帧 | `perception.handsOnly.enabled` |
 | `knee_vel` / `elbow_vel` | 只导出，不设阈值 | 速度阈值的用途是判断 Hold 是否跟得上 | `signals.velocity` |
 | 关节角突变 | > 1500°/s 且间隔 ≤ 250 ms | 33 ms 内跳 110°≈3333°/s（坏点）；100 ms 内跳 100°=1000°/s（真实下蹲） | `signals.angleJump.maxRate` / `maxDtMs` |
 | 左右侧滞回 | 0.15 | 另一侧可见性要高出 0.15 才换侧，防两侧抖动 | `signals.sideHysteresis` |
@@ -939,6 +1003,16 @@ node web/test/evaluate.mjs --input runs/b787-jar-demo-2026-11-26-r2/b787-jar.fra
 以腕点为中心裁一块（1.8×躯干长，64~480px）放大到 320×320，用**独立的 IMAGE 实例**复检；
 同一批素材 18/18 帧检出双手。两个实例必须分开：VIDEO 实例用于整帧跟踪，
 把裁图喂给它会被当成视频的下一帧。只用漏检时才付这次推理。
+
+**无人体时的 hands-only**：姿态模型一帧 0 人（手伸进画面、设备特写、人整体出画）时，
+手部推理原本整段跳过——这类画面里手恰恰是唯一可用的信息。`perception.handsOnly.enabled`
+（默认开）让无人帧仍跑整帧 HandLandmarker，结果只用于**显示与导出**
+（帧级 `hands[]` + `hands_only: true`）：不归属到任何人、没有 `signals`/`actions`、
+不判任何身体动作。侧别只能采信模型输出（没有姿态腕点可纠正），手势稳定器用独立实例，
+不与 track 0 共用。静态图片路径会用合成时间戳把稳定器推进 `STILL_SETTLE_FRAMES`（12）次，
+否则 `streak=3` 冷启动永远返回 `unknown`，只有手的图片手势会一直显示「—」；视频路径按帧推进。
+空镜头会付 ~13ms/帧，profile 写 `perception.handsOnly.enabled=false` 可恢复旧行为
+（没有实拍 hands-only 素材，识别率仍未知）。
 
 - **侧别**：ROI 结果的 handedness 由「裁的是哪只腕」决定，不采信 MediaPipe 的 handedness
   （它假设输入是自拍镜像，普通视频会反过来）。裁右腕却检出左手时，按「检出腕点离哪个姿态腕点最近」丢弃。
@@ -1085,10 +1159,13 @@ node web/test/signal-compare.mjs --a front.frames.json --b side.frames.json --ac
   落在中位数窗口里，会短暂把正常肢判成不可靠。阈值 20% 是量级参考，需用实拍统计校准。
 - 侧视 vs 正视：侧面看蹲是膝角，正面看蹲是髋下沉量。同一动作不同机位要不同原语，
   这不是缺陷，写进 profile 的 `camera` 段。
-- **背对相机**：`body.facing` 由肩线/躯干判（不看脸），头部朝向在背身时会被门控置 `null`
-  （这是刻意弃权，不是识别失败）。背身的「前伸/指向/手在身体前方」靠 `azimuth_body` 修正；
-  但背身时手常被身体挡住，手部模型和腕点的可用性仍是主要瓶颈。2D 退回只给粗档朝向，
-  不要拿它的 yaw 当精确角度。多人时每人独立判朝向。
+- **背对相机**：`body.facing` 由肩线/躯干判（不看脸），一侧肩被挡时退回髋线
+  （`landmark`/`hip_line`，置信度 ×0.8，髋点可见性须 ≥`max(visMin, hipVisMin)`（默认 0.4））；
+  头部朝向在背身时会被门控置 `null`
+  （这是刻意弃权，不是识别失败）。背身的「前伸/指向/手在身体前方」靠 `azimuth_body` 修正，
+  换算用圆周平滑后的 `yaw_smooth`（200ms），原始 `yaw` 仍导出；但背身时手常被身体挡住，
+  手部模型和腕点的可用性仍是主要瓶颈。2D 退回只给粗档朝向，不要拿它的 yaw 当精确角度。
+  多人时每人独立判朝向。
 - **蹲下**：需要膝/踝可见的全身构图，上半身构图下保持 `null`（信息不足，不是失败）。
   背身时 2D 膝角会被透视压扁，优先用 world 3D 膝角；缺 world 且 2D 投影恰好接近伸直时会漏判。
   下半身被设备挡住/出画时 Pose 会把腿折进躯干（膝在髋上方），`legs_trusted=false` 把这类
@@ -1096,14 +1173,26 @@ node web/test/signal-compare.mjs --a front.frames.json --b side.frames.json --ac
   低机位要按 `signals.legs.kneeAboveHipMax` 重标。
   「坐 vs 蹲」靠髋是否明显下沉（`leg_vertical_pick < 0.8`），低凳坐着几何上与蹲几乎相同，
   会被判成蹲下；反过来深蹲但躯干完全竖直也可能被归到坐/空。阈值必须按甲方机位重标。
-- 遮挡/出画：关键点置信度掉到 0.3 以下时该点退出计算，角度会变 NaN，
-  此时 `state` 判为不成立（宁可漏判）。≤300ms 的外推只用于**保持连续性**，不用于计数。
+- 遮挡/出画：除下面说的受约束上肢外推外，关键点置信度掉到 0.3 以下时该点退出计算，
+  角度会变 NaN，此时 `state` 判为不成立（宁可漏判）。有历史时也一样：`OneEuro.filter(NaN)`
+  会返回上一帧值，所以 `angles` 的 2D 分支必须由 `ok2d` 显式挡住，否则会把上一帧膝角
+  当当前值（腿被桌子挡住仍用站立膝角）。≤300ms 的外推只用于**保持连续性**，不用于计数；
+  上肢末端（肘/腕）的约束外推会把可见度抬到 `visMin`，因此在 ≤300ms 的外推窗内手臂信号
+  仍可连续（计数冻结、`unreliable=extrapolated`，可能出现短暂的手臂 flag）；下肢不抬，
+  站/坐/蹲不会凭外推点成立。约束只是「别漂太远」，**不是恢复真值**——遮挡超过 300ms
+  仍按保持值处理。骨长约束没有实拍标定，`minRatio/maxRatio` 默认 0.6~1.5 是几何量级，
+  换机位后应复核外推帧的肘角是否连续、无跳变。
 - 手部精细动作（拧、插、拔）不在本层能力范围，需要手部关键点模型。
 - **腕部 ROI 补检（§六·五）解决的是「看不见手」，不保证手型准确**：远景/侧对时手势仍会退化为
   `unknown`；左手/右手由姿态腕点纠正在 ROI 与整帧两条路径上统一执行，不采信 MediaPipe 在
   「自拍镜像输入」假设下的 handedness（原始值见 `handedness_raw`）。
 - **单张图片没有时间窗**：页面把同一帧重复喂 12 次让 Hold/streak 收敛，姿态、手臂动作、手势可用；
   计数这类需要运动的动作在单帧上不成立（也不应假装成立）。
+- **画面里只有手**（没有人被检出）：`perception.handsOnly` 会输出手部 21 点与手势
+  （帧级 `hands[]` + `hands_only`），但**没有任何人体/动作判定**——没有躯干就没有
+  `body`/`signals`，也没有「伸手/持物」这类需要人-手关系的动作。侧别只能采信模型输出，
+  普通视频可能左右反；空镜头会付手部推理成本。静态图片会用 12 帧合成时间戳收敛手势稳定器
+  （否则 streak=3 永远返回 unknown），视频按帧收敛。识别率没有实拍数字。
 - **只有上半身**时站/坐/蹲/躺都缺少膝、踝证据，`posture` 不猜站/坐/蹲；肩+髋可见时只输出
   `upper_upright` / `upper_lean`（页面标「推断」），髋也不可见时为 `null`。坐姿但躯干挺直会命中
   上半身直立——这是「躯干朝向」，不是「站立」。

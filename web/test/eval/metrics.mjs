@@ -2,6 +2,7 @@
 // 从 evaluate.mjs 拆出（PLAN §19.9）；行为不变。
 import {
   ARM_FLAG_IDS, ARM_ID_TO_FLAG, POSTURE_IDS, REP_IDS, AUX_LABEL_ACTIONS,
+  ARM_SIDED_ACTIONS, SIDED_FLAG_IDS,
 } from '../../js/actions.js';
 import { SHAPE_IDS } from '../../js/handshape.js';
 import {
@@ -31,6 +32,14 @@ const GESTURE = 'gesture';
 // 主评估器不评这两类，必须跳过而不是报「未知动作名」——否则共用 labels 会被判成失败段，
 // exit code 变成 2，报告里也会多出一条不是模型错的记录。
 const AUX_SEGMENT_ACTIONS = new Set(AUX_LABEL_ACTIONS);
+// 弃权段：信息不足时，正确行为是「不硬判」。
+// 与 none 的区别：none 要求姿态和手臂都不出现（人不在场/完全无动作）；
+// abstain 允许 upper_upright / upper_lean（上半身推断）与 posture=null，
+// 只把 stand/sit/crouch 这类**确定姿态**和手臂动作算作「硬判」。
+const ABSTAIN = 'abstain';
+// 场景标签：back / occluded / lost_kp / upper_body / hands_only 等。
+// 不做白名单——未来会有新场景；这里只负责归一化，报告按归一化后的字符串分组。
+const SCENE_TAG_RE = /[\s-]+/;
 
 /**
  * 解析段的语义：
@@ -38,26 +47,192 @@ const AUX_SEGMENT_ACTIONS = new Set(AUX_LABEL_ACTIONS);
  *   "!action" / expect:false → 期望不出现（反例）
  *   "none"                   → 姿态和手臂都不得出现（人不在场 / 完全无动作）
  *   "noArm"                  → 姿态不限，但不得出现任何手臂动作
- * `none` / `noArm` 本质是反例，写 expect:true 也不改变。
+ *   "abstain"                → 信息不足：不许出现确定姿态/手臂动作；upper_* 与 null 允许
+ *   side: "L" / "R"          → 只看该侧；只对 actions.js 里 `sides: true` 的动作有效
+ * `none` / `noArm` / `abstain` 本质是「按定义判定」，写 expect:true 也不改变。
  */
 /** 标注里的动作名可以是 ARM_ACTIONS 的 id，也可以是内部 flag 名，两者都接受 */
 const canonical = (action) => ARM_ID_TO_FLAG[action] || action;
+
+// 逐侧 flag 名单从 actions.js 注册表派生（`sides: true`），不在评估器里再抄一份。
+// 报错时列动作 id（标注用的写法），不是内部 flag 名。
+const SIDED_FLAGS = new Set(SIDED_FLAG_IDS);
+const SIDED_ACTION_IDS = ARM_SIDED_ACTIONS.map((a) => a.id);
+
+/**
+ * side 写法：L/left、R/right；any / 空 = 不分侧（沿用聚合口径）。
+ * 非法值不静默当成 any——那会让「写错左右」看起来像「两侧都对」。
+ */
+export function normalizeSide(v) {
+  const s = String(v ?? '').trim().toLowerCase();
+  if (s === '' || s === 'any' || s === '*') return { side: null, error: null };
+  if (s === 'l' || s === 'left') return { side: 'L', error: null };
+  if (s === 'r' || s === 'right') return { side: 'R', error: null };
+  return { side: null, error: `非法 side：${v}（应为 L / R / any）` };
+}
+
+/** side 只对逐侧动作有效；手势段要用 hand，不要用 side。 */
+function sideIssue(action, side, sideError) {
+  if (sideError) return sideError;
+  if (!side) return null;
+  if (action === GESTURE) return '手势段用 hand 指左右，不要写 side';
+  if (!SIDED_FLAGS.has(action)) {
+    return `动作 ${action} 没有逐侧输出，不能写 side（可用：${SIDED_ACTION_IDS.join(' / ')}）`;
+  }
+  return null;
+}
 
 export function parseSegment(seg) {
   let action = String(seg.action ?? '');
   let expect = seg.expect === undefined ? true : !!seg.expect;
   if (action.startsWith(NEG_PREFIX)) { action = action.slice(NEG_PREFIX.length); expect = false; }
   if (action === NO_ACTIVITY || action === NO_ARM) expect = false;
-  return { action: canonical(action), expect };
+  // abstain 是「按定义判定」，不参与 ! 取反；写 expect:false 也仍是弃权段。
+  if (action === ABSTAIN) expect = true;
+  const { side, error: sideError } = normalizeSide(seg.side);
+  return { action: canonical(action), expect, side, sideError };
+}
+
+/** 场景标签归一化：去空白/连字符、统一小写；数组去重保序。 */
+export function normalizeScene(v) {
+  const list = Array.isArray(v) ? v : (v == null || v === '' ? [] : [v]);
+  const out = [];
+  for (const item of list) {
+    const tag = String(item ?? '').trim().toLowerCase().replace(SCENE_TAG_RE, '_').replace(/^_+|_+$/g, '');
+    if (tag && !out.includes(tag)) out.push(tag);
+  }
+  return out;
+}
+
+/** 段级场景标签 = 素材级标签 ∪ 段级标签（段可以补充，不能删素材级标签）。 */
+export function mergeSceneLabels(clipScene, segScene) {
+  const out = normalizeScene(clipScene);
+  for (const tag of normalizeScene(segScene)) if (!out.includes(tag)) out.push(tag);
+  return out;
+}
+
+// 确定姿态（站/坐/蹲）。upper_upright / upper_lean 是上半身推断，弃权段允许出现。
+const DEFINITE_POSTURES = POSTURE_IDS.filter((id) => !id.startsWith('upper_'));
+
+/**
+ * 窗口里出现了哪些「硬判」：确定姿态、手臂动作、计数增量。
+ * abstain 段用它判断是否正确弃权；`none`/`noArm` 的反例归因也复用同一口径。
+ */
+export function assertionsInRange(tline, range) {
+  const postures = new Set();
+  const flags = new Set();
+  let frames = 0;
+  let wrongFrames = 0;
+  for (const r of tline || []) {
+    if (!r || r.ts < range[0] || r.ts > range[1]) continue;
+    frames++;
+    let bad = false;
+    if (!r.empty && r.act) {
+      const p = r.act.postureId;
+      if (DEFINITE_POSTURES.includes(p)) { postures.add(p); bad = true; }
+      for (const f of ARM_ONLY_FLAG_IDS) {
+        if (r.act.flags?.[f]) { flags.add(f); bad = true; }
+      }
+    }
+    if (bad) wrongFrames++;
+  }
+  const reps = repDeltas(tline, range);
+  const repPositive = Object.fromEntries(Object.entries(reps).filter(([, n]) => n > 0));
+  const wrong = postures.size > 0 || flags.size > 0 || Object.keys(repPositive).length > 0;
+  return {
+    posture: postures.size ? [...postures][0] : null,
+    postures: [...postures],
+    flags: [...flags],
+    reps: repPositive,
+    wrong,
+    frames,
+    wrongFrames,
+  };
+}
+
+const modeOf = (list) => {
+  const counts = new Map();
+  for (const v of list) if (v) counts.set(v, (counts.get(v) || 0) + 1);
+  let best = null;
+  let bestN = 0;
+  for (const [v, n] of counts) if (n > bestN) { best = v; bestN = n; }
+  return best;
+};
+
+// 人工 scene 标签里能表示朝向的取值（scene 已归一化为小写）。
+const SCENE_FACING_TAGS = ['front', 'back', 'left', 'right', 'side'];
+
+/** 从段级 scene 标签里取人工朝向；front/back 优先于 left/right，side 最后。 */
+export function sceneFacingOf(sceneTags) {
+  const list = Array.isArray(sceneTags) ? sceneTags : [];
+  for (const tag of SCENE_FACING_TAGS) if (list.includes(tag)) return tag;
+  return null;
+}
+
+// side 与 left/right 是兼容的（侧对就是面向画面某一边）；其余必须完全一致。
+const sameFacing = (a, b) => a === b
+  || (a === 'side' && (b === 'left' || b === 'right'))
+  || (b === 'side' && (a === 'left' || a === 'right'));
+
+/**
+ * 段级「条件分桶」：按信号状态给每段打标签，用来回答「准确率在哪一档画面下掉下去」。
+ * 不需要人工标「丢点」——可见性/尺度/朝向本身就是可观测条件。
+ *
+ * 判定用**多数帧**（≥50%），只有 extrapolated 用「出现过」：外推是短时事件，
+ * 出现一帧就该提示这段计数可能被冻结过。
+ *
+ * `sceneTags`（可选）是段上的人工 scene 标签。**朝向优先用人工标签**：
+ * `signals.body.facing` 是模型输出，背身时 MediaPipe 可能把左右肩标反，
+ * 这时模型和人工会一致地错成 front；拿模型朝向当条件会得出「背身段在正面桶里」。
+ * 人工标签存在时以它为准，模型朝向与它矛盾时另记 `facing_conflict`（报告里单列），
+ * 让「信号朝向不可信」可见，而不是静默采信模型。
+ */
+export function conditionTags(tline, range, params = {}, sceneTags = []) {
+  const rows = [];
+  for (const r of tline || []) {
+    if (!r || r.ts < range[0] || r.ts > range[1] || r.empty || !r.sig) continue;
+    rows.push(r);
+  }
+  if (!rows.length) return [];
+  const frac = (fn) => rows.filter(fn).length / rows.length;
+  const out = [];
+  const facing = modeOf(rows.map((r) => r.sig.body?.facing).filter((v) => v && v !== 'unknown'));
+  const sceneFacing = sceneFacingOf(sceneTags);
+  if (sceneFacing) {
+    out.push(`facing:${sceneFacing}`);
+    if (facing && !sameFacing(sceneFacing, facing)) out.push('facing_conflict');
+  } else if (facing) {
+    out.push(`facing:${facing}`);
+  }
+  if (frac((r) => !Number.isFinite(r.sig.armPose?.elev_L)
+    && !Number.isFinite(r.sig.armPose?.elev_R)) >= 0.5) out.push('wrist:missing');
+  if (frac((r) => !(r.sig.vis?.hip >= 0.4)) >= 0.5) out.push('hip:low');
+  if (frac((r) => !(r.sig.vis?.ankle >= 0.3)) >= 0.5) out.push('ankle:low');
+  if (frac((r) => r.sig.legs_visible === false) >= 0.5) out.push('legs:unavailable');
+  if (frac((r) => !!r.sig.scale_source && r.sig.scale_source !== 'torso') >= 0.5) out.push('scale:non_torso');
+  if (rows.some((r) => r.sig.extrapolated_any)) out.push('extrapolated');
+  let minAspect = 0.9;
+  try { minAspect = resolveParams(params).signals.upperBody.minAspect; } catch { /* 默认 */ }
+  if (frac((r) => {
+    const bb = r.sig.bbox;
+    if (!Array.isArray(bb) || bb.length < 4) return false;
+    const bw = bb[2] - bb[0];
+    const bh = bb[3] - bb[1];
+    return bw > 0 && bh > 0 && bh < bw * minAspect;
+  }) >= 0.5) out.push('bbox:wide');
+  return out;
 }
 
 /** 某个动作在时间线上的逐帧真值序列。返回 null 表示不认识这个动作名。 */
-function seriesOf(timeline, action) {
+function seriesOf(timeline, action, side = null) {
   if (POSTURE_IDS.includes(action)) {
     return timeline.map((r) => ({ ts: r.ts, on: !r.empty && r.act.postureId === action }));
   }
   if (FLAG_IDS.includes(action)) {
-    return timeline.map((r) => ({ ts: r.ts, on: !r.empty && !!r.act.flags[action] }));
+    // 逐侧：读 `${flag}L` / `${flag}R`。side 段声明的是「这一侧」，
+    // 不能拿聚合 flag（另一侧抬着也会为真）代替。
+    const flag = side ? `${action}${side}` : action;
+    return timeline.map((r) => ({ ts: r.ts, on: !r.empty && !!r.act.flags[flag] }));
   }
   if (action === NO_ACTIVITY) {
     return timeline.map((r) => ({
@@ -168,6 +343,36 @@ function mergeGestureSides(a, b) {
 }
 
 /**
+ * 画面里只有手（`hands_only` 帧）的统计。
+ *
+ * 这些帧没有人体，动作/姿态本来就不该判；能测的是「手部模型有没有把真人手检出来」、
+ * 「手势判成 decided 还是 unknown/edge」。手势的 recall/precision 仍走 gestureSummary
+ * （gestureFrames 对 hands_only 帧不做人-手归属），这里只报检测与弃权构成。
+ */
+export function handsOnlyStats(frames) {
+  const out = {
+    frames: 0, withHands: 0, hands: 0,
+    decided: 0, unknown: 0, edge: 0,
+    shapes: {}, sides: { L: 0, R: 0, unknown: 0 },
+  };
+  for (const f of frames || []) {
+    if (!(f && f.hands_only)) continue;
+    out.frames++;
+    const list = Array.isArray(f.hands) ? f.hands.filter(Boolean) : [];
+    if (list.length) out.withHands++;
+    for (const h of list) {
+      out.hands++;
+      const st = handStateOf(h);
+      out[st.status] = (out[st.status] || 0) + 1;
+      for (const shape of st.shapes) out.shapes[shape] = (out.shapes[shape] || 0) + 1;
+      const side = h.handedness === 'Left' ? 'L' : h.handedness === 'Right' ? 'R' : 'unknown';
+      out.sides[side]++;
+    }
+  }
+  return out;
+}
+
+/**
  * 整份素材的逐帧手势状态 + 归属统计。
  * 选边规则与 app.js 的 handState 完全一致：未知 handedness 不参与 L/R，同一侧取第一只。
  * `hasHands=false` 表示整份导出没有 hands 字段（旧版导出/手部模型没开）。
@@ -180,6 +385,7 @@ export function gestureFrames(frames, { track = null } = {}) {
   const states = [];
   const stats = {
     hands: 0, attributed: 0, unattributed: 0, multiPersonFrames: 0, noPersonFrames: 0,
+    handsOnlyFrames: 0, handsOnlyHands: 0,
   };
   let hasHands = false;
   for (const f of frames || []) {
@@ -187,6 +393,8 @@ export function gestureFrames(frames, { track = null } = {}) {
     const boxes = personBoxes(f);
     if (boxes.length > 1) stats.multiPersonFrames++;
     if (!boxes.length) stats.noPersonFrames++;
+    const handsOnlyFrame = !!(f && f.hands_only);
+    if (handsOnlyFrame) stats.handsOnlyFrames++;
     const main = primaryPerson(persons);
     const list = Array.isArray(f && f.hands) ? f.hands : null;
     if (list) hasHands = true;
@@ -194,6 +402,17 @@ export function gestureFrames(frames, { track = null } = {}) {
     let R = noHandState();
     for (const h of list || []) {
       if (!h) continue;
+      // hands_only 帧没有人体可归属：侧别直接采信模型输出，不做人-手归属。
+      // 逐 track 评估时跳过（这些手不属于任何 track）。
+      if (handsOnlyFrame) {
+        if (track != null) continue;
+        stats.hands++;
+        stats.handsOnlyHands++;
+        const st = handStateOf(h);
+        if (h.handedness === 'Left') { if (L.status === 'noHand') L = st; }
+        else if (h.handedness === 'Right') { if (R.status === 'noHand') R = st; }
+        continue;
+      }
       const own = handOwner(h, persons);
       // 指定 track：别人的手直接跳过（不进分母，也不算「未归属」——
       // 它可能归属得很好，只是不属于这次评估的人）。
@@ -233,7 +452,8 @@ function gestureActivations(frames, gf, range) {
   for (let i = 0; i < frames.length; i++) {
     const f = frames[i];
     if (!(f && f.ts >= range[0] && f.ts <= range[1])) continue;
-    if (!f.persons || !f.persons.length) continue;
+    // hands_only 帧没有人，但手势仍在画面里：不能因为它没有 persons 就丢掉。
+    if ((!f.persons || !f.persons.length) && !f.hands_only) continue;
     const st = gf.states[i];
     if (!st || st.any.status !== 'decided') continue;
     for (const shape of st.any.shapes) out[shape] = (out[shape] || 0) + 1;
@@ -269,7 +489,8 @@ function evalGestureSegment(seg, expect, range, frames, gf, ctx) {
   for (let i = 0; i < frames.length; i++) {
     const f = frames[i];
     if (!(f && f.ts >= range[0] && f.ts <= range[1])) continue;
-    if (!f.persons || !f.persons.length) continue;   // 没有人就没有「这个人的手」
+    // 没有人就没有「这个人的手」——但 hands_only 帧本来就该评估手（没有人体可归属）。
+    if ((!f.persons || !f.persons.length) && !f.hands_only) continue;
     const st = gestureState(gf.states[i], hand);
     if (st.status === 'decided') {
       stats.decided++;
@@ -516,10 +737,11 @@ function segmentTrack(seg, range, frames, tctx, fallbackTimeline) {
   return { id };
 }
 
-export function evaluateClip(frames, labels, timeline) {
+export function evaluateClip(frames, labels, timeline, opts = {}) {
   const segments = labels.segments || [];
   const span = frames.length ? frames[frames.length - 1].ts - frames[0].ts : 0;
   const tctx = timelineContext(timeline);
+  const clipScene = normalizeScene(labels.scene);
 
   const results = [];
   // 逐帧手势状态：只在这份素材真的标了手势/none 时才算。多人按 track 各缓存一份。
@@ -530,27 +752,58 @@ export function evaluateClip(frames, labels, timeline) {
     return gfByTrack.get(key);
   };
   for (const seg of segments) {
-    const { action, expect } = parseSegment(seg);
+    const { action, expect, side, sideError } = parseSegment(seg);
     // head / ppe 段归各自的评估器；主评估器不看，也不把它算成失败。
     if (AUX_SEGMENT_ACTIONS.has(action)) continue;
     const range = resolveRange(seg, frames);
     const ctx = rangeContext(frames, range);
+    const sideErr = sideIssue(action, side, sideError);
+    if (sideErr) {
+      results.push({
+        type: 'unknown', action, expect, range, pass: false,
+        error: sideErr, fail: ctx,
+        ...(side ? { side } : {}),
+        ...(tctx.multi ? { track: seg.track ?? null } : {}),
+      });
+      continue;
+    }
     const picked = segmentTrack(seg, range, frames, tctx, timeline);
     if (picked.error) {
       results.push({
         type: 'unknown', action, expect, range, pass: false,
         error: picked.error, fail: ctx,
+        ...(side ? { side } : {}),
         ...(tctx.multi ? { track: seg.track ?? null } : {}),
       });
       continue;
     }
     const track = picked.id;
-    const trackExtra = tctx.multi ? { track } : {};
+    const trackExtra = { ...(tctx.multi ? { track } : {}), ...(side ? { side } : {}) };
     // 该 track 的逐帧时间线（与 frames 逐下标对齐；缺席帧是 empty）。
     const tline = tctx.multi && track != null ? tctx.tracks.get(track) : timeline;
 
     if (action === GESTURE) {
       results.push({ ...evalGestureSegment(seg, expect, range, frames, gestures(track), ctx), ...trackExtra });
+      continue;
+    }
+
+    if (action === ABSTAIN) {
+      // 信息不足时的正确行为：不出现确定姿态 / 手臂动作 / 计数。
+      // upper_upright / upper_lean 是上半身推断，允许出现（否则「上半身构图」永远过不了）。
+      const a = assertionsInRange(tline, range);
+      const r = {
+        type: 'abstain', action: ABSTAIN, expect: true, range,
+        pass: !a.wrong, asserted: a, frames: a.frames,
+        ...trackExtra,
+      };
+      if (a.wrong) {
+        r.fail = {
+          ...ctx,
+          signals: sigStats(tline, range, ['uprightness', 'knee']),
+          falseAlarms: [...a.postures, ...a.flags],
+        };
+      }
+      results.push(r);
       continue;
     }
 
@@ -568,7 +821,7 @@ export function evaluateClip(frames, labels, timeline) {
       continue;
     }
 
-    const series = seriesOf(tline, action);
+    const series = seriesOf(tline, action, side);
     if (!series) {
       results.push({
         type: 'unknown', action, expect, range, pass: false,
@@ -622,6 +875,19 @@ export function evaluateClip(frames, labels, timeline) {
     results.push(r);
   }
 
+  // 场景标签与条件桶：所有段都带，报告按标签分组，也用来回答
+  // 「准确率在哪一档可见性/朝向下掉下去」。unknown 段的 range 可能非法，跳过条件计算。
+  for (let i = 0; i < results.length; i++) {
+    const r = results[i];
+    const seg = segments[i];
+    r.scene = mergeSceneLabels(clipScene, seg?.scene);
+    if (r.type === 'unknown') continue;
+    const tline = tctx.multi && r.track != null ? (tctx.tracks.get(r.track) || timeline) : timeline;
+    // 人工 scene 里的朝向优先于信号朝向（见 conditionTags）：背身时 MediaPipe 可能把
+    // 左右肩标反，模型 body.facing 会和人工标签矛盾；冲突记 facing_conflict。
+    r.conditions = conditionTags(tline, r.range, opts.params || {}, r.scene);
+  }
+
   // 每个动作在整段素材里的「状态段数」（off→on 次数），用于抖动统计。
   // 与标注无关：只统计模型自己报了多少次，所以没标注的动作也能看出抖不抖。
   // 多人时逐 track 各数一遍再相加——扁平 timeline 是「每帧主目标」，面积排序一变
@@ -632,15 +898,20 @@ export function evaluateClip(frames, labels, timeline) {
     activity[id] = activitySources.reduce((n, tl) => n + activeRanges(seriesOf(tl, id)).length, 0);
   }
 
+  const handsonly = handsOnlyStats(frames);
   return {
     clip: labels.name || labels.clip || null,
     camera: labels.camera ?? null,
     subject: labels.subject ?? null,
     lighting: labels.lighting ?? null,
     note: labels.note ?? null,
+    // 素材级场景标签（段级标签在 segments[].scene 里，最终以两者并集为准）。
+    scene: clipScene,
     frames: frames.length,
     duration_s: +(span / 1000).toFixed(2),
     activity,
+    // 只有真的出现 hands_only 帧时才带：没有这条路径的旧素材不产生额外的 0 行。
+    ...(handsonly.frames ? { handsOnly: handsonly } : {}),
     // 只有在标了手势 / none 段时才算过逐帧手势状态；没有就不带这个字段。
     // 多人多 track 时归属统计取**主目标口径**（每段自己的 gf 只服务于该段的指标）。
     ...(gfByTrack.size ? { gestureAttr: gestures(null).stats } : {}),
@@ -661,6 +932,8 @@ export function gestureSummary(clips) {
   const byShape = new Map();
   const attr = {
     hands: 0, attributed: 0, unattributed: 0, multiPersonFrames: 0, noPersonFrames: 0,
+    // hands_only 帧没有人体可归属，不能算进「手-人归属率」的分母（否则永远是 0%）。
+    handsOnlyHands: 0,
   };
   let segments = 0;
   // 多人口径：手势段带 track 时按 (track, shape) 分组（与 summarize 一致）。
@@ -718,7 +991,9 @@ export function gestureSummary(clips) {
     shapes,
     attribution: {
       ...attr,
-      rate: attr.hands ? +(attr.attributed / attr.hands).toFixed(3) : null,
+      // 分母剔除 hands_only 帧的手：没有人体时「归属」不适用。
+      rate: (attr.hands - attr.handsOnlyHands) > 0
+        ? +(attr.attributed / (attr.hands - attr.handsOnlyHands)).toFixed(3) : null,
     },
     segments,
   };
@@ -765,13 +1040,22 @@ export function summarize(clipResults) {
   // 多人口径：段带 track 时按 (track, action) 分组，每行带 n；否则保持旧的行结构。
   const trackMode = clipResults.some((c) => (c.segments || [])
     .some((s) => s && s.track !== undefined && s.track !== null));
-  const keyOf = (action, s) => (trackMode ? `${s?.track ?? '-'}\u0000${action}` : action);
+  // 逐侧段（label 写了 side）按 (action, side) 单独出行；聚合段仍是原样的一行。
+  // 只有数据里真的出现 side 时才加这一维，旧报告的键与输出逐字不变。
+  const sideMode = clipResults.some((c) => (c.segments || [])
+    .some((s) => s && s.side != null));
+  const keyOf = (action, s) => [
+    trackMode ? (s?.track ?? '-') : '',
+    action,
+    sideMode ? (s?.side ?? '') : '',
+  ].join('\u0000');
   const bump = (action, s) => {
     const key = keyOf(action, s);
     if (!byAction.has(key)) {
       byAction.set(key, {
         action, tp: 0, fn: 0, fp: 0, repAbs: 0, repN: 0,
         ...(trackMode ? { track: s?.track ?? null } : {}),
+        ...(sideMode ? { side: s?.side ?? null } : {}),
       });
     }
     return byAction.get(key);
@@ -780,6 +1064,7 @@ export function summarize(clipResults) {
     for (const s of c.segments) {
       if (s.type === 'unknown') continue;   // 标错动作名不算漏判，单独由报告列出
       if (s.type === 'gesture') continue;   // 手势是帧级指标，单独汇总（gestureSummary）
+      if (s.type === 'abstain') continue;   // 弃权是「该不该硬判」，单独汇总（abstainSummary）
       if (s.type === 'rep') {
         if (s.expect) {
           const b = bump(s.action, s);
@@ -813,7 +1098,10 @@ export function summarize(clipResults) {
   const entries = [...byAction.entries()].sort((a, b) => {
     const aa = a[1].action; const ba = b[1].action;
     if (aa !== ba) return aa < ba ? -1 : 1;
-    return (a[1].track ?? -1) - (b[1].track ?? -1);
+    const at = a[1].track ?? -1; const bt = b[1].track ?? -1;
+    if (at !== bt) return at - bt;
+    const as = a[1].side ?? ''; const bs = b[1].side ?? '';
+    return as < bs ? -1 : as > bs ? 1 : 0;
   });
   for (const [, b] of entries) {
     const nRecall = b.tp + b.fn;
@@ -823,6 +1111,7 @@ export function summarize(clipResults) {
     rows.push({
       action: b.action,
       ...(trackMode ? { track: b.track } : {}),
+      ...(sideMode ? { side: b.side } : {}),
       tp: b.tp, fn: b.fn, fp: b.fp,
       nRecall, nPrecision,
       recall, recallCI: recall === null ? null : wilson(b.tp, nRecall),
@@ -834,6 +1123,119 @@ export function summarize(clipResults) {
     });
   }
   return rows;
+}
+
+/**
+ * 按场景标签汇总（back / occluded / upper_body / hands_only …）。
+ *
+ * 标签可以写在 labels 或单个段上，`evaluateClip` 已经把两者并集写进 `segments[].scene`。
+ * 一个段可以属于多个场景（例如「背身 + 遮挡」），所以会同时出现在多行里；
+ * 报告里必须写清这一点，否则各场景的 n 相加会大于总段数。
+ */
+export function summarizeByScene(clips) {
+  const buckets = new Map();
+  let unlabeled = 0;
+  for (const c of clips || []) {
+    for (const s of c.segments || []) {
+      const tags = Array.isArray(s.scene) && s.scene.length ? s.scene : ['(未标注)'];
+      if (tags[0] === '(未标注)') unlabeled++;
+      for (const tag of tags) {
+        if (!buckets.has(tag)) buckets.set(tag, []);
+        buckets.get(tag).push(s);
+      }
+    }
+  }
+  const rows = [...buckets.entries()].map(([scene, segments]) => ({
+    scene, segments: segments.length, summary: summarize([{ segments }]),
+  }));
+  rows.sort((a, b) => {
+    if (a.scene === '(未标注)') return 1;
+    if (b.scene === '(未标注)') return -1;
+    return a.scene.localeCompare(b.scene);
+  });
+  return { rows, unlabeled };
+}
+
+/**
+ * 弃权段汇总：信息不足时「不硬判」是否正确。
+ *
+ * `passRate` 按段；`wrongFrameRate` 按帧（窗口里出现确定姿态/手臂动作的帧占比）。
+ * 两个口径都报，避免「段数很少但每段都大面积误判」被 passRate 掩盖。
+ */
+export function abstainSummary(clips) {
+  const out = {
+    segments: 0, passed: 0, failed: 0, frames: 0, wrongFrames: 0,
+    passRate: null, wrongFrameRate: null,
+    wrongPosture: {}, wrongFlags: {},
+  };
+  for (const c of clips || []) {
+    for (const s of c.segments || []) {
+      if (s.type !== 'abstain') continue;
+      out.segments++;
+      if (s.pass) out.passed++; else out.failed++;
+      out.frames += s.frames || 0;
+      out.wrongFrames += s.asserted?.wrongFrames || 0;
+      for (const p of s.asserted?.postures || []) out.wrongPosture[p] = (out.wrongPosture[p] || 0) + 1;
+      for (const f of s.asserted?.flags || []) out.wrongFlags[f] = (out.wrongFlags[f] || 0) + 1;
+    }
+  }
+  if (out.segments) out.passRate = +(out.passed / out.segments).toFixed(3);
+  if (out.frames) out.wrongFrameRate = +(out.wrongFrames / out.frames).toFixed(3);
+  return out;
+}
+
+/** hands-only 汇总：手部模型在「没有人体」的帧里检出了多少手、手势判出/弃权构成。 */
+export function handsOnlySummary(clips) {
+  const out = {
+    clips: 0, frames: 0, withHands: 0, hands: 0,
+    decided: 0, unknown: 0, edge: 0, decidedRate: null,
+    shapes: {}, sides: { L: 0, R: 0, unknown: 0 },
+  };
+  for (const c of clips || []) {
+    const h = c.handsOnly;
+    if (!h) continue;
+    out.clips++;
+    out.frames += h.frames || 0;
+    out.withHands += h.withHands || 0;
+    out.hands += h.hands || 0;
+    out.decided += h.decided || 0;
+    out.unknown += h.unknown || 0;
+    out.edge += h.edge || 0;
+    for (const [k, n] of Object.entries(h.shapes || {})) out.shapes[k] = (out.shapes[k] || 0) + n;
+    for (const k of ['L', 'R', 'unknown']) out.sides[k] += h.sides?.[k] || 0;
+  }
+  const denom = out.decided + out.unknown + out.edge;
+  if (denom) out.decidedRate = +(out.decided / denom).toFixed(3);
+  return out;
+}
+
+/**
+ * 条件分桶：按 `segments[].conditions`（可见性/朝向/尺度/外推/宽框）汇总。
+ * 一个段可以命中多个条件；桶之间不互斥，n 不可相加。
+ */
+export function conditionSummary(clips) {
+  const buckets = new Map();
+  let noCondition = 0;
+  for (const c of clips || []) {
+    for (const s of c.segments || []) {
+      if (s.type === 'unknown') continue;
+      const tags = Array.isArray(s.conditions) && s.conditions.length ? s.conditions : ['(无条件)'];
+      if (tags[0] === '(无条件)') noCondition++;
+      for (const tag of tags) {
+        if (!buckets.has(tag)) buckets.set(tag, []);
+        buckets.get(tag).push(s);
+      }
+    }
+  }
+  const rows = [...buckets.entries()].map(([condition, segments]) => ({
+    condition, segments: segments.length, summary: summarize([{ segments }]),
+  }));
+  rows.sort((a, b) => {
+    if (a.condition === '(无条件)') return 1;
+    if (b.condition === '(无条件)') return -1;
+    return a.condition.localeCompare(b.condition);
+  });
+  return { rows, noCondition };
 }
 
 // —— 混淆矩阵与共现 -----------------------------------------------------
@@ -856,7 +1258,7 @@ function countTimelineFrames(timeline, range) {
  * 同一帧被两个不同姿态段覆盖 → 标为冲突并跳过（这是标注错误，不是模型错误）。
  */
 export function postureConfusion(timeline, labels, frames) {
-  const labelsList = [...POSTURE_IDS, 'none'];
+  const labelsList = [...POSTURE_IDS, 'none', ABSTAIN];
   const idx = new Map(labelsList.map((v, i) => [v, i]));
   const matrix = labelsList.map(() => labelsList.map(() => 0));
   const truth = new Array(timeline.length).fill(null);
@@ -878,7 +1280,8 @@ export function postureConfusion(timeline, labels, frames) {
     const { action, expect } = parseSegment(seg);
     const isPosture = POSTURE_IDS.includes(action);
     const isNone = action === NO_ACTIVITY;
-    if (!isPosture && !isNone) continue;
+    const isAbstain = action === ABSTAIN;
+    if (!isPosture && !isNone && !isAbstain) continue;
     let range;
     try { range = resolveRange(seg, frames); } catch { continue; }
     // 多人：段写了 track（uid 优先）就看那个人的预测，否则回退主目标（段起点面积最大者）。
@@ -888,6 +1291,7 @@ export function postureConfusion(timeline, labels, frames) {
       if (!picked.error && picked.id != null) row = tctx.tracks.get(picked.id) || timeline;
     }
     if (isNone) { assign(range, 'none', row); continue; }
+    if (isAbstain) { assign(range, ABSTAIN, row); continue; }
     if (!expect) { negatedSkipped += countTimelineFrames(timeline, range); continue; }
     assign(range, action, row);
   }
@@ -900,7 +1304,14 @@ export function postureConfusion(timeline, labels, frames) {
     if (truth[i] === AMBIGUOUS) { ambiguous++; continue; }
     const r = (predRows[i] || timeline)[i];
     if (!r || r.empty || !r.act) { emptySkipped++; continue; }
-    const pred = POSTURE_IDS.includes(r.act.postureId) ? r.act.postureId : 'none';
+    let pred;
+    if (truth[i] === ABSTAIN) {
+      // 弃权行的「正确」= 没有确定姿态（null 或 upper_* 推断都算）。
+      // 确定姿态才是误断言，落在该姿态的列上，便于看出「该弃权时硬判成了什么」。
+      pred = DEFINITE_POSTURES.includes(r.act.postureId) ? r.act.postureId : ABSTAIN;
+    } else {
+      pred = POSTURE_IDS.includes(r.act.postureId) ? r.act.postureId : 'none';
+    }
     matrix[idx.get(truth[i])][idx.get(pred)]++;
     counted++;
   }
@@ -913,7 +1324,7 @@ export function postureConfusion(timeline, labels, frames) {
 }
 
 export function mergeConfusions(list) {
-  const labelsList = [...POSTURE_IDS, 'none'];
+  const labelsList = [...POSTURE_IDS, 'none', ABSTAIN];
   const matrix = labelsList.map(() => labelsList.map(() => 0));
   const out = { labels: labelsList, matrix, frames: 0, emptySkipped: 0, ambiguous: 0, negatedSkipped: 0, labeledFrames: 0 };
   for (const c of list) {
@@ -986,8 +1397,12 @@ export function groupSummaries(clips, key) {
   const named = groups.filter((g) => g.name !== '(未标注)');
   const degradation = [];
   if (named.length >= 2) {
-    // 多人口径同一动作有多个 track 行：按「track:动作」配对，不能只取第一行。
-    const losKey = (r) => (r.track !== undefined && r.track !== null ? `${r.track}:${r.action}` : r.action);
+    // 多人口径同一动作有多个 track 行、逐侧段还有 /L、/R：按「track:动作/侧」配对，
+    // 不能只取第一行（否则另一条 track 或另一侧会被静默吞掉）。
+    const losKey = (r) => {
+      const side = r.side ? `/${r.side}` : '';
+      return r.track !== undefined && r.track !== null ? `${r.track}:${r.action}${side}` : `${r.action}${side}`;
+    };
     const actions = [...new Set(named.flatMap((g) => g.summary.map(losKey)))].sort();
     for (const action of actions) {
       const rows = named.map((g) => g.summary.find((r) => losKey(r) === action)).filter(Boolean);

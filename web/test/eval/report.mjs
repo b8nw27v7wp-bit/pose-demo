@@ -156,6 +156,9 @@ function renderGates(gates, lines) {
   if (Number.isFinite(t.maxCountErr)) rules.push(`计数误差（每 20 次） ≤ ${t.maxCountErr}`);
   if (Number.isFinite(t.minGestureRecall)) rules.push(`手势 recall ≥ ${t.minGestureRecall}`);
   if (Number.isFinite(t.maxGestureAbstain)) rules.push(`手势弃权率 ≤ ${t.maxGestureAbstain}`);
+  if (Number.isFinite(t.minAbstainPass)) rules.push(`弃权段通过率 ≥ ${t.minAbstainPass}`);
+  if (Number.isFinite(t.maxWrongAssert)) rules.push(`弃权段误断言率 ≤ ${t.maxWrongAssert}`);
+  if (Number.isFinite(t.minHandsOnlyDecided)) rules.push(`hands-only decided 比例 ≥ ${t.minHandsOnlyDecided}`);
   if (Number.isFinite(t.maxLosoDrop)) rules.push(`留一人退化 ≤ ${t.maxLosoDrop}`);
   if (t.baseline) rules.push(`相对 baseline 下降 ≤ ${t.maxDrop}`);
   lines.push('## 门槛', '', `- ${rules.join('；')}`);
@@ -170,7 +173,8 @@ function renderGates(gates, lines) {
             : v.kind === 'missing' ? '缺少数据'
               : v.kind === 'loso' ? '留一人'
                 : v.kind === 'min' ? '绝对门槛' : '上限';
-      const name = v.track != null ? `#${v.track} ${v.action}` : v.action;
+      const side = v.side ? `/${v.side}` : '';
+      const name = v.track != null ? `#${v.track} ${v.action}${side}` : `${v.action}${side}`;
       lines.push(`| ${name} | ${v.metric} | ${v.value ?? '—'} | ${v.threshold ?? '—'} | ${src} |`);
     }
     lines.push('');
@@ -309,7 +313,7 @@ function renderGroups(groups, lines) {
       lines.push('| 动作 | recall [95%CI] (n) | precision [95%CI] (n) | 计数误差/20次 |');
       lines.push('|---|---|---|---|');
       for (const r of group.summary) {
-        lines.push(`| ${r.action} | ${fmtRate(r.recall, r.recallCI, r.nRecall)}`
+        lines.push(`| ${rowLabel(r)} | ${fmtRate(r.recall, r.recallCI, r.nRecall)}`
           + ` | ${fmtRate(r.precision, r.precisionCI, r.nPrecision)} | ${r.countErr ?? '—'} |`);
       }
       lines.push('');
@@ -324,6 +328,76 @@ function renderGroups(groups, lines) {
       lines.push('', '> 只统计有名字的组；"(未标注)"不参与极差，否则等于拿未知当对照组。', '');
     }
   }
+}
+
+function renderScenes(scenes, lines) {
+  const rows = scenes?.rows || [];
+  if (!rows.some((r) => r.scene !== '(未标注)')) return;
+  lines.push('## 分组统计 · 按场景', '');
+  lines.push('> 场景标签写在 labels 或段上（back / occluded / lost_kp / upper_body / hands_only …）。'
+    + '一个段可以属于多个场景，各场景的段数**不可相加**。', '');
+  for (const group of rows) {
+    lines.push(`### ${group.scene}（${group.segments} 段）`, '');
+    lines.push('| 动作 | recall [95%CI] (n) | precision [95%CI] (n) | 计数误差/20次 |');
+    lines.push('|---|---|---|---|');
+    for (const r of group.summary) {
+      lines.push(`| ${rowLabel(r)} | ${fmtRate(r.recall, r.recallCI, r.nRecall)}`
+        + ` | ${fmtRate(r.precision, r.precisionCI, r.nPrecision)} | ${r.countErr ?? '—'} |`);
+    }
+    lines.push('');
+  }
+}
+
+function renderAbstain(a, lines) {
+  if (!a || !a.segments) return;
+  lines.push('## 弃权段（信息不足时的正确行为）', '');
+  lines.push(`- 段：${a.segments}（通过 ${a.passed} / 失败 ${a.failed}），通过率 **${a.passRate ?? '—'}**`);
+  lines.push(`- 帧：${a.frames}，其中出现确定姿态/手臂动作的 **${a.wrongFrames}** 帧`
+    + `（误断言率 ${a.wrongFrameRate ?? '—'}）`);
+  const wrongPosture = Object.entries(a.wrongPosture || {}).sort((x, y) => y[1] - x[1]);
+  const wrongFlags = Object.entries(a.wrongFlags || {}).sort((x, y) => y[1] - x[1]);
+  if (wrongPosture.length) lines.push(`- 误断言姿态：${wrongPosture.map(([k, n]) => `${k}×${n}`).join('、')}`);
+  if (wrongFlags.length) lines.push(`- 误断言手臂：${wrongFlags.map(([k, n]) => `${k}×${n}`).join('、')}`);
+  lines.push('', '> `upper_upright` / `upper_lean` 是上半身推断，弃权段允许出现；'
+    + '只有 stand/sit/crouch 和手臂动作才算硬判。', '');
+}
+
+function renderHandsOnly(h, lines) {
+  if (!h || !h.frames) return;
+  lines.push('## hands-only（画面里只有手，没有可判定的人体）', '');
+  lines.push(`- 素材 ${h.clips} 段 / ${h.frames} 帧；检出 ${h.hands} 只手`
+    + `（有手的帧 ${h.withHands}）`);
+  lines.push(`- 手势判定：decided ${h.decided} / unknown ${h.unknown} / edge ${h.edge}`
+    + `（decided 比例 ${h.decidedRate ?? '—'}）`);
+  const shapes = Object.entries(h.shapes || {}).sort((a, b) => b[1] - a[1]);
+  if (shapes.length) lines.push(`- 手势分布：${shapes.map(([k, n]) => `${k}×${n}`).join('、')}`);
+  lines.push(`- 侧别：L ${h.sides?.L ?? 0} / R ${h.sides?.R ?? 0} / 未知 ${h.sides?.unknown ?? 0}`);
+  lines.push('', '> 这些帧没有人体：姿态/手臂动作本就不该判。手势指标仍由 gesture 段统计；'
+    + '`unknown`/`edge` 是弃权，不算错但说明这条路径没给出信息。', '');
+}
+
+function renderConditions(cond, lines) {
+  const rows = cond?.rows || [];
+  if (!rows.some((r) => r.condition !== '(无条件)')) return;
+  lines.push('## 条件分桶（准确率在哪一档画面下掉下去）', '');
+  lines.push('> 按段的多数帧给信号状态打标签：朝向、腕/髋/踝可见性、腿可用性、'
+    + '尺度来源、是否外推、宽框。一个段可命中多个条件，n 不可相加。', '');
+  lines.push('> `facing:*` 优先取人工 `scene` 标签（back / front / side）；没有人工标签时才用'
+    + '模型 `signals.body.facing`。两者矛盾时另记 `facing_conflict`——'
+    + '这是「模型朝向不可信」的证据（背身时 MediaPipe 可能把左右肩标反），不要当成画面条件。', '');
+  lines.push('| 条件 | 段数 | 动作 | recall (n) | precision (n) | 计数误差/20次 |');
+  lines.push('|---|---|---|---|---|---|');
+  for (const group of rows) {
+    for (const r of group.summary) {
+      lines.push(`| ${group.condition} | ${group.segments} | ${rowLabel(r)}`
+        + ` | ${r.recall ?? '—'} (${r.nRecall})`
+        + ` | ${r.precision ?? '—'} (${r.nPrecision}) | ${r.countErr ?? '—'} |`);
+    }
+    if (!group.summary.length) {
+      lines.push(`| ${group.condition} | ${group.segments} | — | — | — | — |`);
+    }
+  }
+  lines.push('');
 }
 
 function renderTemporal(t, lines) {
@@ -399,8 +473,9 @@ export function toMarkdown(report) {
   lines.push('| 动作 | TP | FN | FP | recall [95%CI] (n) | precision [95%CI] (n) | 计数误差/20次 |');
   lines.push('|---|---|---|---|---|---|---|');
   for (const r of report.summary) {
-    // 多人口径每行一个 track；旧报告没有 track 字段，输出逐字不变。
-    const name = r.track !== undefined && r.track !== null ? `#${r.track} ${r.action}` : r.action;
+    // 多人口径每行一个 track；逐侧段再按 /L、/R 分行。旧报告没有这两个字段时输出逐字不变。
+    const side = r.side ? `/${r.side}` : '';
+    const name = r.track !== undefined && r.track !== null ? `#${r.track} ${r.action}${side}` : `${r.action}${side}`;
     lines.push(`| ${name} | ${r.tp} | ${r.fn} | ${r.fp}`
       + ` | ${fmtRate(r.recall, r.recallCI, r.nRecall)}`
       + ` | ${fmtRate(r.precision, r.precisionCI, r.nPrecision)} | ${r.countErr ?? '—'} |`);
@@ -413,6 +488,10 @@ export function toMarkdown(report) {
   renderLoso(report.loso, lines);
   renderResample(report.resample, lines);
   renderGestures(report.gestures, lines);
+  renderScenes(report.scenes, lines);
+  renderAbstain(report.abstain, lines);
+  renderHandsOnly(report.handsOnly, lines);
+  renderConditions(report.conditions, lines);
   renderConfusion(report.confusion, lines);
   renderGroups(report.groups, lines);
   renderTemporal(report.temporal, lines);
@@ -433,7 +512,8 @@ export function toMarkdown(report) {
       lines.push('', '| 动作 | 期望/实测 | 区间 | 帧 | 关键信号（min/中位/max） | 实际出现 / 误报来源 |');
       lines.push('|---|---|---|---|---|---|');
       for (const s of bad) {
-        const name = s.track !== undefined && s.track !== null ? `#${s.track} ${s.action}` : s.action;
+        const side = s.side ? `/${s.side}` : '';
+        const name = s.track !== undefined && s.track !== null ? `#${s.track} ${s.action}${side}` : `${s.action}${side}`;
         lines.push(`| ${name} | ${expectationText(s)} | ${intervalLabel(s)}`
           + ` | ${s.fail?.frames ? s.fail.frames.join('–') : '—'}`
           + ` | ${signalLabel(s.fail?.signals)} | ${evidenceText(s)} |`);
@@ -463,6 +543,45 @@ export function toMarkdown(report) {
   return lines.join('\n');
 }
 
+function renderGroupDeltas(title, rows, key, lines) {
+  const real = (rows || []).filter((r) => r.deltas.length);
+  if (!real.length) return;
+  lines.push(`## ${title}（Δ = B − A）`, '');
+  lines.push(`| ${key === 'scene' ? '场景' : '条件'} | 段数 A→B | 动作 | recall A | B | Δ | precision A | B | Δ |`);
+  lines.push('|---|---|---|---|---|---|---|---|---|');
+  for (const g of real) {
+    const seg = `${g.segmentsA ?? '—'}→${g.segmentsB ?? '—'}`;
+    for (const d of g.deltas) {
+      lines.push(`| ${g[key]} | ${seg} | ${rowLabel(d)}`
+        + ` | ${d.recallA ?? '—'} | ${d.recallB ?? '—'} | ${fmtDelta(d.recallDelta)}`
+        + ` | ${d.precisionA ?? '—'} | ${d.precisionB ?? '—'} | ${fmtDelta(d.precisionDelta)} |`);
+    }
+  }
+  lines.push('', '> 分组来自 labels 的 scene / 条件标签，A、B 用的是同一批段；'
+    + '一个段可命中多个场景/条件，组间 n 不可相加。', '');
+}
+
+function renderCompareAbstain(c, lines) {
+  if (!c) return;
+  const fmt = (x) => (x ? `${x.passed}/${x.segments} 通过（误断言 ${x.wrongFrames}/${x.frames} 帧）` : '—');
+  lines.push('## 弃权段 A/B', '');
+  lines.push(`- A：${fmt(c.a)}${c.a?.passRate != null ? ` · 通过率 ${c.a.passRate}` : ''}`);
+  lines.push(`- B：${fmt(c.b)}${c.b?.passRate != null ? ` · 通过率 ${c.b.passRate}` : ''}`);
+  lines.push(`- Δ 通过率：${fmtDelta(c.passRateDelta)}；Δ 误断言率：${fmtDelta(c.wrongFrameRateDelta)}`, '');
+}
+
+function renderCompareHandsOnly(c, lines) {
+  if (!c) return;
+  const fmt = (x) => (x
+    ? `${x.frames} 帧 / ${x.hands} 手 · decided ${x.decided} / unknown ${x.unknown} / edge ${x.edge}`
+    + `${x.decidedRate != null ? `（${x.decidedRate}）` : ''}`
+    : '—');
+  lines.push('## hands-only A/B', '');
+  lines.push(`- A：${fmt(c.a)}`);
+  lines.push(`- B：${fmt(c.b)}`);
+  lines.push(`- Δ decided 比例：${fmtDelta(c.decidedRateDelta)}`, '');
+}
+
 export function toCompareMarkdown(report) {
   const lines = [];
   lines.push('# profile 对比', '');
@@ -483,6 +602,11 @@ export function toCompareMarkdown(report) {
       + ` | ${d.countErrA ?? '—'} | ${d.countErrB ?? '—'} | ${fmtDelta(d.countErrDelta)} |`);
   }
   lines.push('');
+
+  renderGroupDeltas('场景分组差异', report.sceneDeltas, 'scene', lines);
+  renderGroupDeltas('条件分桶差异', report.conditionDeltas, 'condition', lines);
+  renderCompareAbstain(report.abstain, lines);
+  renderCompareHandsOnly(report.handsOnly, lines);
 
   lines.push('## 判定变化的段', '');
   if (!report.changes.length) {

@@ -64,6 +64,7 @@ export function fitThresholds(labelsByClip, timelines, framesByClip) {
       // 反例段不能用来定阈值：它描述的是「不该出现」的状态，不是动作本身的信号分布。
       // 混进来会把 P5/P95 拉向反例（例如 `!onHips` 里自然下垂的臂距）。
       const parsed = parseSegment(seg);
+      if (parsed.sideError) continue;   // 写法错的段不参与分位，避免静默按聚合口径混进来
       if (!parsed.expect) continue;
       // 手势段与信号分位无关（它度量的是手型判定，不是姿态信号），跳过以免混进 gesture/… 桶
       if (parsed.action === GESTURE) continue;
