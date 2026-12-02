@@ -11,7 +11,7 @@ import {
   ARM_VISIBLE_ACTIONS, REP_ACTIONS,
 } from './actions.js';
 import { explainArmActions, DEFAULT_HINT } from './armhint.js';
-import { bodyFacingText } from './bodyfacing.js';
+import { bodyFacingText, bodyFacingSourceText } from './bodyfacing.js';
 import { loadAccuracyReport, accuracyFor, formatAccuracy, accuracyStale } from './accuracy.js';
 import {
   resolveParams, validateParams, profileParams, profileName as profileNameOf, paramsHash,
@@ -22,7 +22,8 @@ import { drawSkeleton, drawHand, drawBoxes, drawTrackLabel, clearCanvas } from '
 import { Tracker, area } from './track.js';
 import {
   PersonPipelines, assignHands, logLimitFor,
-  TrackShapeStabilizers, classifyHandsByTrack, bindClassifiedHands, pickRoiPersons,
+  TrackShapeStabilizers, classifyHandsByTrack, classifyHandsOnly, classifyHandsByTrackSettled,
+  bindClassifiedHands, pickRoiPersons,
   pickSingleTarget, nearestHandSide, HAND_ASSIGN_MAX_DIST,
 } from './multi.js';
 import { PpeMonitor } from './ppe.js';
@@ -113,6 +114,8 @@ let multiCfg = resolveParams(activeParams).perception.multi;
 let singleCfg = resolveParams(activeParams).perception.single;
 // 人物有效性门（见 params.js perception.personGate）：低清晰度特写里的「手+取样管」误检
 let personGateCfg = resolveParams(activeParams).perception.personGate;
+// 无人体时仍识别手（只显示手势，不判身体动作）；见 params.js perception.handsOnly
+let handsOnlyCfg = resolveParams(activeParams).perception.handsOnly;
 // operating 的 profile 配置：ROI 是静态配置，没有画面时也要能告诉用户不可用，
 // 阈值/保持窗也要进 tooltip，不能写死默认值（refuel 覆盖了 1500ms 与肘兜底阈值）。
 let operatingCfg = resolveParams(activeParams).signals.arm.operating;
@@ -163,6 +166,9 @@ function makeShapeStable(params) {
   return new TrackShapeStabilizers(resolveParams(params).signals.gesture);
 }
 let shapeStable = makeShapeStable(activeParams);
+// 无人体（hands-only）帧专用的手势稳定器：没有 track 可归属，用独立实例，
+// 避免把「旁边只有一只手」的状态写进 track 0 的稳定器（人重新出现时会串手势）。
+let handsOnlyStable = makeShapeStable(activeParams);
 
 /** 换参数要重建引擎：滤波器和计数器持有状态，只改字段会让它们停在上一次的参数上 */
 function applyParams(params, name = 'default') {
@@ -179,6 +185,7 @@ function applyParams(params, name = 'default') {
   multiCfg = resolved.perception.multi;
   singleCfg = resolved.perception.single;
   personGateCfg = resolved.perception.personGate;
+  handsOnlyCfg = resolved.perception.handsOnly;
   operatingCfg = resolved.signals.arm.operating;
   operatingHolds = resolved.actions.holds;
   nearEquipmentCfg = resolved.signals.arm.nearEquipment;
@@ -188,6 +195,7 @@ function applyParams(params, name = 'default') {
   // 换参数/模型后允许补救路径重新尝试建 IMAGE 估计器
   fallbackPoseFailed = false;
   shapeStable = makeShapeStable(activeParams);
+  handsOnlyStable = makeShapeStable(activeParams);
   activeParamsHash = paramsHash(activeParams);
   // 场景档可以声明"这个场景需要多人/物体检测"：profile 里写 perception.multi.enabled
   // 就直接把开关带上，否则每一次换场景都要人工记得勾两个复选框。
@@ -788,6 +796,7 @@ function resetRuntime() {
   // 新的一段记录：按当前判定路径定模式（之后只升不降，见 logMode 的说明）
   logMode = exportMulti() ? 'multi' : 'single';
   shapeStable.reset();
+  handsOnlyStable.reset();
   // 引擎和计数都重置了，上一帧的判定结果就不再属于这套参数/输入：
   // 不清掉的话，暂停中的视频或切换 profile 后面板会继续显示旧结论。
   lastResult = null;
@@ -1409,15 +1418,27 @@ async function analyzeStill(img) {
   const judged = multiOn && persons.length ? persons : (target ? [target] : []);
 
   let rawHands = [];
+  let hands = [];
+  let handsOnly = false;
   if (show.hands && handReady) {
     try { rawHands = toHands(detectHandsVideo(img, ts), w, h); } catch { /* 手部失败不影响姿态 */ }
-    if (multiOn) {
-      // 多人：按预算给前 N 人（主目标优先）补检，结果并回整帧列表再按人归属
-      completeHandsMulti(rawHands, judged, target, img, w, h);
-    } else {
-      // 单人：先按目标人筛，再补检；只保留主目标的手（导出/绘制/判定都只该有他的）。
-      // 以前把别人的手留在这里，lastResult/导出会把旁边那个人的手算进目标人。
-      rawHands = completeHands(handsOfTarget(rawHands, target), target, img, w, h);
+    if (judged.length) {
+      if (multiOn) {
+        // 多人：按预算给前 N 人（主目标优先）补检，结果并回整帧列表再按人归属
+        completeHandsMulti(rawHands, judged, target, img, w, h);
+      } else {
+        // 单人：先按目标人筛，再补检；只保留主目标的手（导出/绘制/判定都只该有他的）。
+        // 以前把别人的手留在这里，lastResult/导出会把旁边那个人的手算进目标人。
+        rawHands = completeHands(handsOfTarget(rawHands, target), target, img, w, h);
+      }
+    } else if (rawHands.length && handsOnlyCfg?.enabled !== false) {
+      // 图片里只有手（手部特写）：不归属、不判动作，只显示 21 点与手势。
+      // 必须和「有人」的静态路径一样推进 STILL_SETTLE_FRAMES 次：手势稳定器默认
+      // streak=3，只 update 一次会返回 last='unknown'，静态图片的手势就永远是「—」。
+      hands = classifyHandsByTrackSettled(
+        rawHands, ts, handsOnlyStable, () => 0, { frames: STILL_SETTLE_FRAMES },
+      );
+      handsOnly = hands.length > 0;
     }
   }
 
@@ -1443,7 +1464,6 @@ async function analyzeStill(img) {
 
   let sig = null;
   let act = null;
-  let hands = [];
   let verdicts = [];
   if (judged.length) {
     // 归属只依赖手/人几何，与合成时间戳无关：先算一次，再逐帧分类。
@@ -1502,12 +1522,17 @@ async function analyzeStill(img) {
     $('badgeNoPerson').hidden = true;
   } else {
     clearCanvas(ctx, w, h);
+    // 只有手、没有人：画出 21 点并说明「这不是人体识别」。
+    for (const hd of hands) drawHand(ctx, hd.kp, w, h, { alpha: 0.9 });
     $('badgeNoPerson').hidden = false;
+    $('badgeNoPerson').textContent = handsOnly ? '未检出人体 · 仅手部' : '未检出人体';
   }
 
   lastResult = {
     ts, persons, sig, act, hands,
-    verdicts: lastVerdicts, objects, primaryId: lastVerdicts.length ? pipelines.primary(verdicts)?.track_id ?? null : null,
+    verdicts: lastVerdicts, objects,
+    primaryId: lastVerdicts.length ? pipelines.primary(verdicts)?.track_id ?? null : null,
+    handsOnly,
   };
   updateUI();
 }
@@ -1858,10 +1883,15 @@ async function loop() {
   // 手部模型失败不影响主体识别，hands 为空时这些动作一律不成立。
   let hands = [];
   let handsByTrack = null;
+  // 无人体时识别到的「只剩手」：只用于显示/导出，不参与任何动作判定。
+  let handsOnly = false;
   const tHands = performance.now();
-  // 没有检出任何人时手部推理没有消费者：手只能归属到人，动作/PPE 都按人分组。
-  // 夜景/空镜头里跑 HandLandmarker 纯属白烧 ~13ms/帧（04 序列几乎每帧都是这种情况）。
-  if (show.hands && handReady && judged.length) {
+  // 没有检出任何人时手部推理原本没有消费者（手只能归属到人）。但「画面里只有手」
+  // （手伸进画面、设备特写、人整体出画）恰恰是手部模型能给出信息的场景：
+  // perception.handsOnly 打开时，无人帧也跑整帧 HandLandmarker，只输出 21 点与手势。
+  // 夜景/空镜头会付 ~13ms/帧，profile 可关（perception.handsOnly.enabled=false）。
+  const handsOnlyOn = handsOnlyCfg?.enabled !== false;
+  if (show.hands && handReady && (judged.length || handsOnlyOn)) {
     try {
       hands = toHands(detectHandsVideo(v, ts), w, h);
       handFails = 0;
@@ -1876,23 +1906,34 @@ async function loop() {
         setStatus('手部模型异常，已自动关闭', 'err');
       }
     }
-    // 整帧漏检的手用姿态腕点补检。全身/远景构图里手只有几十像素，整帧 HandLandmarker
-    // 实测 0 命中；腕点裁一块放大后同一模型能稳定检出。只在漏检且腕点可见时才付这次推理。
-    if (multi) {
-      // 多人：按预算给面积最大的前 N 人补检（主目标优先，见 completeHandsMulti）
-      completeHandsMulti(hands, judged, target, v, w, h);
-    } else {
-      hands = completeHands(handsOfTarget(hands, target), target, v, w, h);
+    if (judged.length) {
+      // 整帧漏检的手用姿态腕点补检。全身/远景构图里手只有几十像素，整帧 HandLandmarker
+      // 实测 0 命中；腕点裁一块放大后同一模型能稳定检出。只在漏检且腕点可见时才付这次推理。
+      if (multi) {
+        // 多人：按预算给面积最大的前 N 人补检（主目标优先，见 completeHandsMulti）
+        completeHandsMulti(hands, judged, target, v, w, h);
+      } else {
+        hands = completeHands(handsOfTarget(hands, target), target, v, w, h);
+      }
+      // 单人也必须归属：否则 ActionEngine 拿到的是空手，伸手/持物/指向/拿取恒为 false。
+      // 顺序必须是「先归属、再分类」：手势稳定器按 track 隔离（PLAN §16.3 R12-2）。
+      const assigned = assignHands(judged, hands);
+      const cls = classifyAndBind(hands, ts, assigned, !multi);
+      hands = cls.hands;
+      handsByTrack = cls.handsByTrack;
+    } else if (hands.length) {
+      // 无人体可归属：侧别只能采信模型输出（没有腕点可纠正），手势稳定器用独立实例，
+      // 免得把「只有一只手」的状态写进 track 0。没有 handsByTrack —— 动作/PPE 按人分组，
+      // 这里没有消费者。
+      hands = classifyHandsOnly(hands, ts, handsOnlyStable);
+      handsOnly = true;
     }
-    // 单人也必须归属：否则 ActionEngine 拿到的是空手，伸手/持物/指向/拿取恒为 false。
-    // 顺序必须是「先归属、再分类」：手势稳定器按 track 隔离（PLAN §16.3 R12-2）。
-    const assigned = assignHands(judged, hands);
-    const cls = classifyAndBind(hands, ts, assigned, !multi);
-    hands = cls.hands;
-    handsByTrack = cls.handsByTrack;
   }
   // 第二道人物门：手部数据已经归属到人，用「整块身体是否落在同一只手框里」再剔一次。
   // 低清晰度取样管特写里手框常常覆盖整个人（anchors_in_hand），而真人 0% 命中。
+  // 剔除后可能**一个人都不剩**：那正是「画面里只有手、姿态凑了个伪人」的场景，
+  // 这时要把手接回来按 hands-only 处理（候选在门前保存，门会把手按归属过滤掉）。
+  const handsBeforeGate = hands;
   const handGate = gatePersonsByHand(judged, hands, handsByTrack, !multi);
   if (handGate.rejected.size) {
     persons = persons.filter((p) => !handGate.rejected.has(p.track_id));
@@ -1906,6 +1947,13 @@ async function loop() {
       judged = main ? [main] : [];
     }
     target = judged.slice().sort((a, b) => area(b.bbox) - area(a.bbox))[0] || null;
+    // 人全被剔除、只剩手：把门前的整帧手接回来，按 hands-only 处理。
+    // 门会按归属删掉「伪人」的手，直接用 gate 的结果会得到空列表。
+    if (!judged.length && handsBeforeGate.length && handsOnlyOn && !handsOnly) {
+      hands = classifyHandsOnly(handsBeforeGate, ts, handsOnlyStable);
+      handsOnly = hands.length > 0;
+      handsByTrack = null;
+    }
   }
   const handsMs = performance.now() - tHands;
 
@@ -1973,6 +2021,8 @@ async function loop() {
   } else {
     clearCanvas(ctx, w, h);
     $('badgeNoPerson').hidden = false;
+    // 只有手、没有人：下面的 drawHand 仍会画 21 点；徽标说明这不是人体识别。
+    $('badgeNoPerson').textContent = handsOnly ? '未检出人体 · 仅手部' : '未检出人体';
   }
 
   if (objectOn && objectReady && lastObjects.length) drawBoxes(ctx, lastObjects);
@@ -1999,11 +2049,16 @@ async function loop() {
     // persons 必须是**判定人员**（多人=judged 全体，单人=主目标），不是画面里所有人：
     // 单人走的还是旧路径，其余人只画骨架，不应进导出。
     pushLog(ts, target, sig, act, persons.length, hands, {
-      verdicts: lastVerdicts, objects: lastObjects, ppeById, persons: judged,
+      verdicts: lastVerdicts, objects: lastObjects, ppeById, persons: judged, handsOnly,
     });
   }
 
-  lastResult = { ts, persons, sig, act, hands, verdicts: lastVerdicts, objects: lastObjects, primaryId: primaryV?.track_id ?? null };
+  lastResult = {
+    ts, persons, sig, act, hands, verdicts: lastVerdicts, objects: lastObjects,
+    primaryId: primaryV?.track_id ?? null,
+    // 无人体、只有手：hands 里是整帧检测到的手，没有任何动作判定（sig/act 为 null）。
+    handsOnly,
+  };
 
   // 阶段耗时只做 EMA，不逐帧存：state.timing 给无头吞吐脚本读，UI 不展示。
   stageMs.pose = ema(stageMs.pose, poseMs);
@@ -2110,6 +2165,9 @@ function pushLog(ts, p, sig, act, personCount = 1, hands = [], extra = null) {
     // 「两次检测之间沿用的上一帧结果」；旧导出没有这个字段时按「无时序信息」处理。
     objects_ts: Number.isFinite(lastObjectsTs) ? Math.round(lastObjectsTs) : null,
     person_count: personCount,
+    // 无人体、只有手（perception.handsOnly）：persons 为空、hands 是整帧检出。
+    // 旧导出没有这个字段，评估器按「普通人员帧」处理即可（它本来就只看 persons）。
+    ...(extra?.handsOnly ? { hands_only: true } : {}),
     // 多人时是全部判定人员（每人带 kp/kp_world/scale/score），单人时仍是 1 个元素、字段不变。
     // 迁移旧数据的工具不需要知道模式：只看数组长度即可。
     persons: logPersons.map(exportPerson),
@@ -2201,6 +2259,8 @@ function pushLog(ts, p, sig, act, personCount = 1, hands = [], extra = null) {
       knee_vel: r1(sig.knee_vel),
       elbow_vel: r1(sig.elbow_vel),
       scale_world: r3(sig.scale_world),
+      // 本帧尺度锚点（torso / torso_hold / shoulder / …）：上半身与遮挡切换时排障用
+      scale_source: sig.scale_source ?? null,
       angle_source: sig.angle_source,
       extrapolated: sig.extrapolated,
       bones_ok: sig.world.bones,
@@ -2812,8 +2872,9 @@ function updateUI() {
     if (on) {
       facingEl.textContent = bodyFacingText(b);
       facingEl.classList.toggle('warn', b.facing === 'back');
-      const src = b.yaw_source === '3d' ? '3D 肩线'
-        : b.yaw_source === '2d' ? '2D 肩宽投影' : '无角度';
+      // 证据来源必须跟实际用的线走：肩线不可用时 bodyFacing 会退回髋线
+      // （landmark='hip'），再写「3D 肩线」会让排障去找错证据。旧数据没有 landmark。
+      const src = bodyFacingSourceText(b);
       const conf = Number.isFinite(b.confidence) ? `，置信 ${b.confidence.toFixed(2)}` : '';
       facingEl.title = `人体朝向：${bodyFacingText(b)}（${src}${conf}）`
         + (b.facing === 'back' ? '；背身时头部朝向不可信，手臂「前方」用身体自身坐标' : '');
@@ -3290,6 +3351,8 @@ window.__pose = {
       ts: lastResult ? lastResult.ts : null,
       persons: lastResult ? lastResult.persons.length : 0,
       objects: lastResult ? lastResult.objects.length : 0,
+      // 无人体、只有手（perception.handsOnly）：persons=0 但 hands 非空。
+      handsOnly: !!(lastResult && lastResult.handsOnly),
     };
   },
   // 难例闭环：返回摘要而不是整份帧，避免 CDP 传输大对象

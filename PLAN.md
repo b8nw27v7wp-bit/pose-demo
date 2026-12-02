@@ -1205,7 +1205,7 @@ fps 3.7~5.2 是无头环境 + 三种模型同开的结果，真机需自测。
 | 多人手部 | 整帧漏检 0/18 → ROI 18/18（单人/主目标） | ROI 只对主目标；逐人手势状态共用 | `README.md:418-420`；`web/js/app.js:1518-1545` |
 | 手-人归属 | 腕点最近人、0.8×躯干长 | 没有「手框在人体框内」二次门；没有次近人 margin | `web/js/multi.js:22-60` |
 | 导出契约 | 单人 `persons[0]` 可离线 replay | 多人只导主目标；逐 track 无法复算 | `web/js/app.js:1662-1673`；`web/test/evaluate.mjs:235` |
-| 上半身/远景 | 上半身 60/60 `ok=true`；远景 ROI 可检出 | 尺度锚点固定 1.4；`scale_source` 未导出；远景手部可信度无门槛 | `web/js/signals.js:524-532`；`web/js/pose.js:177-184` |
+| 上半身/远景 | 上半身 60/60 `ok=true`；远景 ROI 可检出 | 尺度锚点固定 1.4；`scale_source` 未导出（**2026-11-27 已导出，见 §19.6**）；远景手部可信度无门槛 | `web/js/signals.js:524-532`；`web/js/pose.js:177-184` |
 | 2D/3D | R3 代码、双份导出、`signal-compare.mjs` | 没有实拍验收；`leg_vertical`/`ratios` 仍默认 2D | 本文件 §13.2.1；`docs/signals.md:434-441` |
 | 个体基线 | 未开始 | 且 R5 想用的 `--baseline` 已被评估器占用（`web/test/evaluate.mjs:56,111`） | 本文件 §13.2 |
 
@@ -1318,8 +1318,8 @@ fps 3.7~5.2 是无头环境 + 三种模型同开的结果，真机需自测。
 | 项 | 内容 |
 |---|---|
 | 问题 | 尺度锚点固定 `shoulderToTorso=1.4`（`params.js:32`），`scale` 来源没有导出；远景手小到什么程度该弃权没有门槛。 |
-| 做法 | `signals.js:524-532` 增加 `scale_source`（`torso`/`shoulder`/`world`/`bbox`），有 `scale_world` 时优先用于比值；`pushLog()` 导出 `scale_source`；`signals.hand.roi` 增加 `minScalePx`（默认 80），低于时 UI 提示「手太小，手势不可信」而不是硬判；`shoulderToTorso` 保留为兜底。 |
-| 验收 | 上半身样例 60/60 `ok=true`（现基线）且 `scale_source='shoulder'`；远景片段按 `minScalePx` 分档报告 ROI 命中率；站/坐仍为 null 且 UI 文案不变。 |
+| 做法 | `signals.js:524-532` 增加 `scale_source`（**2026-11-27 实现口径**：`torso`/`torso_hold`/`shoulder`/`torso_stale`/`detector`/`fallback`，`null` = 中值窗旧值；没有原计划的 `world`/`bbox` 两个值），有 `scale_world` 时优先用于比值；`pushLog()` 导出 `scale_source`；`signals.hand.roi` 增加 `minScalePx`（默认 80），低于时 UI 提示「手太小，手势不可信」而不是硬判；`shoulderToTorso` 保留为兜底。 |
+| 验收 | 上半身样例 60/60 `ok=true`（现基线）；`scale_source` 在髋刚离开画面时为 `torso_hold`（≤800ms），超过保持窗为 `shoulder`；远景片段按 `minScalePx` 分档报告 ROI 命中率；站/坐仍为 null 且 UI 文案不变。 |
 | 依赖 / 人 / 工期 | 不需要新拍摄（现有样例 + 远景片段）；1.5 人日。 |
 | 风险 | 只有固定样例；远景手势真值缺失，命中率不等于准确率。 |
 
@@ -1663,7 +1663,7 @@ R12-2 的遗留：ROI 预算按「人数」而非推理次数计（2 人各缺�
 | 手臂 | 15 个 `ARM_ACTIONS`：面板 6（operating / oil_sample / reach / carry / point / arm_raised）+ 上下文 1（near_equipment）+ 隐藏可标注 3（arms_open / both_up / hand_head）+ 已下线 5（wave / crossed / hips / arm_front / arm_side） |
 | 计数 | 2 个 `REP_ACTIONS`：grasp 在用；clap 已 retired（仅历史数据评估） |
 | 手势 | 8 种 + unknown 弃权（`web/js/handshape.js` 的 `SHAPE_LABELS`） |
-| 回归 | `npm test` **1152 项全绿**（16 个套件，2026-11-17 接手轮实测；分项见 README「验证」） |
+| 回归 | `npm test` **1152 项全绿**（16 个套件，2026-11-17 接手轮实测。**这是 §19 快照的历史值**；当前 1616 项 / 22 个套件，见 §19.6/§19.7/§19.8 与 README「验证」） |
 | 页面级 | `headless-check` / `headless-multi`（23 项）/ `headless-pose-switch`（11 项）需要 serve.py；`runs/`、`eval-data/`、`web/models/` 不进 git |
 
 ### 19.2 11-09 ~ 11-17 已落地
@@ -1749,6 +1749,141 @@ R12-2 的遗留：ROI 预算按「人数」而非推理次数计（2 人各缺�
 | U-5 | `web/test/signal-compare.mjs` | 无 `video_time` 或循环导出时按 `t0 + sec*1000` 取样，录制起点不在 0s 时区间整体偏移 |
 | U-6 | `web/js/geometry.js:404` | `drawMinTorsoDrop=0` 在俯拍/深弯腰（髋高于肩）时会隐藏真人骨架；文档只讨论了误检，未覆盖这种机位 |
 | U-7 | `web/js/signals.js` head | `use3d` 实际依赖 `signals.world.enabled`；两者不一致时静默退回 2D，`validateParams` 不提示 |
+
+### 19.6 2026-11-27 遮挡 / 背身 / 上半身 / hands-only 一轮
+
+> 目标：改善「背对相机 / 被遮挡 / 丢点 / 画面里只有手或只有上半身」时的处理路径。
+> **只验证行为与单测，不宣称准确率提升**；全部是代码与合成单测，没有实拍真值，
+> 下面的「准确率」仍应按 README 的口径理解为 0 个数字。
+
+| 改动 | 位置 | 行为 |
+|---|---|---|
+| 肩线不可用时退回髋线 | `web/js/bodyfacing.js` | 一侧肩被挡/贴边而双髋可信时，用左髋→右髋判正/背/侧对；3D 优先，2D 需有尺度；置信 ×0.8；髋点可见性须 ≥`max(visMin, hipVisMin)`（默认 0.4，与 `minTorsoVis` 对齐）；`landmark`/`hip_ratio`/`hip_line` 进导出；两条线都不可用才 `unknown` |
+| 3D yaw 圆周平滑 | `bodyfacing.js` / `signals.js` | 单位向量 (cos,sin) 的 200ms 指数平滑，`yaw_smooth` 用于 `azimuth_body`；`yaw` 仍导出原始值；±180° 环绕不再被当成 358° 跳变 |
+| 骨长约束外推 | `signals.js` `KpFilter` | 腕/肘/膝/踝被挡 ≤300ms 时，外推点被夹回「父关节当前可信位置 + 最后骨长」的 0.6~1.5 倍圆环；**上肢末端抬到 visMin 进入角度/手臂信号，下肢保持低可见度**；父关节不可见则不约束 |
+| 尺度锚点保持 | `signals.js` | 髋刚离开画面 ≤`scaleHoldMs`（800ms）沿用本人最后一次躯干长，之后才用肩宽×1.4；新增 `scale_source` 导出 |
+| hands-only | `app.js` / `params.js` / `multi.js` | 姿态 0 人时仍跑整帧手部，帧级 `hands[]` + `hands_only=true`，只显示/导出、不判动作；手势稳定器与 track 0 隔离；**静态图片用 `classifyHandsByTrackSettled` 推进 12 帧**（否则 streak=3 恒为 unknown）；`perception.handsOnly.enabled` 可关 |
+| 参数校验 | `params.js` | `occlusion.boneConstraint.enabled` 布尔 + 值域、`scaleHoldMs >= 0`、`bodyFacing.hipVisMin`/`yawSmoothMs` 值域、`perception.handsOnly.enabled` 布尔，加载期报错 |
+
+测试：`npm test` 全绿（**1554 项**：`结果：` 口径 1497 + headpose 角度评估 14 / PPE 评估 25 /
+手部关键点 18 三个 self-test；其中 logic 366、bodyfacing 76、multi 143）。新增断言覆盖
+骨长约束的夹取与方向、**上肢抬可见度进入 reach、下肢保持 fail-closed**、**有历史时遮挡角度
+不沿用旧值**、父关节不可见退路、三种尺度锚点、yaw 环绕/断档/关闭、髋线退回与 `hipVisMin`、
+**静态图手势 1 次 vs 12 次更新**、朝向证据来源文案、新参数值域。页面级：`headless-multi` **23/23**、
+`headless-check` 通过（零 JS 异常）。
+本 worktree 需要先有 `web/vendor`/`web/models`（gitignore；本轮从主工作区复制）。
+hands-only 没有「只有手」的页面级素材，静态收敛由 `multi-test` 的纯函数断言覆盖。
+
+**code review 修复（2026-11-27）**：本轮先做了一轮 diff 审查，确认并修复 6 条：
+①骨长约束原本因低可见度不进入任何信号（现上肢抬到 `visMin`）；②hands-only 静态图手势恒为
+unknown（现 settle 12 帧）；③朝向徽标忽略 `landmark`；④髋线阈值 0.3 与信号层 0.4 不一致；
+⑤`boneConstraint.enabled` 未做布尔校验；⑥审查补测时发现 `angles` 的 2D 分支只看
+`Number.isFinite(a2)`，而 `OneEuro.filter(NaN)` 返回 xPrev，导致有历史时遮挡仍沿用上一帧
+膝角（现加 `ok2d` 门控）。
+
+未验证 / 仍是阻塞：没有实拍素材，骨长容差、`scaleHoldMs`、`yawSmoothMs` 都是几何量级；
+hands-only 的识别率与侧别正确率未知；髋线在衣服宽松/髋点漂移时的置信度折扣没有数据支撑。
+
+### 19.7 2026-11-27 续轮：上半身宽框 + 伪人剔除后的 hands-only
+
+> 在 §19.6 基础上继续。目标仍是「背身 / 遮挡 / 丢点 / 只有手或上半身」，本轮只动了
+> 上半身姿态的几何门与 hands-only 的落点；**没有新增准确率数字**（仍无段级真值）。
+
+**1. 上半身宽框不再一票否决（`signals.upperBody.wideMinUpright=0.2`）**
+
+- 问题：`upperBody.minAspect=0.9`（高/宽）会把手臂张开、背身手肘外张、伏在设备上作业的
+  真实上半身整段判成 `posture=null`。本机真实导出回放：b787 面板 270/730 个「肩+髋可见」
+  帧、变压器片段 126/183 帧被这道门挡掉，其中 79%/78% 的躯干直立度 >0.2（伏身作业）。
+- 改法：`uprightBox = 高/宽 ≥ minAspect || uprightness > wideMinUpright`；
+  `near_equipment` 的上下文门继续用严格框形（`uprightBoxStrict`），行为不变。
+  宽框 + 躯干接近水平/倒置（`uprightness ≤ 0.2`）仍判 `upper_body=false`——
+  这是「手+设备特写被凑成人」的几何特征（伪人 220×147 那类）。
+- 回放对比（同一批导出、只换这一个参数；`runs/compare-upper.mjs`，脚本不入 git）：
+
+  | 素材 | `null` | `upper_lean` | `upper_upright` | `crouch` |
+  |---|---|---|---|---|
+  | transformer-crouch-seg2 | 160 → **42** | 11 → **129** | 0 → 0 | 12 → 12 |
+  | real-xfmr | 251 → **187** | 7 → **62** | 11 → 20 | 4 → 4 |
+  | b787-jar（295–365s） | 496 → 487 | 38 → 47 | 187 → 187 | 9 → 9 |
+  | real-b787 | 28 → 25 | 0 → 3 | 66 → 66 | 0 → 0 |
+  | oilsample / light_tube 误检素材 | 不动 | **+2 / +0** | 不动 | 不动 |
+
+  说明：`upper_lean` 是**上半身推断**（0<直立度≤0.75），不代表站/坐；伏身作业是否应标
+  「上半身前倾」需要人工段级标注才能回答。b787 剩余 239 个宽框帧的直立度 ≤0（躯干
+  水平/倒置），本轮**刻意不判**（可能是躺卧或髋点漂移）。
+
+**2. 伪人被剔除后回退 hands-only**
+
+- 问题：姿态把「手 + 取样管」凑成一个人时，手部包含门会剔除这个伪人，但按归属一起删掉的
+  手也消失了，页面显示「未检出人体」，而手部模型其实检出了手。
+- 改法：主循环在门前保存整帧手；若剔除后一个判定人都不剩且 `perception.handsOnly` 开着，
+  用**独立的**手势稳定器重新分类这批手，输出 `hands_only=true`。
+  新增 `multi.js` 的 `classifyHandsOnly()`（归属一律忽略；侧别回到 `handedness_raw`，
+  并清掉 `side/side_from`——伪人的腕点不能决定左右）。`multi-test` 新增断言：
+  带被剔除 track 归属的手仍能分类、侧别回滚、side 字段清理、hands-only 稳定器与
+  track 稳定器实例隔离。
+- 边界：只在「一个人都不剩」时触发；还有真人时不把别人的手算成 hands-only。
+
+**测试**：`npm test` **1554 项全绿**（logic 366、multi 143；新增：宽框+直立放行、
+宽框+水平仍挡、`wideMinUpright` 收紧后重新挡住及其值域、hands-only 忽略归属/实例隔离）。
+页面级：`headless-check` 通过（零 JS 异常）、`headless-multi` **23/23**。
+新增页面级回归 `web/test/headless-handsonly.mjs`（`npm run check:handsonly`，**7/7 通过**）：
+素材 `data/hand-only-pose-test.jpg` 是从 `pose-test.jpg` 裁出的左手特写（x 0–80 / y 400–520，
+放大 3×），姿态模型 **0 人**、手部模型 **1 只**（open，score 0.96）；断言
+`handsOnly=true`、手势不是 unknown、徽标「未检出人体 · 仅手部」、零 JS 异常。
+**hands-only 的无人路径端到端可用**。伪人被手部门剔除后的回退仍只由 `multi-test`
+的纯函数断言覆盖（没有能同时触发「姿态伪人 + 手部检出」的现成素材）。
+
+**仍没有的数字**：宽框放行后的 `upper_lean` precision（伏身 vs 躺卧/髋漂移）；
+hands-only 的识别率与侧别正确率（单张手部裁图只能证明链路，不构成识别率）；
+伪人回退没有页面级素材；躯干直立度 ≤0 的宽框帧（b787 239 帧）没有分类，
+要说得清「是弯腰作业还是躺卧/坏点」必须先标素材。
+
+### 19.8 2026-11-27 评估器：按场景 / 弃权 / hands-only / 条件分桶
+
+> 在 §19.6/§19.7 的识别路径之后补评估口径：以前只能按「动作」报 recall/precision，
+> 回答不了「背身时准不准」「遮挡时是正确弃权还是硬判错」。本轮只动
+> `web/test/evaluate.mjs` 与测试/文档；**仍没有实拍标注，准确率数字仍是 0 个**。
+
+| 能力 | 口径 |
+|---|---|
+| 场景标签 `scene` | labels 素材级或段级，字符串/数组；归一化（小写、空格/连字符→下划线）；段级 = 素材级 ∪ 段级。报告按场景各出一张动作表；一个段可属多个场景，**n 不可相加** |
+| 弃权段 `abstain` | 信息不足时不许硬判。确定姿态（stand/sit/crouch）、任意非上下文手臂 flag、计数增量算错；`upper_upright`/`upper_lean`/`posture=null` 允许。报段通过率 + 帧级误断言率 + 被硬判成了什么；不进入动作汇总 |
+| hands-only | `hands_only=true`、无 persons 的帧不判姿态/动作；手势段仍纳入评估，侧别直接采信 `handedness`；手-人归属率分母剔除这些手（rate 为 null 而不是 0%）；单列 decided/unknown/edge |
+| 逐侧 `side` | labels 写 `side:"L"|"R"` 时只读该侧 flag（`armRaisedL/R` 等），按 `(动作, 侧)` 单独出行与归因；只对注册表 `sides:true` 的 9 个动作有效，写在姿态/无逐侧动作上明确报错。行键（baseline/A-B/sweep/LOSO）带侧，旧报告无侧字段时按空侧兼容 |
+| 条件分桶 | 按段的多数帧自动打 `facing:*`、`wrist:missing`、`hip:low`、`ankle:low`、`legs:unavailable`、`scale:non_torso`、`extrapolated`、`bbox:wide`；段级近似，桶间不互斥。`facing:*` **优先取人工 `scene` 标签**，无人工标签时才用模型 `body.facing`；两者矛盾另记 `facing_conflict`（模型朝向不是真值） |
+| 新门槛 | `--min-abstain-pass`、`--max-wrong-assert`、`--min-hands-only-decided`；没有对应数据报 `missing`，不允许空素材假绿 |
+| 报告 / JSON | Markdown 新增按场景、弃权、hands-only、条件分桶四节；`--json` 新增 `scenes`/`abstain`/`handsOnly`/`conditions` 与 clip/segment 级字段；混淆矩阵从 6×6 变 7×7（`abstain` 行/列） |
+| A/B 对比 | `--compare` 同时输出场景/条件分组的逐动作 Δ、弃权通过率与误断言率 Δ、hands-only decided 比例 Δ；新门槛仍只用于单次评估 |
+
+测试：`npm test` 共 **1616 项全绿**（eval-test **400** = 原 370 + 逐侧 14 + A/B 14 + 空素材门槛 2；
+`facing_conflict` 的 5 项已重跑通过）。新增断言覆盖场景归一化与并集、
+场景桶不可相加、abstain 的硬判边界（站姿/举手失败、上半身通过）、`summarize` 跳过 abstain、
+hands-only 手势正/反例与 none 段误报、归属率分母、条件桶（facing:back/wrist:missing/bbox:wide）、
+`facing` 人工 scene 优先与 `facing_conflict`、逐侧 `side`（逐侧命中/反例归因/无逐侧动作报错/
+报告行标签与门槛 side）、A/B 新口径（场景/条件分组 Δ、弃权 Δ、hands-only Δ 与空数据不渲染）、
+三个新门槛的 missing 与超限。`docs/eval.md` 同步写入
+labels 的 `scene`、`side`、`abstain` 语义、hands-only 口径、条件分桶表与新门槛；README「验证」项数更新。
+
+**pilot（代理标注，待人工复核；不是验收数字）**：用现有导出跑通场景管线。b787-jar（295–365s）
+按 2s 接触表切段：`back` 的 `operating` **4/8**、`near_equipment` **1/4**；`front` 的
+`!operating` 4 段里 2 段误报（operating precision 0.667）；`occluded` 弃权 3/3 通过、误断言 0。
+transformer-crouch-seg2（75–115s）：`upper_body+lost_kp` 的 `crouch` **2/6**，帧级 crouch→upper_lean
+129/148（行召回 0.08）；手特写弃权 0/2 通过、误断言率 0.588（handAtHead/armRaised/carrying）。
+pilot 暴露的问题已处理口径：b787 的 12 个 `back` 段全部被信号判成 `facing:front`（3D 路径，conf 0.95）——
+根因是 MediaPipe 把背身者的左右肩按「正对镜头」标，2D 与 3D 共用同一套标签、一起错；
+纯关键点无法消除 180° 歧义（互换左右肩后骨架同样自洽）。评估器改为 **`facing` 条件优先用人工
+`scene` 标签**、信号与人工矛盾时单列 `facing_conflict`，报告不再把背身段放进正面桶；
+`docs/signals.md` 撤回「3D/2D 一致率 99% 可证明朝向正确」的暗示，README 增加「朝向不是真值」提示。
+模型侧 `body.facing` 仍是 `front`（没有外观/人脸证据就修不了），这条素材上不要当真值。
+hands-only 仍没有真实导出样本。
+
+已知边界：`--compare` 现在也对比场景/条件/弃权/hands-only（每组逐动作 Δ；新门槛仍只用于单次评估）；
+条件分桶是**段级多数帧近似**，不能当帧级条件 recall；`none` ≠ `abstain`（前者是「真的没有」，
+后者是「看不清、不该硬判」）；逐侧 `side` 只在评估报告分侧，页面「准确率」仍合并为一个动作，
+旧基线（无 `side` 字段）不能匹配逐侧行、重新标成逐侧后要重跑基线。文档已写明。
+下一步：人工复核 pilot 标注（或补 3~5 段真值标注）；若要真正修背身 facing，
+需要引入外观/人脸证据（纯关键点做不到）。
 
 ---
 

@@ -22,7 +22,7 @@ node web/test/autolabel.mjs --input eval-data/a.jsonl        # 独立工具
 #    → eval-data/a.labels.draft.json
 node web/test/evaluate.mjs --input eval-data/a.jsonl --autolabel --out eval-data/a.labels.draft.json   # 内置开关（动作清单相同，计数段逐次 count:1）
 node web/test/evaluate.mjs --input eval-data/a.jsonl --timeline --every 5
-#    对照时间线改边界、删误报，补 none / !动作 / noArm 反例段，另存为 eval-data/a.labels.json
+#    对照时间线改边界、删误报，补 none / !动作 / noArm 反例段；遮挡/背身段标 abstain + scene，另存为 eval-data/a.labels.json
 
 # 3. 登记到清单并检查采够没有（0 达标 / 2 覆盖不足 / 1 清单有错）
 node web/test/manifest-check.mjs --init --dir eval-data
@@ -31,7 +31,7 @@ node web/test/manifest-check.mjs --manifest eval-data/manifest.json
 # 4. 复算 + 打分
 node web/test/evaluate.mjs --dir eval-data --report eval-data/report.md
 
-# 5. 看报告：每动作 recall/precision（含 Wilson 95% 区间）、失败区间与关键信号极值、混淆矩阵、分组、时延与抖动
+# 5. 看报告：每动作 recall/precision（含 Wilson 95% 区间）、按场景/条件分组、弃权通过率、hands-only、失败区间与关键信号极值、混淆矩阵、分组、时延与抖动
 node web/test/evaluate.mjs --dir eval-data --min-recall 0.9 --min-precision 0.85 --max-count-err 1
 # 6. 未达标退出码 2，可直接进 CI
 ```
@@ -91,24 +91,58 @@ node web/test/evaluate.mjs --dir eval-data
   同一段素材 10fps/5fps 的 operating 数字可能差一截（旧 563 帧导出 TP5/FN1/FP3，
   当前 290 帧 5fps 导出 TP3/FN3/FP3），不能混用。
 
+## 场景 pilot（2026-11-27，代理标注，待人工复核）
+
+第一批按场景拆开的数字，用来验证「场景 / 弃权 / 条件分桶」这条管线在真实导出上能跑通，
+**不是验收数字**。labels 由代理按 2s 接触表起草（`runs/pilot-*.labels.json`，不入 git），
+把长活动切成 4~5s 的小段让 recall 能反映「哪几段完全没判出」；切段位置是任意的，会直接影响 recall。
+
+| 素材 / 场景 | 标注 | 结果 |
+|---|---|---|
+| b787-jar · `back` · `operating` | 8 段 × 4s（313–345s，工人背身双手在面板/阀门上） | recall **0.5**（4/8，95%CI 0.21–0.79）；back 段 precision **1**（4/4） |
+| b787-jar · `back` · `near_equipment` | 4 段 × 8s（同一区间） | recall **0.25**（1/4） |
+| b787-jar · `front` · `!operating` | 4 段（345.5–363s，转身整理面罩/交谈） | 2 段出现误报 → operating precision 总体 **0.667**（4/6） |
+| b787-jar · `occluded` · `abstain` | 3 段（295–313s，只有头/设备特写） | 通过 **3/3**，误断言率 **0** |
+| transformer · `upper_body`+`lost_kp` · `crouch` | 6 段 × 5s（75–105s，蹲/跪在变压器旁操作） | recall **0.333**（2/6）；帧级混淆：crouch→upper_lean **129/148**，行召回 **0.08** |
+| transformer · `occluded` · `abstain` | 2 段（105–115s，只剩手/前臂与取样管） | 通过 **0/2**，误断言率 **0.588**（handAtHead×2、armRaised、carrying） |
+
+两点直接可用的观察：
+
+- **背身段的 `facing` 信号与人工 scene 标签冲突（已处理口径）**：b787 的 12 个 `back` 段
+  全部被信号判成 `front`（3D 路径，confidence 0.95）——MediaPipe 把背身者的左右肩按
+  「正对镜头」标了，2D 与 3D 共用同一套标签，所以两条路径一起错。条件分桶现在以人工
+  `scene` 为准，并把 12 段记为 `facing:back` + `facing_conflict`，不再冒充正面桶；
+  模型侧 `body.facing` 仍会是 `front`，这条素材上不要把它当真值（见 `docs/signals.md` §三·八·七）。
+- **hands-only 现有导出里没有真实样本**：transformer 的手特写仍带着一个伪人（`persons` 非空），
+  只有合成冒烟与单张裁图；真实 hands-only 的 `decidedRate` 仍待采集。
+
 ## 报告包含什么
 
 按顺序：
 
-1. **按动作汇总**：TP / FN / FP、recall 与 precision（Wilson 95% 区间 + n）、计数误差（每 20 次的绝对误差）；多人素材按 `(track, 动作)` 出行
-2. **门槛**：配置了 `--min-recall` / `--min-precision` / `--max-count-err` / `--min-gesture-recall` / `--max-gesture-abstain` / `--max-loso-drop` / `--baseline` 时
+1. **按动作汇总**：TP / FN / FP、recall 与 precision（Wilson 95% 区间 + n）、计数误差（每 20 次的绝对误差）；多人素材按 `(track, 动作)` 出行，标了 `side` 的再按 `(动作, 侧)` 单独出行
+2. **门槛**：配置了 `--min-recall` / `--min-precision` / `--max-count-err` / `--min-gesture-recall` / `--max-gesture-abstain` / `--min-abstain-pass` / `--max-wrong-assert` / `--min-hands-only-decided` / `--max-loso-drop` / `--baseline` 时
 3. **留一人验证（LOSO）**（`--loso`）：每人留出一轮，报训练集 → 留出者的退化
 4. **帧率敏感性**（`--resample`）：重采样后的帧数与指标变化
 5. **手势（帧级）**：每种手势的 recall / precision、弃权原因（unknown / 侧对 / 未归属 / 未检出）与手-人归属率；标了手势段，或 `none` 段窗口里判出了手势时才出现
-6. **姿态混淆矩阵** + **手臂共现矩阵**
-7. **分组统计**（按 `camera` / `subject`）与跨组退化
-8. **事件时延与抖动**
-9. **逐段明细与失败区间**
-10. **灵敏度扫描**（`--sweep`）
-11. **建议 profile 覆盖**（`--fit` 的自动转换结果，需人工复核）
-12. **信号分位**（`--fit`）
+6. **分组统计 · 按场景**：`scene` 标签（back / occluded / upper_body / hands_only …）各一张按动作的汇总表；只在真的标了场景时才出现
+7. **弃权段**：标了 `abstain` 时，报通过率、误断言率与被硬判成的姿态/手臂
+8. **hands-only**：有 `hands_only` 帧时，报手检出、手势 decided / unknown / edge 构成
+9. **条件分桶**：按朝向、腕/髋/踝可见性、腿可用性、尺度来源、外推、宽框分组，回答「准确率在哪一档画面下掉下去」；朝向优先用人工 `scene`，信号与人工矛盾时单列 `facing_conflict`
+10. **姿态混淆矩阵** + **手臂共现矩阵**（真值 `abstain` 单独占一行/列）
+11. **分组统计**（按 `camera` / `subject`）与跨组退化
+12. **事件时延与抖动**
+13. **逐段明细与失败区间**
+14. **灵敏度扫描**（`--sweep`）
+15. **建议 profile 覆盖**（`--fit` 的自动转换结果，需人工复核）
+16. **信号分位**（`--fit`）
 
-只想看汇总和失败段时，前 9 项就是一轮完整评估的全部输出；后三项按需开启。
+只想看汇总和失败段时，前 13 项就是一轮完整评估的全部输出；后三项按需开启。
+第 6~9 项是 2026-11-27 新增的场景口径；其中按场景与按条件的段数**不可相加**（一个段可命中多个场景/条件）。
+
+`--json` 报告除原有字段外新增：顶层 `scenes` / `abstain` / `handsOnly` / `conditions`；
+clip 级 `scene`、`handsOnly`；segment 级 `scene`、`conditions`。字段缺失表示该素材没有对应数据
+（例如没有 `hands_only` 帧就不带 `handsOnly`），不是 0。
 
 ## 把结果回显到 Demo（accuracy.json）
 
@@ -194,13 +228,16 @@ node web/test/evaluate.mjs --input eval-data/a.jsonl --autolabel --out eval-data
   "subject": "甲",
   "lighting": "顺光",
   "note": "自拍 · 侧面 · 3 米",
+  "scene": ["back", "occluded"],
   "segments": [
     { "action": "stand",  "startSec": 0.0,  "endSec": 2.0 },
     { "action": "clap",   "startSec": 2.1,  "endSec": 5.0, "count": 3, "tol": 0 },
     { "action": "stand",  "startSec": 5.2,  "endSec": 7.0 },
     { "action": "armRaised", "startFrame": 70, "endFrame": 92 },
     { "action": "!onHips", "startSec": 7.5, "endSec": 9.0 },
-    { "action": "noArm",   "startSec": 9.0, "endSec": 12.0 }
+    { "action": "noArm",   "startSec": 9.0, "endSec": 12.0 },
+    { "action": "abstain", "startSec": 12.0, "endSec": 14.0 },
+    { "action": "upper_lean", "startSec": 14.2, "endSec": 16.0, "scene": ["upper-body"] }
   ]
 }
 ```
@@ -216,6 +253,8 @@ node web/test/evaluate.mjs --input eval-data/a.jsonl --autolabel --out eval-data
 | `tol` | 仅计数类：允许误差，正例默认 1；反例默认 0 |
 | `camera` / `subject` / `lighting` / `note` | 可选。报告逐段回显；`camera`/`subject` 是后续分组统计与留一人验证的键 |
 | `track` | 可选。多人素材指定这段属于哪个 track（**优先 `track_uid`**，跨 id 稳定；找不到再按 `track_id`）。手势段同样支持。缺省时取段起点处**面积最大的主目标** |
+| `side` | 可选。`L` / `R` / `any`（也接受 `left` / `right`；`any` 或不写 = 聚合口径）。只看该侧 flag，汇总表按 `(动作, 侧)` 单独出行（`armRaised/L`）。只对注册表里 `sides: true` 的动作有效：`operating` / `oil_sample` / `drain_sample` / `reach` / `carry` / `point` / `arm_raised` / `hand_head` / `wave`。写在姿态、`both_up`、`grab` 等没有逐侧输出的段上会明确报错，不会静默按聚合算。手势段用 `hand`，不要用 `side` |
+| `scene` | 可选。场景标签，字符串或数组（`"back"` / `["back","occluded"]`）。可写在素材级或段级；段级 = 素材级 ∪ 段级（只能补充，不能删素材级标签）。归一化：小写、空格/连字符 → 下划线（`upper-body` → `upper_body`）。见下文「场景标签」 |
 
 三种时间写法按 `startSec` → `start` → `startFrame` 的优先级取。
 
@@ -260,6 +299,7 @@ node web/test/evaluate.mjs --input eval-data/a.jsonl --autolabel --out eval-data
 | 复合反例 | `none` —— 姿态和手臂都不得出现（人不在场 / 完全无动作） |
 | 手臂反例 | `noArm` —— 姿态不限，但不得出现任何手臂动作 |
 | 单动作反例 | `!动作` 或 `expect:false` —— 只要求这一个动作不出现 |
+| 弃权段 | `abstain` —— 信息不足，正确行为是**不硬判**：不允许确定姿态（stand/sit/crouch）与手臂动作，但允许 `upper_upright` / `upper_lean` 与 `posture=null` |
 
 动作名也接受 `ARM_ACTIONS` 里的 id（`arm_raised` / `oil_sample` / `reach` / `carry` / `point` …），
 两种写法等价，评估器内部会归一。
@@ -275,11 +315,22 @@ node web/test/evaluate.mjs --input eval-data/a.jsonl --autolabel --out eval-data
 > 会退回 ROI，`false` 则一律不判——这不是规则的问题。跨 profile 的 A/B 必须用**同一份导出**，
 > 不同播放之间的姿势/手部检出差异足以把 5/1/3 变成 3/3/3（见 `docs/equipment-detector.md` §6）。
 
-**逐侧粒度**：导出帧的 `actions.flags` 现在带 `armRaisedL/R`、`wavingL/R`、`reachingL/R`、
-`pointingL/R`、`handAtHeadL/R`、`carryingL/R`、`oilSampleL/R`、`operatingL/R`，界面也会显示
-「左手举手」这类粒度；但 labels 还没有 `side` 字段，评估器仍按聚合动作统计。要按左手/右手分别报
-recall/precision，下一步给段加 `"side":"L"` 并让 `evaluate.mjs` 读逐侧 flag——
-在那之前不要把逐侧 flag 当成已经评估过的指标。
+**逐侧粒度**：导出帧的 `actions.flags` 带 `operatingL/R`、`oilSampleL/R`、`drainSampleL/R`、
+`reachingL/R`、`carryingL/R`、`pointingL/R`、`armRaisedL/R`、`handAtHeadL/R`、`wavingL/R`。
+labels 写 `"side":"L"` 时，评估器读的是**这一侧的 flag**，不是聚合 flag（另一侧抬着不算这一侧命中）：
+
+```jsonc
+{ "action": "arm_raised", "side": "L", "startSec": 1.0, "endSec": 3.0 }
+{ "action": "!arm_raised", "side": "R", "startSec": 3.0, "endSec": 5.0 }
+```
+
+- 汇总表按 `(动作, 侧)` 出行，标签是 `armRaised/L`；同一动作的聚合段（不写 `side`）仍单独占一行。
+  不要把聚合段和逐侧段混标同一段时间——那会把同一次动作算两遍。
+- 反例（`!动作`）的误报归到**同侧**行：`!arm_raised` + `side:"L"` 失败时，FP 记到 `armRaised/L`。
+- baseline / A/B / 灵敏度 / LOSO 的行键都带 `side`；旧报告没有 `side` 字段时按空侧处理，
+  与新的聚合行同键（向后兼容），但**旧基线不能匹配逐侧行**——重新标成逐侧后要重跑基线。
+- 页面「准确率」把多行合并回一个动作时不分侧；逐侧数字只在评估报告里看。
+- 侧别来自引擎的逐侧 flag（`assignHands` / 腕点决定，见 `docs/signals.md`）；不写 `side` 时行为与之前完全一致。
 
 **反例是 precision 的唯一来源。** 只标正例，报告里的 precision 永远是 1，等于没测。
 
@@ -293,7 +344,17 @@ recall/precision，下一步给段加 `"side":"L"` 并让 `evaluate.mjs` 读逐�
 | 没拿东西时不许计拿取 | `{"action":"!grasp", ...}` | 计数反例：期望 0 次，多计一次就是 1 个 FP |
 | 站立时乱计数也要算 | 标 `none` 段 | `none` 窗口内的计数增量会让该段失败，并归到对应动作的 FP |
 
-`none` 与 `noArm` 的差别：`noArm` 不把站立/坐下当成错误，也不追究计数；`none` 什么都不允许，并把窗口内的计数误报算进去。
+`none` / `noArm` / `abstain` 的差别：
+
+| 写法 | 允许此刻发生什么 | 什么时候用 |
+|---|---|---|
+| `none` | 什么都不允许（姿态、手臂、计数、手势误报都算） | 人不在场 / 完全无动作的空镜 |
+| `noArm` | 姿态任意，但不允许任何手臂动作 | 「人站在那里，但手没做任何事」 |
+| `abstain` | 允许 `upper_upright` / `upper_lean` / `posture=null`，不允许确定姿态、手臂动作、计数 | 背身、遮挡、腿不在画面、丢点——**信息不足，不该硬判** |
+
+> **`none` ≠ `abstain`**：`none` 是「真的什么都没有」，所以站着被判定成 `stand` 就是错的；
+> `abstain` 是「看不清，模型应当弃权」，它允许上半身推断，只把「硬判成确定姿态/手臂动作」算错。
+> 用 `none` 表达遮挡段会把「正确弃权」判成失败，用 `abstain` 表达空镜又会让模型白退一步。
 
 `near_equipment` 是**上下文事件**，不是手臂动作：`noArm` 和 `none` 都不把它算作误报（否则「站在设备旁不动」会被判成手臂误报，还会把 FP 记到 `near_equipment` 的精确率上）。它自己作为动作的正/反例仍然照常评估。
 
@@ -318,6 +379,94 @@ recall/precision，下一步给段加 `"side":"L"` 并让 `evaluate.mjs` 读逐�
   否则判为未归属（弃权）。段写 `track` 时只看该 track 的手；缺省看主目标（面积最大者）。
   旧导出每帧只有目标人，结果与旧版一致。
 - `none` 段窗口里判定出的手势记为该手势的 **FP**，但不会让 `none` 段本身失败。
+
+### 场景标签（scene）
+
+场景标签回答「这个动作在**哪种画面条件下**准不准」，写在 labels 上：
+
+```jsonc
+{ "scene": ["back", "occluded"], "segments": [ ... ] }          // 素材级：作用于全部段
+{ "action": "upper_lean", "scene": ["upper-body"], ... }        // 段级：只补这一段
+```
+
+- 字符串或数组都行；归一化规则：小写、空格/连字符 → 下划线（`Upper-Body` → `upper_body`）。
+- **段级标签 = 素材级 ∪ 段级**：段只能补充，不能删素材级标签。想把反例段排除在 `back` 之外，
+  就不要在素材级写 `back`，写到需要检查的段上。
+- 没有白名单——`back` / `occluded` / `lost_kp` / `upper_body` / `hands_only` 是当前常用值，
+  新场景直接写新字符串即可，报告按归一化后的字符串分组。
+- 报告里每个场景一张按动作的汇总表；**一个段可以属于多个场景，各场景的段数不可相加**。
+  一个段都没标时这一节不渲染；没标标签的段归 `(未标注)`，只用于提示采集覆盖，不进跨组极差。
+
+### 弃权段（abstain）
+
+信息不足时（背身、遮挡、腿不在画面、关键点丢失），正确的行为是**不硬判**。标法：
+
+```jsonc
+{ "action": "abstain", "startSec": 12.0, "endSec": 14.0 }
+{ "action": "abstain", "scene": ["occluded"], "startSec": 14.0, "endSec": 16.0 }
+```
+
+判定口径（`assertionsInRange`）：
+
+| 窗口内出现 | 算硬判？ |
+|---|---|
+| `stand` / `sit` / `crouch` | 是 |
+| 任意手臂动作 flag（`armRaised` / `waving` / `reaching` / `operating` …，**不含**上下文 `nearEquipment`） | 是 |
+| 计数增量（`grasp` 等） | 是 |
+| `upper_upright` / `upper_lean`（上半身推断） | 否 |
+| `posture = null` | 否 |
+
+- 段通过 = 窗口内**没有任何**硬判；`pass` 按段，`wrongFrameRate` 按帧（出现硬判的帧占比）。
+- 弃权段**不进按动作汇总**（不污染 recall / precision），单独一节报通过率、误断言率，
+  以及「该弃权时被硬判成了什么」（`wrongPosture` / `wrongFlags`）。
+- 姿态混淆矩阵里真值 `abstain` 单独一行：预测 `null` / `upper_*` 记为正确弃权（对角线），
+  预测 `stand/sit/crouch` 落到对应列——能看出「本该弃权时硬判成了什么」。
+- `abstain` 是「按定义判定」：写 `!abstain` 或 `expect:false` 也仍是弃权段。
+
+### hands-only 帧
+
+页面打开「只有手」模式（`perception.handsOnly`）时，画面里没有可判定的人体，
+导出帧带 `hands_only: true`、`persons: []`，只有 `hands[]`。评估口径：
+
+- **不判姿态/动作**：这些帧没有人体，`stand`/`operating` 本来就不该出现；
+  给它们标动作段通常只会得到 false，不是模型错。
+- 只评**手检出**与**手势**：`gesture` 段把这些帧纳入分母（没有 persons 也照样评）；
+  `none` 段窗口里判出的手势仍记为该手势的 FP。
+- **侧别直接采信 `handedness`**：没有人体腕点可做手-人归属，也不用 `assignHands` 纠正。
+  逐 track 评估时这些帧会被跳过（不属于任何 track）。
+- 手-人归属率的分母**剔除 hands-only 的手**，否则这条路径会把归属率稀释成 0%，所以
+  只有 hands-only 数据时归属率显示 `null`（不适用），不是 0%。
+- 报告一节给 `frames / withHands / hands / decided / unknown / edge / shapes / sides`，
+  `decidedRate = decided / (decided + unknown + edge)`；`unknown`/`edge` 是弃权，不算错，
+  但太高说明这条路径实际没给出信息。
+- 没有单独的「手部检出率」：`hands_only` 帧只有在检出后才被写进导出，分母恒等于分子，没有意义。
+
+### 条件分桶（自动打标签）
+
+不需要人工标「丢点」：可见性、尺度、朝向本身就是可观测条件。评估器按每段的**多数帧**
+给段打标签，报告按条件分组给出 recall / precision：
+
+| 条件 | 判定（段内帧占比） |
+|---|---|
+| `facing:front` / `facing:back` / `facing:side` | **优先取人工 `scene` 标签**（段上有 `front`/`back`/`left`/`right`/`side` 时）；没有人工标签时用 `signals.body.facing` 的众数（忽略 `unknown`） |
+| `facing_conflict` | 人工 `scene` 朝向与模型 `signals.body.facing` 矛盾（`side` 与 `left/right` 视为兼容）。这是**模型朝向不可信**的证据，不是画面条件 |
+| `wrist:missing` | 两侧抬臂角 `elev_L` / `elev_R` 都非有限值 ≥50% |
+| `hip:low` | `vis.hip < 0.4` ≥50% |
+| `ankle:low` | `vis.ankle < 0.3` ≥50% |
+| `legs:unavailable` | `legs_visible === false` ≥50% |
+| `scale:non_torso` | `scale_source` 存在且 ≠ `torso` ≥50% |
+| `extrapolated` | 窗口内**出现过**外推（短时事件，出现即提示计数可能被冻结过） |
+| `bbox:wide` | 框高/宽 < `signals.upperBody.minAspect` ≥50% |
+
+- **朝向为什么优先用人工 `scene`**：`signals.body.facing` 是模型输出，不是独立的画面条件。
+  背身时 MediaPipe 可能把左右肩标反，3D 与 2D 两条路径会**一起**错成 `front`（b787 pilot：
+  12 个 `back` 段全部 `front`，confidence 0.95），拿它分组会把背身段放进正面桶。
+  人工 `scene` 存在时以它为朝向；模型与人工矛盾时记 `facing_conflict`，报告里单列，
+  不要把模型朝向当成真值。
+- 这是**段级多数帧近似**，不是帧级条件指标：桶里的 recall 不是「这些帧在这个条件下的 recall」。
+  要帧级口径需要另写按帧分桶的函数。
+- 一个段可命中多个条件，**桶之间不互斥，n 不可相加**；没命中任何条件的段归 `(无条件)`。
+- 阈值改动（例如 `upperBody.minAspect`）会改变分桶，跨报告比较前先确认用的是同一个 profile。
 
 ## 难例回流（页面「判错了」按钮）
 
@@ -366,6 +515,10 @@ node web/test/manifest-check.mjs --init --dir eval-data   # 扫帧文件生成�
 - recall 只统计正例段；precision 的 FP 来自反例段（`!动作` / `none` / `noArm`）以及 `none` 窗口内的乱计数
 - 反例段**不参与**阈值分位拟合（它描述的是"不该出现"的状态，不是动作本身的信号分布）
 - **手势按帧统计**，不混进按段汇总：分母是可用判定帧，`unknown` / 侧对 / 未归属 / 未检出是弃权，单列弃权率
+- **逐侧（`side`）段按 (动作, 侧) 单独统计**：读该侧 flag，不读聚合 flag；不同侧的 TP/FN/FP 不互相抵消
+- **弃权（abstain）不算错，硬判才算错**：弃权段单独报通过率与帧级误断言率，不进动作 recall/precision
+- **hands-only 帧不判姿态/动作**：只评手检出与手势，侧别直接采信 `handedness`
+- **场景 / 条件分桶**是段级汇总，一个段可命中多个桶，**n 不可相加**；条件标签由信号自动生成（多数帧近似），不是人工「丢点」标签
 - 跨机位按 labels 的 `camera` 字段分组报告（正面 vs 侧面差多少），跨人按 `subject`
 
 ### 置信区间（Wilson 95%）
@@ -380,7 +533,8 @@ node web/test/manifest-check.mjs --init --dir eval-data   # 扫帧文件生成�
 ### 混淆矩阵与手臂共现
 
 - **姿态**是互斥的，报告里给出**帧级混淆矩阵**：行是标注，列是判定，对角线是判对，最后一列是行召回。
-- 真值来源：正例姿态段 → 该姿态；`none` 段 → `none`；`!姿态` 段**不参与**（它只否认一个姿态，
+- 真值来源：正例姿态段 → 该姿态；`none` 段 → `none`；`abstain` 段 → `abstain`
+  （预测 `null`/`upper_*` 记在 `abstain` 列即正确弃权）；`!姿态` 段**不参与**（它只否认一个姿态，
   其余姿态是什么并不知道）。同一帧被两个不同姿态段覆盖 → 标为**冲突**并跳过，这是标注错误，不算模型错。
 - **手臂**是多标签（例如举手可以与操作设备同时成立），做不了混淆矩阵，
   因此给出**共现矩阵**：`matrix[i][j]` = 第 i、j 个动作同时为真的帧数。它回答"哪些动作总是一起报"。
@@ -547,6 +701,12 @@ node web/test/evaluate.mjs --dir eval-data --baseline base.json --max-drop 0.05
 - `--max-count-err` 的单位是**每 20 次**（PLAN §13.4）：20 次里错 1 次记 1；多算一倍或完全漏数是 20。
 - `--min-gesture-recall` / `--max-gesture-abstain`：手势门槛。只在**有手势段**的素材上判定；
   配了门槛却没有任何手势标注时直接报「缺少数据」，不会空素材绿灯。
+- `--min-abstain-pass R` / `--max-wrong-assert P`：弃权门槛。前者是 abstain 段的通过率下限，
+  后者是段内出现确定姿态/手臂动作的**帧占比**上限。只在有 abstain 段时判定；
+  配了门槛却没有 abstain 标注时同样报「缺少数据」，不会空素材绿灯。
+- `--min-hands-only-decided R`：hands-only 帧里手势判成 decided 的比例下限
+  （`decided / (decided + unknown + edge)`）。只在有 `hands_only` 帧（`perception.handsOnly` 打开）
+  时判定，没有数据报 missing。
 - `--max-loso-drop R`：留一人退化门槛，需要配合 `--loso`；Δ 低于 `−R` 即失败。
 - 只判定**有数据**的动作（recall/precision 为 null 的跳过），否则只有误报、没有正例的动作会永远失败。
 - 未达标：报告里列出门槛表，进程退出码 **2**（和「有段没通过」一致）。
@@ -573,7 +733,13 @@ node web/test/evaluate.mjs --dir eval-data \
 
 - 同一批帧只读一次，换参数重放两遍；**Δ = B − A**。
 - 报告含两套参数指纹、每动作指标差、以及**判定发生变化的段**（哪一段从通过变失败）。
+- 场景 / 条件 / 弃权 / hands-only 也参与对比：每个场景、每个条件下各动作的 Δ，
+  弃权段通过率与误断言率的 Δ，hands-only 的 decided 比例 Δ。某组只在 A 或 B 里出现时也保留。
+- `--json` 的对比报告新增 `sceneDeltas` / `conditionDeltas` / `abstain` / `handsOnly`；
+  `a` / `b` 两侧各带自己的 `scenes` / `conditions` / `abstain` / `handsOnly` 明细。
 - 这是信息性对比，不设退出码门槛；要卡门槛请对选定 profile 用上面的单次评估。
+- 新门槛（`--min-abstain-pass` / `--max-wrong-assert` / `--min-hands-only-decided`）仍不支持对比模式；
+  它们只作用于单次评估。
 - `--compare` 不接受 `--profile` / `--fit` / `--fit-out` / `--sweep` / `--loso` / `--max-loso-drop` / `--resample` / 门槛参数，避免「以为生效了其实没生效」。
 
 ## 灵敏度扫描

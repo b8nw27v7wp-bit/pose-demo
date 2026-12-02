@@ -49,9 +49,9 @@ web/                    浏览器 Demo（纯静态，无构建链）
   js/handroi.js         腕部 ROI 的几何（纯函数，可单测）
   js/geometry.js        设备多边形 ROI / 人框有效性 / 头部关键点（纯函数，可单测）
   js/headpose.js        头部朝向 yaw/pitch/roll（只看鼻/眼/耳，不依赖躯干；含尺度/几何门控，纯函数可单测）
-  js/bodyfacing.js      人体朝向 front/back/left/right（只看肩线/躯干，背对相机时把方位角换成身体坐标；纯函数可单测）
+  js/bodyfacing.js      人体朝向 front/back/left/right（只看肩线/躯干，肩被挡时退回髋线；背对相机时把方位角换成身体坐标；yaw 圆周平滑；纯函数可单测）
   js/handshape.js       手势分类（纯函数，可单测）
-  js/signals.js         L2 信号层：One Euro、2D/3D 角度、Hold、RepCounter、骨骼一致性、遮挡外推
+  js/signals.js         L2 信号层：One Euro、2D/3D 角度、Hold、RepCounter、骨骼一致性、遮挡外推（骨长约束）、尺度锚点（scale_source）
   js/stats.js           分布统计（分位 / 重合度，只给评估工具用）
   js/hardcase.js        难例窗口切分与草稿 label（纯函数；含 !动作 / noArm 反例选项）
   js/actions.js         动作字典（原语组合）
@@ -70,10 +70,11 @@ web/                    浏览器 Demo（纯静态，无构建链）
   test/frame-io.mjs        评估工具共用的帧/labels 读取
   test/make-sample.mjs  生成合成样例 + labels（评估链路自检用）
   test/headless-check.mjs  无头 Chrome 真加载页面，检查 JS 错误与状态
+  test/headless-handsonly.mjs  页面级：画面里只有手（姿态 0 人、手部 1 只、hands_only）
   vendor/               MediaPipe js + wasm（本地，离线可用）
   models/               pose_landmarker_full/heavy/lite、hand_landmarker（不进 git）
 docs/                   数据契约、信号定义、采集协议、评估流程、插图提示词
-data/                   测试素材（单人/双人图与视频）
+data/                   测试素材（单人/双人图与视频；hand-only-pose-test.jpg 是只有手的裁图）
 eval-data/              评估素材与标注（自拍内容，已被 .gitignore 排除）
 serve.py                本地静态服务器
 ```
@@ -111,6 +112,11 @@ MediaPipe 仍可能给鼻/眼点很高的可见度，但头部几何不可信。
 `signals.azimuth_body_*`。朝向状态带 200ms 去抖；角色只用躯干，所以背身回头时
 `body.facing=back` 与 `head.yaw` 有值并不矛盾。profile 里的阈值（`signals.bodyFacing.*`）
 同样在加载时做值域校验（正面/背面区间不能重叠、肩宽比/鼻偏移/去抖值域）。
+
+> **朝向不是真值**：纯关键点判正/背有 180° 歧义——MediaPipe 对背身者可能把左右肩按
+> 「正对镜头」标，3D 与 2D 会一起判成 `front`（b787 背身作业实测 12/12 段、confidence 0.95）。
+> 评估时朝向条件以人工 `scene` 标签为准，信号与人工矛盾时报告单列 `facing_conflict`；
+> 不要把 `body.facing` 当成准确率真值（见 `docs/signals.md` §三·八·七）。
 
 **计数**：拿取（鼓掌计数已下线）
 
@@ -206,6 +212,13 @@ MediaPipe 会把「手 + 取样管/瓶子」补成一个完整的人（鼻/肩/�
 髋也看不到时不猜（显示「上半身 · 下半身不可见」）。手臂动作、手势和拿取计数照常工作：
 尺度锚点自动改用肩宽，直立度改用鼻→肩轴（见 `docs/signals.md` §三·八）。想判站/坐就把摄像头
 拉远到能拍到膝盖；膝/踝一旦可用，站/坐优先于上半身姿态。
+**宽框不再一票否决**（2026-11-27）：手臂张开、背身手肘外张、伏在设备上作业时人体框会
+比高还宽，旧版会把这些真实上半身判成 `null`；现在只要躯干明确朝上（`uprightness > 0.2`）
+就照常输出，只有「宽框 + 躯干横向/倒置」才当伪人挡掉。
+**画面里只有手**（手伸进画面、设备特写、人体整体出画）：姿态 0 人时仍会跑手部模型，
+面板标「未检出人体 · 仅手部」，只显示 21 点与手势、不判任何身体动作；
+如果姿态硬凑了一个伪人、又被手部包含门剔除，也会回退到这个模式（`perception.handsOnly`
+可关）。
 
 手臂动作大多只用姿态骨架就能判（肩、肘、腕三点 + 归一化位置）；
 **伸手 / 持物 / 指向 / 拿取例外**：它们需要「手是张开还是握紧」，依赖手部模型。
@@ -280,16 +293,16 @@ MediaPipe 会把「手 + 取样管/瓶子」补成一个完整的人（鼻/肩/�
 ## 验证
 
 ```bash
-npm test                            # 22 槽位 + 66 几何 + 90 头部朝向 + 14 头部角度评估 + 56 人体朝向 + 26 设备框 + 36 operating + 39 油样/放油取样 + 23 蹲下 + 334 逻辑 + 49 动作提示 + 37 准确率 + 338 评估器 + 46 难例 + 21 自动标注 + 27 清单 + 7 信号对比 + 133 多人 + 31 ONNX + 54 PPE + 25 PPE 评估 + 18 手部关键点；合计 1492 项
+npm test                            # 22 槽位 + 66 几何 + 90 头部朝向 + 14 头部角度评估 + 76 人体朝向 + 26 设备框 + 36 operating + 39 油样/放油取样 + 23 蹲下 + 366 逻辑 + 49 动作提示 + 37 准确率 + 400 评估器 + 46 难例 + 21 自动标注 + 27 清单 + 7 信号对比 + 143 多人 + 31 ONNX + 54 PPE + 25 PPE 评估 + 18 手部关键点；合计 1616 项（其中头部角度评估/PPE 评估/手部关键点为 self-test）
 node web/test/slot-test.mjs         # 22 项：估计器槽位的同 key 复用、换 key 重建、并发创建先后完成都不覆盖、close 作废在途创建、失败不污染槽位、superseded 标记
 node web/test/geometry-test.mjs     # 66 项：旧矩形规整（含归一化值域 fail-closed）、多边形配置/点内测试/面积/矩形裁剪、多 zone 最大重叠、resolveRegions 优先级与 fail-closed、人框有效性、头部 9 点换算、人物有效性门（细长条/躯干过长/躯干倒置的绘制门/锚点不可见、整块身体落在手框里、缺字段 fail-open）
 node web/test/headpose-test.mjs     # 90 项：头部朝向 yaw/pitch/roll 的 2D 默认与 3D 显式开关（含 yaw_3d/pitch_3d/roll_3d 诊断字段与刚性转头）、受试者左右符号、侧倾、部分头点（缺鼻/单眼）、尺度门/鼻-眼几何门/眼耳一致性门/roll 上限门、缺 visibility（2D/3D 同口径）、耳对回退、2D/3D 阈值分开、方向滞回与去抖、单轴不可用不拼 null、UI 文案
 node web/test/headpose-eval.mjs --self-test  # 14 项：头部角度分档评估、弃权/覆盖率（含角度为 null 但方向仍在去抖保持窗内时算弃权）、roll 容差、MAE/P90、秒/毫秒标注、未知分档报错、无 signals.head 警告
-node web/test/bodyfacing-test.mjs   # 56 项：人体朝向的 2D 肩顺序/肩宽比/侧对鼻向/缺尺度不猜、3D 肩线 yaw 符号与边界、肩宽越界/鼻深矛盾的置信度惩罚；背身时相机方位角↔身体方位角换算、油样取样「手在身体前方」、背身指向/前平举用 body 口径、旧信号退回相机口径、profile 值域校验
-node web/test/logic-test.mjs        # 334 项：角度/滤波/滞回/计数门控/姿态互斥（蹲下 vs 坐 vs 站立 vs 上半身直立/前倾）/置信冻结/手势分类/手势去抖（累计命中、unknown 跳过、无推帧间隔过期）/可见性门控/抱臂抗转身/手部映射/3D 与 2D 逐侧退回/挥手同侧/骨骼一致性/外推/自适应周期/统计/拿取阶段机（含 releaseMs 闭锁）/注册表 flag 一致/上半身构图/腕部 ROI/手归属/平举物理门/换侧滞回/角度突变剔除/不可靠原因/手-臂对应/手型与左右侧绑定/操作设备掉帧容忍（含引擎漏调用的大间隔）/设备框与 ROI 的 union/fail-closed/多边形 ROI/人框有效性/operating 不成立时不报 zone/头部时序与坏点门
+node web/test/bodyfacing-test.mjs   # 76 项：人体朝向的 2D 肩顺序/肩宽比/侧对鼻向/缺尺度不猜、3D 肩线 yaw 符号与边界、肩宽越界/鼻深矛盾的置信度惩罚；肩线不可用时髋线退回（3D/2D、hipVisMin、肩+髋都不可用才 unknown）、yaw 圆周平滑（±180° 环绕/长断档/关闭）、证据来源文案；背身时相机方位角↔身体方位角换算、油样取样「手在身体前方」、背身指向/前平举用 body 口径、旧信号退回相机口径、profile 值域校验
+node web/test/logic-test.mjs        # 366 项：角度/滤波/滞回/计数门控/姿态互斥（蹲下 vs 坐 vs 站立 vs 上半身直立/前倾）/置信冻结/手势分类/手势去抖（累计命中、unknown 跳过、无推帧间隔过期）/可见性门控/抱臂抗转身/手部映射/3D 与 2D 逐侧退回/挥手同侧/骨骼一致性/外推/骨长约束（上肢抬可见度进入 reach、下肢 fail-closed）/遮挡时角度不沿用旧值/尺度锚点（torso/torso_hold/shoulder + scale_source）/自适应周期/统计/拿取阶段机（含 releaseMs 闭锁）/注册表 flag 一致/上半身构图（宽框按躯干直立度放行，`near_equipment` 仍用严格框形）/腕部 ROI/手归属/平举物理门/换侧滞回/角度突变剔除/不可靠原因/手-臂对应/手型与左右侧绑定/操作设备掉帧容忍（含引擎漏调用的大间隔）/设备框与 ROI 的 union/fail-closed/多边形 ROI/人框有效性/operating 不成立时不报 zone/头部时序与坏点门/新参数值域
 node web/test/armhint-test.mjs      # 49 项：15 个动作的提示覆盖、手部关闭/未加载/未检出、无 3D/配置关闭、置信不足、多动作提示优先级、准确率文案（提示行与 tooltip）、左右手粒度、无画面时按 profile 标 ROI/检测框不可用（detector-only 还要求物体检测已开且就绪）、人框有效性文案
 node web/test/accuracy-test.mjs     # 37 项：flag→id 映射、n/95%CI 保留、样本不足不报百分比（含段数与 TP/FN/FP）、未评估、合成来源标记、profile/数据源目录透传、档位边界、报告加载容错、参数指纹过期检测、多 track 池化
-node web/test/eval-test.mjs         # 338 项：评估器自身对不对（反例语法、计数误报、失败区间、自动标注、混淆矩阵、分组、Wilson、门槛、扫描、A/B、时延、抖动、meta、目录配对与递归配对、hands replay、每 20 次计数误差、video_time 回绕、手势帧级指标/弃权/归属、仅 none 段的手势误报、分位→profile/LOSO/重采样、多人逐 track 与 label.track/uid、旧单人回归、物体模型指纹与跨模型 baseline 拒绝、多 track baseline/sweep/A-B、逐 track 抖动与姿态混淆矩阵、帧尺寸透传、objects 接线与 operating 离线回放、上下文事件不计入 noArm/none、kp_head/多边形回放、放油取样/头部朝向/operating 结构参数校验（含 2D/3D 量纲）、pilot-panel 口径、审核 P0 回归（多人段缺 track、按 track 拟合、baseline 回退与未匹配、多次拿取草稿、BOM JSONL））
+node web/test/eval-test.mjs         # 400 项：评估器自身对不对（反例语法、计数误报、失败区间、自动标注、混淆矩阵、分组、Wilson、门槛、扫描、A/B、时延、抖动、meta、目录配对与递归配对、hands replay、每 20 次计数误差、video_time 回绕、手势帧级指标/弃权/归属、仅 none 段的手势误报、分位→profile/LOSO/重采样、多人逐 track 与 label.track/uid、旧单人回归、物体模型指纹与跨模型 baseline 拒绝、多 track baseline/sweep/A-B、逐 track 抖动与姿态混淆矩阵、帧尺寸透传、objects 接线与 operating 离线回放、上下文事件不计入 noArm/none、kp_head/多边形回放、放油取样/头部朝向/operating 结构参数校验（含 2D/3D 量纲）、pilot-panel 口径、审核 P0 回归（多人段缺 track、按 track 拟合、baseline 回退与未匹配、多次拿取草稿、BOM JSONL）、场景标签归一化与并集/不可相加、abstain 口径（确定姿态/手臂/计数为硬判，upper_* 允许）、hands-only 手势与归属率分母、条件分桶（facing/wrist/bbox，朝向优先人工 scene、冲突记 facing_conflict）、逐侧 side 标注（逐侧命中/反例归因、无逐侧动作报错、报告行标签与门槛 side）、A/B 新口径（场景/条件/弃权/hands-only 的 Δ 与空数据不渲染）、新门槛缺失数据报 missing、空素材配新门槛必须报错）
 node web/test/hardcase-test.mjs     # 46 项：前后窗口边界、video_time/ts 两种 label 时间基、非法动作、空窗口、!动作/noArm 反例导出、尾部锚点（区分播完与暂停）
 node web/test/equipment-test.mjs    # 26 项：设备框时序确认/过期/重帧去重、线段到框距离、单人道主目标选择
 node web/test/operating-test.mjs    # 36 项：operating 的 gate 诊断、框时序、ROI 约束、前臂/握持/人形门、nearEquipment 独立兜底开关、fail-closed 下的框有效期校验
@@ -298,7 +311,7 @@ node web/test/crouch-test.mjs       # 23 项：蹲下姿态——背对相机时
 node web/test/autolabel-test.mjs    # 21 项：区间合并/丢弃、计数周期（含离场重计数与计数回退）、草稿内容与自评全通过、注册表覆盖
 node web/test/manifest-test.mjs     # 27 项：清单字段与文件校验（含 heavy 档位）、覆盖度、计数与反例（上下文动作不记 none/noArm）、labels 解析失败、动作 id/flag 等价、清单骨架、注册表覆盖
 node web/test/signal-compare-test.mjs  # 7 项：动作 id/flag 等价、反例窗口不进正例采样、三种时间写法
-node web/test/multi-test.mjs        # 133 项：跟踪 id 稳定/防换 id/超时换 id（含先 prune 再匹配）、每人独立状态机与 gap 重置、流水线上限只淘汰过期项、手部归属（bbox 内/腕部外扩 + 次近人 margin + 整帧左右侧按腕点纠正）、逐 track 手势去抖隔离、ROI 预算与 minScalePx、PPE 标签/几何/unknown 语义/持续门槛、平铺几何、运动/外观/最优分配、物体框坐标（像素/归一化）、导出上限与 meta 接线、face/hand 区域
+node web/test/multi-test.mjs        # 143 项：跟踪 id 稳定/防换 id/超时换 id（含先 prune 再匹配）、每人独立状态机与 gap 重置、流水线上限只淘汰过期项、手部归属（bbox 内/腕部外扩 + 次近人 margin + 整帧左右侧按腕点纠正）、逐 track 手势去抖隔离、静态图 hands-only 手势收敛（1 次 vs 12 次）、hands-only 分类（忽略被剔除 track 的归属、侧别回到 `handedness_raw`、与 track 稳定器实例隔离）、ROI 预算与 minScalePx、PPE 标签/几何/unknown 语义/持续门槛、平铺几何、运动/外观/最优分配、物体框坐标（像素/归一化）、导出上限与 meta 接线、face/hand 区域
 node web/test/onnx-test.mjs         # 31 项：YOLOv8 输出解码（[C,N]/[N,C]）、逐类别 NMS、letterbox 逆变换、形状/缺省参数校验、sidecar 类别顺序/inputSize/缺失校验、生成脚本的 --labels 路径/注释解析
 node web/test/ppe-test.mjs          # 54 项：track_uid 稳定与旧数据回退、PPE 计时随 id 变化、requirePositive 窗口护栏（按帧去重）、reason_code（no_positive/config_mismatch/occluded/no_hand）、头部 face 区域、手套 hand 区域（含 fallbackWrist=false）、hands 透传、短 kp_head 兜底
 node web/test/ppe-eval.mjs --self-test  # 25 项：PPE 事件评估骨架（多 track、unknown 暂停/弃权、label.track 中途进场与 uid 绑定、bbox 失配、段级 camera 分组、旧数据明确报错、告警事件按 clip 匹配）
@@ -311,6 +324,7 @@ node web/test/handkp-eval.mjs --self-test  # 18 项：手部 21 点质量评测�
 node web/test/headless-check.mjs    # 无头 Chrome 真加载页面：模型就绪、跑到帧、13 关键点、动作提示、准确率明细、零 JS 错误
 node web/test/headless-check.mjs "http://127.0.0.1:8799/web/?src=/data/pose-test-vp8.webm"   # worktree/多开：显式换端口
 node web/test/headless-multi.mjs "http://127.0.0.1:8799/web/?src=/data/pose-test-two.webm"  # 多人 + 物体检测 + 关物体后导出指纹（23 项）
+node web/test/headless-handsonly.mjs "http://127.0.0.1:8799/web/"   # 画面里只有手：姿态 0 人、手部 1 只、hands_only=true、徽标「仅手部」（7 项）
 node web/test/headless-pose-switch.mjs "http://127.0.0.1:8799/web/"  # 快速连切模型：先发请求被取代并释放，最终槽位是最后一次请求（11 项）
 node scripts/pose-screenshots.mjs   # 用 data/ 现有素材跑姿态识别并截图：多人/单人图片与视频 + refuel 演示片，结果写到 runs/pose-test-<日期>/（截图含人脸，runs/ 不进 git）
 node scripts/refuel-sampling-suite.mjs   # 加油/油样采样观察轮：8 段既有素材按 INDEX 的取样窗口跑 Demo，逐段记录动作/设备框并整页截图，输出 runs/refuel-sampling-suite-<日期>/（testset.json + report.md；可 --only 跑单段，素材版权见 eval-data/airport-refuel/INDEX.md）
@@ -633,19 +647,31 @@ profile 还可以写 `"model": "lite"` 声明阈值校准所用的姿态模型�
 - 几何单测 **66/66**：旧矩形规整、多边形点内测试/面积/矩形裁剪、多 zone 最大重叠、
   `resolveRegions` 优先级与 fail-closed、人框有效性、头部 9 点换算、人物有效性门
   （细长条/躯干过长/躯干水平或倒置/锚点不可见、整块身体落在手框里、缺字段 fail-open）
-- 逻辑单测 **334/334**：角度/滤波/滞回/计数门控/姿态互斥（蹲下 vs 坐 vs 站立 vs 上半身直立/前倾）/置信冻结/手势分类/
+- 逻辑单测 **366/366**：角度/滤波/滞回/计数门控/姿态互斥（蹲下 vs 坐 vs 站立 vs 上半身直立/前倾）/置信冻结/手势分类/
   手势去抖（累计命中、unknown 跳过、无推帧间隔过期）/可见性门控/抱臂抗转身/手部映射/3D 与 2D 逐侧退回/挥手同侧/骨骼一致性/外推/自适应周期/
-  上半身构图/腕部 ROI/手-臂对应/换侧滞回/角度突变剔除/不可靠原因/手型与左右侧绑定/多边形 ROI/人框有效性
+  上半身构图/腕部 ROI/手-臂对应/换侧滞回/角度突变剔除/不可靠原因/手型与左右侧绑定/多边形 ROI/人框有效性/
+  **骨长约束外推**（父关节可见时把肘/腕/膝/踝外推点夹回「父关节+最后骨长」；上肢抬可见度
+  进入信号、下肢保持 fail-closed；父关节不可见不约束）、
+  **尺度锚点保持**（`torso`/`torso_hold`/`shoulder`/`torso_stale`/`detector`/`fallback`/`null`
+  与 `scale_source`）、
+  **静态图手势收敛**（hands-only 只 update 一次恒为 unknown，settle 后稳定）、
+  **遮挡时角度不沿用旧值**（`ok2d` 显式挡住 OneEuro 的 NaN→xPrev，腿被挡住不再用站立膝角）、
+  `occlusion.boneConstraint`/`scaleHoldMs`/`bodyFacing.hipVisMin`/`perception.handsOnly` 的值域校验
 - 动作提示单测 **49/49**：15 个注册动作的 tooltip 全覆盖（面板只显示当前 7 个）；手部模型关闭/未加载/未检出、无 3D、
   配置关闭 3D、置信不足各有提示；无画面时也按 profile 标出 operating 的 ROI 不可用；多动作同时亮时按可信度最低的那个讲；
   提示行与 tooltip 都能带出实测准确率或「未评估」，并标出是哪只手。
   无头页面确认 7 条动作 tooltip、提示行与准确率明细（8 行）真的渲染，且 1440×900 仍无整页滚动
 - 头部朝向 **90/90** + 角度评估自测 **14/14**：2D/3D 符号、尺度/几何/眼耳一致性/roll 门控、耳对回退、
   方向滞回与去抖、缺 visibility；角度评估的分档/弃权/覆盖率/MAE/秒与毫秒标注。**全部是合成几何，没有实拍角度真值**。
-- 人体朝向 **56/56**：2D 肩左右顺序 / 肩宽比 / 侧对鼻向 / 缺尺度不猜；3D 肩线 yaw 的
-  front/back/left/right 与 45°/135° 边界、肩宽越界与鼻深矛盾的置信度惩罚；背身时
-  `azimuth`（相机）与 `azimuth_body`（身体）的换算、油样取样「手在身体前方」、背身指向/前平举、
-  旧信号退回相机口径、profile 值域校验。**合成几何 + 3D 一致率在 3 段实拍导出上抽检，没有背身动作真值**。
+- 人体朝向 **76/76**：2D 肩左右顺序 / 肩宽比 / 侧对鼻向 / 缺尺度不猜；3D 肩线 yaw 的
+  front/back/left/right 与 45°/135° 边界、肩宽越界与鼻深矛盾的置信度惩罚；
+  **肩线不可用时退回髋线**（`landmark='hip'`、置信度 ×0.8、髋点可见性须
+  ≥`max(visMin, hipVisMin)`（默认 0.4）、肩+髋都不可用才 unknown）；
+  **yaw 圆周平滑**（±180° 环绕不被当成大跳变、长断档重置、`yaw_smooth` 只用于方位角换算）；
+  **证据来源文案**（肩线/髋线 × 3D/2D，旧数据无 `landmark` 按肩线）；
+  背身时 `azimuth`（相机）与 `azimuth_body`（身体）的换算、油样取样「手在身体前方」、背身指向/前平举、
+  旧信号退回相机口径、profile 值域校验。**髋线退回、yaw 平滑与来源文案都是合成几何单测；
+  3D 一致率只在 3 段实拍导出上抽检，没有背身动作真值**。
 - 蹲下姿态 **23/23**：背对相机时 2D 膝角 ≈168°（看着接近伸直）、3D 膝角 52°，仍判蹲下；只有 2D 的深蹲；
   一条腿被挡时用单腿竖直延伸仍判蹲；站姿/单膝跪地/双腿不可见不判蹲；坐姿不被更高优先级吃掉；
   `crouch` 已进动作目录，profile 覆盖阈值与值域校验生效。
@@ -662,9 +688,11 @@ profile 还可以写 `"model": "lite"` 声明阈值校准所用的姿态模型�
 - 准确率单测 **37/37**：评估报告 flag→动作 id 映射、n/95%CI 原样保留、样本不足不报百分比但保留段数/TP/FN/FP、
   没有数据写「未评估」、合成来源标记、档位边界、报告加载的 404/格式错误/网络异常容错、
   参数指纹不一致时标记报告过期
-- 评估器单测 **338/338**：反例语法、计数误报、失败区间、自动标注、混淆矩阵、分组、Wilson 区间、
-  门槛、灵敏度扫描、A/B、时延与抖动、`video_time` 回绕、手势帧级指标/弃权/归属、
-  分位→profile、LOSO、帧率重采样、多人逐 track 回放与 `label.track` 绑定、旧单人数据回归
+- 评估器单测 **400/400**：反例语法、计数误报、失败区间、自动标注、混淆矩阵、分组、Wilson 区间、
+  门槛、灵敏度扫描、A/B（含场景/条件/弃权/hands-only 的 Δ）、时延与抖动、`video_time` 回绕、
+  手势帧级指标/弃权/归属、分位→profile、LOSO、帧率重采样、多人逐 track 回放与 `label.track` 绑定、
+  旧单人数据回归、场景标签与按场景汇总、`abstain` 弃权口径、hands-only 帧评估、条件分桶、
+  逐侧 `side`（逐侧命中、反例归因、无逐侧动作报错）、新门槛的 missing 判定
 - 难例/自动标注/清单单测 **46 + 21 + 27**：窗口边界、两种 label 时间基、反例导出、
   区间合并、草稿自评、清单字段与覆盖度、`heavy` 档位、动作 id/flag 等价
 - 图片模式：单张真人全身照 → 33 关键点，置信度 0.935，膝角 163.1°、直立度 1.000、腿竖直比 1.33
@@ -679,6 +707,10 @@ profile 还可以写 `"model": "lite"` 声明阈值校准所用的姿态模型�
   `signals.hand.roi.maxPersonsPerFrame`，默认 2；`minScalePx` 以下跳过）
 - 单人路径手部接线：无头页面在样例视频上确认 `verdicts` 能挂上检出的手
   （`handsByTrack` 曾在单人模式为 null，伸手/持物/指向/拿取在默认单人道恒为 false；已修）
+- **无人体 hands-only**：姿态 0 人时 `perception.handsOnly`（默认开）仍跑整帧
+  HandLandmarker，帧级 `hands[]` 带 `hands_only=true`，只显示/导出、不判身体动作；
+  手势稳定器与 track 0 隔离；静态图片会推进 12 帧让 streak=3 的稳定器收敛（否则恒为
+  unknown）。**只有参数/纯函数校验与页面回归，没有实拍识别率**
 - 已下线动作（挥手/抱臂/叉腰/前平举/侧平举）的判定与信号仍留在引擎里，用于历史数据评估与误判排查；
   界面、难例下拉与新增标注只覆盖当前动作集（见 `web/js/actions.js` 的 retired 标记）
 - 稳健性：左右侧选择 0.15 可见性滞回；单帧角速度 > 1500°/s 判坏点。
@@ -749,11 +781,26 @@ profile 还可以写 `"model": "lite"` 声明阈值校准所用的姿态模型�
   本来就不该给伪角度。门控不能证明脸朝向相机；头点来自人物检测，设备/工件被误检成人时
   也会给头朝向，需结合 `reliable`/`reasons`/`confidence` 判断。Pose 的 world 面部点
   实测噪声很大，3D 只在 profile 显式 `use3d` 时启用。
-- **背对相机**：人体朝向由肩线/躯干判（`signals.body`），不靠脸；背身时头部角度被门控
-  置 `null` 是刻意弃权。背身的前伸/指向/油样取样改用 `azimuth_body`（身体坐标），但背身时
-  手常被身体挡住，手部模型与腕点可用性仍是主要瓶颈。2D 退回的朝向只有粗档
-  （0/±90/180），幅值不要当精确角度；3D 肩线在遮挡/低清晰度特写下也会抖，看 `confidence`
-  与 `reasons`。没有专门的背身动作素材做真值评估。
+- **背对相机 / 一侧肩被挡**：人体朝向由肩线/躯干判（`signals.body`），不靠脸；肩线
+  不可用时退回髋线（`landmark='hip'`，置信度 ×0.8，髋点可见性须
+  ≥`max(visMin, hipVisMin)`（默认 0.4）），两条线都不可用才弃权。背身时头部
+  角度被门控置 `null` 是刻意弃权。背身的前伸/指向/油样取样改用 `azimuth_body`（身体坐标），
+  换算用 200ms 圆周平滑的 `yaw_smooth`，但背身时手常被身体挡住，手部模型与腕点可用性仍是
+  主要瓶颈。2D 退回的朝向只有粗档（0/±90/180），幅值不要当精确角度；3D 肩线/髋线在遮挡/
+  低清晰度特写下仍会抖，看 `confidence`、`landmark` 与 `reasons`。**背身时左右肩可能被
+  MediaPipe 按「正对镜头」标反**，3D 与 2D 会一起把背对判成 `front`（b787 背身作业
+  12/12 段、confidence 0.95），纯关键点无法消除这个 180° 歧义；`body.facing` 不是真值，
+  评估时朝向条件以人工 `scene` 标签为准，冲突在报告里记 `facing_conflict`。没有专门的
+  背身动作素材做真值评估。
+- **画面里只有手**：`perception.handsOnly`（默认开）能在姿态 0 人时输出手部 21 点与手势
+  （`hands_only=true`），但**没有任何人体/身体动作判定**；侧别只能采信模型输出（普通视频
+  可能左右反），空镜头会付手部推理成本，设备/工件也可能被误检成手。静态图片会把同一帧
+  推进 12 次让手势稳定器收敛。没有实拍素材，识别率未知。
+- **遮挡/丢点**：≤300ms 的关键点外推受骨长约束（父关节可见时）；约束生效时**上肢**
+  （肘/腕）的可见度抬到 `visMin`，所以 `reach`/`point` 等手臂 flag 在外推窗内可能短暂成立
+  （`unreliable=extrapolated`、计数冻结，**不能当成遮挡期间的可靠识别**）；**下肢不抬**，
+  站/坐/蹲不会凭外推点成立。约束只降低「腕点漂到躯干另一侧」的概率，**不是恢复真值**；
+  超过 300ms 仍按保持值处理。骨长容差（0.6~1.5）没有实拍标定，换机位后需要自己复核。
 
 - 物体检测的 GPU delegate 对该模型会 trap（wasm divide by zero，且会污染整个运行时），
   默认走 CPU；换自训模型后需要自己验证能否上 GPU。

@@ -21,6 +21,7 @@
     "test:ppe-eval": "node web/test/ppe-eval.mjs --self-test",
     "test:handkp": "node web/test/handkp-eval.mjs --self-test",
     "check:multi": "node web/test/headless-multi.mjs",
+    "check:handsonly": "node web/test/headless-handsonly.mjs",
     "shots": "node scripts/pose-screenshots.mjs",
     "suite:refuel": "node scripts/refuel-sampling-suite.mjs",
     "record:det": "node scripts/deterministic-replay.mjs",

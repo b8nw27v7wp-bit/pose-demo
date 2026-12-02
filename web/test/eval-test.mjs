@@ -10,9 +10,12 @@ import {
   autoLabelClip, loadFrames, parseSegment, pairsFromDir, fitThresholds,
   wilson, postureConfusion, armCooccurrence, groupSummaries,
   evaluateGates, sweepVariants, diffSummary, compareSummaries, compareSegments,
+  compareGroupSummaries, compareAbstain, compareHandsOnly, toCompareMarkdown,
   temporalStats, gestureFrames, gestureSummary, gestureSummaryIfAny,
   fitToParams, resampleFrames, FIT_MIN_SAMPLES,
   objectsInfo, objectModelChange, formatObject,
+  normalizeScene, mergeSceneLabels, assertionsInRange, conditionTags, sceneFacingOf,
+  summarizeByScene, abstainSummary, handsOnlySummary, conditionSummary,
 } from './evaluate.mjs';
 import { DEFAULT_PARAMS, mergeParams, profileParams, profileName, paramsHash, validateParams } from '../js/params.js';
 import { SignalEngine } from '../js/signals.js';
@@ -853,13 +856,13 @@ console.log('\n[19] 混淆矩阵');
   };
   const conf = postureConfusion(tl, labels, recs);
   const idx = (name) => conf.labels.indexOf(name);
-  // 标签从注册表派生（站/坐/上半身直立/上半身前倾 + none），新增姿态时这里自动跟上
-  const confN = POSTURE_IDS.length + 1;
-  check(`矩阵是 ${confN}×${confN} 且标签覆盖注册表姿态 + none`,
+  // 标签从注册表派生（站/坐/上半身直立/上半身前倾 + none + abstain），新增姿态时这里自动跟上
+  const confN = POSTURE_IDS.length + 2;
+  check(`矩阵是 ${confN}×${confN} 且标签覆盖注册表姿态 + none + abstain`,
     conf.labels.length === confN && conf.matrix.length === confN
     && conf.matrix.every((r) => r.length === confN)
     && POSTURE_IDS.every((id) => conf.labels.includes(id))
-    && conf.labels.includes('none'), `labels=${conf.labels}`);
+    && conf.labels.includes('none') && conf.labels.includes('abstain'), `labels=${conf.labels}`);
   check('统计到姿态帧', conf.frames > 0, `frames=${conf.frames}`);
   check('stand 行对角线最大', conf.matrix[idx('stand')][idx('stand')]
     >= Math.max(...conf.matrix[idx('stand')]),
@@ -987,7 +990,8 @@ console.log('\n[22] CLI 集成');
   try {
     await writeFile(framesFile, JSON.stringify({ frames: recs }), 'utf8');
     await writeFile(labelsFile, JSON.stringify({
-      name: 'a', camera: 'side', segments: [{ action: 'stand', start: 500, end: 2500 }],
+      name: 'a', camera: 'side', scene: ['back'],
+      segments: [{ action: 'stand', start: 500, end: 2500 }],
     }), 'utf8');
     await writeFile(pA, JSON.stringify({ name: 'A', params: {} }), 'utf8');
     await writeFile(pB, JSON.stringify({
@@ -1007,6 +1011,11 @@ console.log('\n[22] CLI 集成');
       && stand?.recallDelta === -1, `stand=${JSON.stringify(stand)}`);
     check('CLI 对比列出判定变化的段', cmp.changes.length >= 1, `changes=${cmp.changes.length}`);
     check('CLI 对比带两份参数指纹', /^fnv1a:/.test(cmp.a.paramsHash) && /^fnv1a:/.test(cmp.b.paramsHash));
+    const back = cmp.sceneDeltas?.find((g) => g.scene === 'back');
+    check('CLI 对比带场景分组 Δ（back 内 stand recall 下降）',
+      back?.deltas.some((d) => d.action === 'stand' && d.recallDelta === -1),
+      JSON.stringify(cmp.sceneDeltas));
+    check('CLI 对比带条件分桶 Δ', Array.isArray(cmp.conditionDeltas), '');
 
     const sw = JSON.parse(run([
       '--input', framesFile, '--labels', labelsFile,
@@ -1024,6 +1033,20 @@ console.log('\n[22] CLI 集成');
         '--min-recall', '0.9', '--quiet']);
     } catch (e) { status = e.status; }
     check('门槛未达标退出码 2', status === 2, `status=${status}`);
+
+    // 新门槛同样要算进「没有 labels 就不准绿灯」：否则 abstain/hands-only 门槛会悄悄在空素材上通过。
+    let noLabelErr = '';
+    try {
+      run(['--input', framesFile, '--min-abstain-pass', '0.9', '--quiet']);
+    } catch (e) { noLabelErr = String(e.stderr || e.message); }
+    check('弃权门槛 + 无 labels → 明确报错，不是空素材绿灯',
+      noLabelErr.includes('门槛需要带 labels'), noLabelErr.split('\n')[0]);
+    noLabelErr = '';
+    try {
+      run(['--input', framesFile, '--min-hands-only-decided', '0.5', '--quiet']);
+    } catch (e) { noLabelErr = String(e.stderr || e.message); }
+    check('hands-only 门槛 + 无 labels → 明确报错',
+      noLabelErr.includes('门槛需要带 labels'), noLabelErr.split('\n')[0]);
 
     const md = run(['--input', framesFile, '--labels', labelsFile,
       '--sweep', 'actions.posture.stand.kneeGt', '--min-recall', '0.9']);
@@ -2067,6 +2090,404 @@ console.log('\n[31] 审核 P0 回归');
   const labelsStr = armErr({ operating: { equipmentLabels: 'panel' } });
   check('equipmentLabels 写成字符串 → 加载即报错',
     /equipmentLabels/.test(labelsStr), labelsStr || '未抛错');
+}
+
+// —— 32. 场景 / 弃权 / hands-only / 条件分桶（2026-11-27 评估器补全） ——
+// 评估器从「按动作」扩到「按场景」：背身、遮挡、只有手、信息不足时是否正确弃权。
+// 这里验证口径本身（哪些算硬判、哪些算弃权、分母怎么取），不验证实拍精度。
+console.log('\n[32] 场景 / 弃权 / hands-only / 条件分桶');
+{
+  const standRecs = (n = 60) => Array.from({ length: n }, (_, i) => frame(i * 100, STAND));
+
+  // —— 场景标签：素材级 ∪ 段级，归一化 ——
+  check('场景标签归一化：空格/连字符 → 下划线、小写',
+    normalizeScene([' Upper-Body ', 'lost kp']).join(',') === 'upper_body,lost_kp',
+    JSON.stringify(normalizeScene([' Upper-Body ', 'lost kp'])));
+  check('段级场景 = 素材级 ∪ 段级（去重保序）',
+    mergeSceneLabels(['back'], ['occluded', 'back']).join(',') === 'back,occluded',
+    JSON.stringify(mergeSceneLabels(['back'], ['occluded', 'back'])));
+
+  const sceneRecs = standRecs();
+  const sceneEv = evaluateClip(sceneRecs, {
+    scene: ['back', 'occluded'],
+    segments: [{ action: 'stand', start: 1500, end: 5500, scene: ['upper-body'] }],
+  }, replay(sceneRecs));
+  check('evaluateClip 段上带并集场景',
+    sceneEv.scene.join(',') === 'back,occluded'
+    && sceneEv.segments[0].scene.join(',') === 'back,occluded,upper_body',
+    JSON.stringify(sceneEv.segments[0].scene));
+
+  const multiScene = summarizeByScene([{
+    segments: [
+      { action: 'stand', type: 'state', pass: true, got: true, expect: true, scene: ['back', 'occluded'] },
+      { action: 'stand', type: 'state', pass: true, got: true, expect: true, scene: [] },
+    ],
+  }]);
+  check('按场景汇总：每个标签一行、未标记入 (未标注)',
+    multiScene.rows.map((r) => `${r.scene}:${r.segments}`).join('|') === 'back:1|occluded:1|(未标注):1'
+    && multiScene.unlabeled === 1,
+    JSON.stringify(multiScene.rows.map((r) => [r.scene, r.segments])));
+  // 一个段可属于多个场景：各场景段数相加 > 总段数，报告里的 n 不可相加。
+  check('场景桶不互斥：段数相加大于总段数',
+    multiScene.rows.reduce((n, r) => n + r.segments, 0) > 2,
+    String(multiScene.rows.reduce((n, r) => n + r.segments, 0)));
+
+  // —— abstain：信息不足时不许硬判，upper_* 允许 ——
+  const aRecs = standRecs();
+  const aStand = evaluateClip(aRecs, {
+    segments: [{ action: 'abstain', start: 1500, end: 5500 }],
+  }, replay(aRecs));
+  check('站姿标 abstain → 失败（硬判 stand）',
+    aStand.segments[0].pass === false
+    && aStand.segments[0].asserted.postures.join(',') === 'stand'
+    && aStand.segments[0].asserted.wrongFrames === aStand.segments[0].frames,
+    JSON.stringify(aStand.segments[0].asserted));
+  check('abstain 段不产生动作行（不污染 recall/precision）',
+    summarize([aStand]).length === 0, JSON.stringify(summarize([aStand])));
+
+  // 上半身构图：膝/踝不可见 → upper_upright（上半身推断），弃权段必须允许。
+  const upperKp = STAND.map((p, i) => (i >= 9 ? [p[0], p[1], 0] : p));
+  const upperRecs = standRecs().map((f) => ({ ...f, persons: [{ ...f.persons[0], kp: upperKp }] }));
+  const upperTl = replay(upperRecs);
+  const aUpper = evaluateClip(upperRecs, {
+    segments: [{ action: 'abstain', start: 0, end: 5900 }],
+  }, upperTl);
+  check('上半身构图（upper_upright）标 abstain → 通过',
+    upperTl[upperTl.length - 1].act.postureId === 'upper_upright'
+    && aUpper.segments[0].pass === true,
+    `posture=${upperTl[upperTl.length - 1].act.postureId}`);
+
+  const raisedRecs = Array.from({ length: 20 }, (_, i) => frame(i * 100, RAISED));
+  const aRaised = evaluateClip(raisedRecs, {
+    segments: [{ action: 'abstain', start: 500, end: 1500 }],
+  }, replay(raisedRecs));
+  check('举手帧标 abstain → 失败，误断言含 armRaised',
+    aRaised.segments[0].pass === false
+    && aRaised.segments[0].asserted.flags.includes('armRaised'),
+    JSON.stringify(aRaised.segments[0].asserted.flags));
+
+  const aSummary = abstainSummary([aStand]);
+  check('abstainSummary：按段通过率 + 按帧误断言率',
+    aSummary.segments === 1 && aSummary.failed === 1
+    && aSummary.wrongPosture.stand === 1 && aSummary.wrongFrameRate === 1,
+    JSON.stringify(aSummary));
+
+  const gateAbstainMissing = evaluateGates([], { minAbstainPass: 0.9 });
+  check('abstain 门槛无 abstain 数据 → missing，不假绿',
+    gateAbstainMissing.passed === false
+    && gateAbstainMissing.violations.some((v) => v.kind === 'missing' && v.action === '(abstain)'),
+    JSON.stringify(gateAbstainMissing.violations));
+  const gateWrong = evaluateGates([], { abstain: aSummary, maxWrongAssert: 0.2 });
+  check('abstain 误断言率超限 → 违规 action=(abstain)',
+    gateWrong.passed === false
+    && gateWrong.violations.some((v) => v.action === '(abstain)' && v.metric === 'wrongAssert' && v.kind === 'max'),
+    JSON.stringify(gateWrong.violations));
+
+  // 断言口径本身：upper_* 允许；确定姿态/手臂/计数禁止。
+  const fakeTline = Array.from({ length: 4 }, (_, i) => ({
+    ts: i * 100, empty: false,
+    act: { postureId: i < 2 ? 'upper_lean' : null, flags: {}, reps: {} },
+  }));
+  const upperOnly = assertionsInRange(fakeTline, [0, 300]);
+  check('assertionsInRange：upper_lean 不算硬判',
+    upperOnly.wrong === false && upperOnly.postures.length === 0,
+    JSON.stringify(upperOnly));
+
+  // —— hands-only：没有人体，只评手与手势 ——
+  const hoRecs = Array.from({ length: 5 }, (_, i) => ({
+    ts: i * 100, person_count: 0, persons: [], hands_only: true,
+    hands: [{ handedness: 'Left', shape: 'open', score: 0.9 }],
+    signals: null, actions: null,
+  }));
+  const hoTl = replay(hoRecs);
+  const hoPos = evaluateClip(hoRecs, {
+    segments: [{ action: 'gesture', hand: 'L', shape: 'open', start: 0, end: 400 }],
+  }, hoTl);
+  check('hands-only 手势正例 → 通过，decided=5',
+    hoPos.segments[0].pass === true && hoPos.segments[0].stats.decided === 5,
+    JSON.stringify(hoPos.segments[0].stats));
+  check('handsOnlyStats：5 帧 5 手全部 decided',
+    hoPos.handsOnly.frames === 5 && hoPos.handsOnly.hands === 5
+    && hoPos.handsOnly.withHands === 5 && hoPos.handsOnly.decided === 5,
+    JSON.stringify(hoPos.handsOnly));
+  check('handsOnlySummary.decidedRate = 1',
+    handsOnlySummary([hoPos]).decidedRate === 1,
+    JSON.stringify(handsOnlySummary([hoPos])));
+  const hoSummary = gestureSummary([hoPos]);
+  check('归属率分母剔除 hands-only 手 → rate 为 null（不是 0%）',
+    hoSummary.attribution.rate === null && hoSummary.attribution.handsOnlyHands === 5,
+    JSON.stringify(hoSummary.attribution));
+  check('hands-only 正例 recall/precision = 1',
+    hoSummary.shapes[0]?.recall === 1 && hoSummary.shapes[0]?.precision === 1,
+    JSON.stringify(hoSummary.shapes));
+
+  const hoNeg = evaluateClip(hoRecs, {
+    segments: [{ action: 'gesture', hand: 'L', shape: 'open', expect: false, start: 0, end: 400 }],
+  }, hoTl);
+  const hoNegSummary = gestureSummary([hoNeg]);
+  check('hands-only 反例 → FP（同一帧判出 open）',
+    hoNeg.segments[0].pass === false && hoNeg.segments[0].stats.active === 5
+    && hoNegSummary.shapes[0]?.fp === 5 && hoNegSummary.shapes[0]?.precision === 0,
+    JSON.stringify(hoNegSummary.shapes));
+
+  const hoNone = evaluateClip(hoRecs, {
+    segments: [{ action: 'none', start: 0, end: 400 }],
+  }, hoTl);
+  check('hands-only 帧纳入 none 段的手势误报',
+    hoNone.segments[0].pass === true && hoNone.segments[0].gestureFalseAlarms?.open === 5,
+    JSON.stringify(hoNone.segments[0].gestureFalseAlarms));
+
+  check('hands-only 门槛无数据 → missing',
+    evaluateGates([], { minHandsOnlyDecided: 0.5 }).violations
+      .some((v) => v.kind === 'missing' && v.action === '(hands_only)'));
+  check('hands-only decided 率低于门槛 → 违规',
+    evaluateGates([], { handsOnly: { hands: 5, decidedRate: 0.4 }, minHandsOnlyDecided: 0.8 })
+      .violations.some((v) => v.action === '(hands_only)' && v.kind === 'min'));
+
+  // —— 条件分桶：按可观测信号分组，不靠人工标「丢点」 ——
+  // 肩线够宽时才会走 2D 正/背判定：左肩（推理输入不镜像时）在画面左侧 = 背对。
+  const backKp = STAND.map((p) => [...p]);
+  backKp[1] = [70, 100, 1]; backKp[2] = [130, 100, 1];
+  const backRecs = Array.from({ length: 60 }, (_, i) => frame(i * 100, backKp));
+  const backTl = replay(backRecs);
+  const backEv = evaluateClip(backRecs, {
+    segments: [{ action: 'stand', start: 1500, end: 5500 }],
+  }, backTl);
+  check('条件桶：肩线顺序 → facing:back',
+    backEv.segments[0].conditions.includes('facing:back'),
+    JSON.stringify(backEv.segments[0].conditions));
+
+  const wristKp = STAND.map((p, i) => (i === 5 || i === 6 ? [p[0], p[1], 0] : p));
+  const wristRecs = standRecs().map((f) => ({ ...f, persons: [{ ...f.persons[0], kp: wristKp }] }));
+  const wristTl = replay(wristRecs);
+  check('条件桶：两侧腕点不可见 → wrist:missing',
+    conditionTags(wristTl, [1500, 5500], {}).includes('wrist:missing'),
+    JSON.stringify(conditionTags(wristTl, [1500, 5500], {})));
+  const wideRecs = standRecs().map((f) => ({
+    ...f, persons: [{ ...f.persons[0], bbox: [0, 0, 400, 100] }],
+  }));
+  const wideTl = replay(wideRecs);
+  check('条件桶：宽框（高/宽 < minAspect）→ bbox:wide',
+    conditionTags(wideTl, [1500, 5500], {}).includes('bbox:wide'),
+    JSON.stringify(conditionTags(wideTl, [1500, 5500], {})));
+
+  const condSummary = conditionSummary([backEv]);
+  check('按条件汇总：命中的条件各一行',
+    condSummary.rows.length === 1 && condSummary.rows[0].condition === 'facing:back'
+    && condSummary.rows[0].segments === 1 && condSummary.noCondition === 0,
+    JSON.stringify(condSummary.rows.map((r) => [r.condition, r.segments])));
+
+  // 人工 scene 朝向优先于模型朝向：模型把背身判成 front 时，条件不能跟着错。
+  check('sceneFacingOf：back/front 优先，side 兜底',
+    sceneFacingOf(['occluded', 'back', 'side']) === 'back'
+    && sceneFacingOf(['left']) === 'left'
+    && sceneFacingOf([]) === null);
+  const sigFrontTl = replay(standRecs());   // 模型 facing:side（STAND 肩线较窄）
+  const backSceneCond = conditionTags(sigFrontTl, [1500, 5500], {}, ['back']);
+  check('人工 scene=back 时条件用 facing:back，不采信模型 facing',
+    backSceneCond.includes('facing:back')
+    && !backSceneCond.includes('facing:side')
+    && backSceneCond.includes('facing_conflict'),
+    JSON.stringify(backSceneCond));
+  const sideCompatible = conditionTags(sigFrontTl, [1500, 5500], {}, ['side']);
+  check('人工 scene=side 与模型 side 兼容，不记冲突',
+    sideCompatible.includes('facing:side') && !sideCompatible.includes('facing_conflict'),
+    JSON.stringify(sideCompatible));
+  const backSceneEv = evaluateClip(standRecs(), {
+    segments: [{ action: 'stand', start: 1500, end: 5500, scene: ['back'] }],
+  }, sigFrontTl);
+  check('evaluateClip 把段级 scene 传给条件分桶',
+    backSceneEv.segments[0].conditions.includes('facing:back')
+    && backSceneEv.segments[0].conditions.includes('facing_conflict'),
+    JSON.stringify(backSceneEv.segments[0].conditions));
+  const conflictSummary = conditionSummary([backSceneEv]);
+  check('按条件汇总出现 facing_conflict 桶',
+    conflictSummary.rows.some((r) => r.condition === 'facing_conflict' && r.segments === 1),
+    JSON.stringify(conflictSummary.rows.map((r) => [r.condition, r.segments])));
+
+  // 多人 + 段级 scene/conditions：每个段用自己的 track 时间线算条件，场景仍然取并集。
+  const mkPerson = (track_id, dx) => {
+    const kp = STAND.map(([x, y, v]) => [x + dx, y, v]);
+    const xs = kp.map((p) => p[0]);
+    const ys = kp.map((p) => p[1]);
+    return {
+      track_id, kp_format: 'mediapipe33', kp, scale: 127, score: 0.9,
+      bbox: [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)],
+    };
+  };
+  const mframes = Array.from({ length: 10 }, (_, i) => ({
+    ts: i * 100, person_count: 2,
+    persons: [mkPerson(0, 0), mkPerson(1, 400)], signals: null, actions: null,
+  }));
+  const mEv = evaluateClip(mframes, {
+    scene: ['occluded'],
+    segments: [
+      { action: 'stand', track: 0, start: 0, end: 900, scene: ['upper-body'] },
+      { action: 'stand', track: 1, start: 0, end: 900 },
+    ],
+  }, replay(mframes));
+  check('多人 + 段级场景/条件：逐 track 计算且不抛错',
+    mEv.segments.length === 2
+    && mEv.segments[0].scene.join(',') === 'occluded,upper_body'
+    && mEv.segments[1].scene.join(',') === 'occluded'
+    && mEv.segments.every((s) => Array.isArray(s.conditions) && !s.error),
+    JSON.stringify(mEv.segments.map((s) => [s.track, s.scene, s.conditions])));
+}
+
+console.log('\n[33] 逐侧（side）标注与指标');
+{
+  // 写法归一：L/left、R/right；any/空 = 聚合口径；非法值必须报错，不能静默当成 any。
+  const pL = parseSegment({ action: 'arm_raised', side: 'left' });
+  check('parseSegment：side 归一为 L（动作 id 也归一为 flag）',
+    pL.action === 'armRaised' && pL.side === 'L' && !pL.sideError,
+    JSON.stringify(pL));
+  check('parseSegment：side=any 等价于不分侧',
+    parseSegment({ action: 'armRaised', side: 'ANY' }).side === null);
+  check('parseSegment：非法 side 报错，不静默按 any',
+    /非法 side/.test(parseSegment({ action: 'armRaised', side: 'UP' }).sideError || ''),
+    parseSegment({ action: 'armRaised', side: 'UP' }).sideError);
+
+  // 只抬左手：聚合 armRaised 与 armRaisedL 为真、armRaisedR 为假。
+  const LEFT_UP = STAND.map((p) => [...p]);
+  LEFT_UP[5] = [70, 60, 1];
+  const oneSide = Array.from({ length: 20 }, (_, i) => frame(i * 100, LEFT_UP));
+  const oneTl = replay(oneSide);
+  const last = oneTl[oneTl.length - 1].act.flags;
+  check('合成素材：左抬手 → armRaisedL 真、armRaisedR 假',
+    last.armRaised === true && last.armRaisedL === true && last.armRaisedR === false,
+    JSON.stringify({ armRaised: last.armRaised, L: last.armRaisedL, R: last.armRaisedR }));
+
+  const sideEv = evaluateClip(oneSide, {
+    segments: [
+      { action: 'arm_raised', side: 'L', start: 500, end: 1400 },
+      { action: 'arm_raised', side: 'R', start: 500, end: 1400 },
+      { action: '!arm_raised', side: 'R', start: 500, end: 1400 },
+      { action: '!arm_raised', side: 'L', start: 500, end: 1400 },
+      // any = 聚合：任一臂抬起即命中
+      { action: 'arm_raised', side: 'any', start: 500, end: 1400 },
+    ],
+  }, oneTl);
+  check('逐侧正例：只有抬起的一侧通过，另一侧是 FN',
+    sideEv.segments[0].pass === true && sideEv.segments[0].side === 'L'
+    && sideEv.segments[1].pass === false && sideEv.segments[1].side === 'R',
+    JSON.stringify(sideEv.segments.slice(0, 2).map((s) => [s.side, s.pass])));
+  check('逐侧反例：没抬的一侧通过，抬了的一侧失败',
+    sideEv.segments[2].pass === true && sideEv.segments[3].pass === false,
+    JSON.stringify(sideEv.segments.slice(2, 4).map((s) => [s.side, s.pass])));
+  check('side=any：聚合口径，任一臂抬起即命中',
+    sideEv.segments[4].pass === true && sideEv.segments[4].side === undefined,
+    JSON.stringify([sideEv.segments[4].pass, sideEv.segments[4].side]));
+
+  const sideRows = summarize([sideEv]);
+  const rowL = sideRows.find((r) => r.action === 'armRaised' && r.side === 'L');
+  const rowR = sideRows.find((r) => r.action === 'armRaised' && r.side === 'R');
+  check('汇总按 (动作, 侧) 分行：L 的 TP/FN 不混进 R',
+    rowL && rowR && rowL.tp === 1 && rowL.fn === 0
+    && rowR.tp === 0 && rowR.fn === 1,
+    JSON.stringify(sideRows.map((r) => [r.action, r.side, r.tp, r.fn, r.fp])));
+  check('逐侧反例的误报归到同侧行（L 反例 → armRaised/L 的 FP）',
+    rowL.fp === 1, JSON.stringify({ L: rowL?.fp, R: rowR?.fp }));
+
+  // 没有逐侧输出的动作写 side 是标注错误，必须明确报错，不能悄悄按聚合算。
+  const badSide = evaluateClip(oneSide, {
+    segments: [
+      { action: 'stand', side: 'L', start: 0, end: 900 },
+      { action: 'both_up', side: 'L', start: 0, end: 900 },
+      { action: 'gesture', side: 'L', shape: 'fist', start: 0, end: 900 },
+    ],
+  }, oneTl);
+  check('姿态写 side → unknown 并说明原因',
+    badSide.segments[0].type === 'unknown' && /没有逐侧输出/.test(badSide.segments[0].error),
+    badSide.segments[0].error);
+  check('无逐侧 flag 的手臂动作写 side → unknown',
+    badSide.segments[1].type === 'unknown' && /没有逐侧输出/.test(badSide.segments[1].error),
+    badSide.segments[1].error);
+  check('手势段写 side → 提示改用 hand',
+    badSide.segments[2].type === 'unknown' && /hand/.test(badSide.segments[2].error),
+    badSide.segments[2].error);
+
+  // 报告与门槛：行标签带 /L、/R；门槛违规也带 side，避免两行同名分不清。
+  const md = toMarkdown({
+    mode: 'single', clips: [sideEv], totalFrames: oneSide.length, summary: sideRows,
+    profile: 'x', paramsHash: 'h', models: [], objects: [],
+    gates: evaluateGates(sideRows, { minRecall: 0.9 }),
+  });
+  check('报告行标签带 /L、/R',
+    md.includes('| armRaised/L |') && md.includes('| armRaised/R |'), '');
+  const g = evaluateGates(sideRows, { minRecall: 0.9 });
+  check('门槛违规带 side 字段',
+    g.violations.length === 1 && g.violations[0].side === 'R'
+    && md.includes('armRaised/R'),
+    JSON.stringify(g.violations));
+}
+
+console.log('\n[34] A/B：场景 / 条件 / 弃权 / hands-only');
+{
+  // 同一批段，两套“参数”下的判定结果不同。A：operating 1 真 1 假、弃权通过、decided 3/5；
+  // B：operating 全真、弃权失败（硬判 stand）、decided 5/5。
+  const mkClip = (okBoth, abstainWrong, decided) => ({
+    segments: [
+      { type: 'state', action: 'operating', expect: true, got: true, pass: true, scene: ['back'], conditions: ['facing:back'] },
+      { type: 'state', action: 'operating', expect: true, got: okBoth, pass: okBoth, scene: ['back'], conditions: ['facing:back'] },
+      {
+        type: 'abstain', action: 'abstain', expect: true, pass: abstainWrong === 0,
+        frames: 10, asserted: { wrongFrames: abstainWrong, postures: abstainWrong ? ['stand'] : [], flags: [] },
+        scene: ['occluded'], conditions: ['facing:back'],
+      },
+    ],
+    handsOnly: {
+      frames: 5, withHands: 5, hands: 5, decided,
+      unknown: 5 - decided, edge: 0, shapes: {}, sides: { L: 5, R: 0, unknown: 0 },
+    },
+  });
+  const clipA = mkClip(false, 0, 3);
+  const clipB = mkClip(true, 5, 5);
+  const sceneA = summarizeByScene([clipA]);
+  const sceneB = summarizeByScene([clipB]);
+  const sd = compareGroupSummaries(sceneA, sceneB, 'scene');
+  const back = sd.find((g) => g.scene === 'back');
+  check('compareGroupSummaries：场景内按动作给 Δ（recall 0.5 → 1）',
+    back && back.segmentsA === 2 && back.segmentsB === 2
+    && back.deltas.find((d) => d.action === 'operating')?.recallDelta === 0.5,
+    JSON.stringify(sd.map((g) => [g.scene, g.segmentsA, g.segmentsB, g.deltas.map((d) => [d.action, d.recallDelta])])));
+  check('compareGroupSummaries：段数变化保留（A 有、B 无的组不丢）',
+    sd.some((g) => g.scene === 'occluded' && g.segmentsA === 1 && g.segmentsB === 1));
+  const cd = compareGroupSummaries(
+    conditionSummary([clipA]), conditionSummary([clipB]), 'condition');
+  check('compareGroupSummaries 可用于条件分桶', cd.some((g) => g.condition === 'facing:back'));
+
+  const ad = compareAbstain(abstainSummary([clipA]), abstainSummary([clipB]));
+  check('compareAbstain：通过率 Δ = -1、误断言率 Δ = +0.5',
+    ad.passRateDelta === -1 && ad.wrongFrameRateDelta === 0.5,
+    JSON.stringify(ad));
+  check('compareAbstain：两侧都没标 abstain → null',
+    compareAbstain(abstainSummary([{ segments: [] }]), abstainSummary([{ segments: [] }])) === null);
+
+  const hd = compareHandsOnly(handsOnlySummary([clipA]), handsOnlySummary([clipB]));
+  check('compareHandsOnly：decided 比例 Δ = +0.4', hd.decidedRateDelta === 0.4, JSON.stringify(hd));
+  check('compareHandsOnly：两侧都没有 hands-only 帧 → null',
+    compareHandsOnly(handsOnlySummary([{ segments: [] }]), handsOnlySummary([{ segments: [] }])) === null);
+
+  // 报告渲染：新口径各有小节，不能只在 JSON 里有、Markdown 里没有。
+  const cmp = {
+    mode: 'compare', totalFrames: 30, clipCount: 1,
+    a: { label: 'A', paramsHash: 'h1', models: [] },
+    b: { label: 'B', paramsHash: 'h2', models: [] },
+    deltas: compareSummaries(summarize([clipA]), summarize([clipB])),
+    changes: [], sceneDeltas: sd, conditionDeltas: cd, abstain: ad, handsOnly: hd,
+  };
+  const cmd = toCompareMarkdown(cmp);
+  check('对比报告含场景分组差异小节', cmd.includes('## 场景分组差异（Δ = B − A）'));
+  check('对比报告含条件分桶差异小节', cmd.includes('## 条件分桶差异（Δ = B − A）'));
+  check('对比报告含弃权段 A/B 小节', cmd.includes('## 弃权段 A/B') && cmd.includes('通过率'));
+  check('对比报告含 hands-only A/B 小节', cmd.includes('## hands-only A/B'));
+  check('对比报告没有对应数据时不渲染空小节',
+    !toCompareMarkdown({
+      mode: 'compare', totalFrames: 0, clipCount: 0,
+      a: { label: 'A', paramsHash: 'h', models: [] }, b: { label: 'B', paramsHash: 'h', models: [] },
+      deltas: [], changes: [], sceneDeltas: [], conditionDeltas: [],
+      abstain: null, handsOnly: null,
+    }).includes('## 弃权段 A/B'));
 }
 
 console.log(`\n结果：${pass} 通过，${fail} 失败`);

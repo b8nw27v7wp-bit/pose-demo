@@ -136,7 +136,7 @@ IMAGE 估计器是懒加载的，建失败会记住失败、不每帧重试（�
 ## 六、验证与已知限制
 
 ```bash
-npm run test:multi     # 133 项：跟踪 id 稳定/防换 id/超时（先 prune 再匹配）、流水线隔离与上限淘汰、手部归属、PPE 语义与时序、face/hand 区域、平铺几何、运动/外观/最优分配
+npm run test:multi     # 143 项：跟踪 id 稳定/防换 id/超时（先 prune 再匹配）、流水线隔离与上限淘汰、手部归属、逐 track 手势去抖、静态图 hands-only 手势收敛、hands-only 分类与稳定器实例隔离、PPE 语义与时序、face/hand 区域、平铺几何、运动/外观/最优分配
 npm run serve -- 8799
 node web/test/headless-multi.mjs "http://127.0.0.1:8799/web/?src=/data/pose-test-two.webm"
                        # 19 项：真模型真视频，双人轨迹、物体框、safety 档、零 JS 错误

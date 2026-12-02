@@ -14,6 +14,9 @@
   "video_time": 0.93,               // 媒体播放秒数；摄像头为 null。单次播放内单调，用于写 labels 的 startSec/endSec
   "objects_ts": 900,                // 可选：本帧 objects 是哪次检测产生的（毫秒）。设备框的时序确认靠它
                                     // 区分「新检测」与「两次检测之间沿用的上一帧结果」；旧导出没有 → 不过滤
+  "hands_only": true,               // 可选：无人体、只有手（perception.handsOnly）。此时 persons 为空、
+                                    // signals/actions 为 null、hands 是整帧检出。只出现在视频帧日志
+                                    // （静态图片路径不写 frameLog）；旧导出没有这个字段
   // 多人模式导出**全部判定人员**（每人一条）；单人模式仍是 1 个元素，字段不变。
   // 每条记录里的 signals/actions 仍是主目标（面积最大者）的判定。
   "persons": [
@@ -47,11 +50,21 @@
     // 蹲下姿态用它排除单膝跪地/弓步；3D 优先（背身时 2D 投影更容易骗人）。
     "hip_knee_drop": -0.42, "hip_knee_drop_2d": -0.42, "hip_knee_drop_3d": -0.4,
     "scale_world": 0.48,            // 世界躯干长（米）
+    // 本帧 scale 的原始锚点（旧导出没有）：
+    // torso=躯干长 | torso_hold=髋刚离开画面，沿用本人最后躯干长（≤ scaleHoldMs）
+    // shoulder=肩宽×shoulderToTorso | torso_stale=肩宽也不可用，沿用旧值
+    // detector=检测层给的 scale | fallback=兜底 1
+    // null=本帧没有原始锚点，但中值窗仍返回历史值（scale 有限、来源未知）
+    "scale_source": "torso",
     "legs_visible": true,           // 膝角与腿竖直比是否都有值（false = 站/坐不可判）
     "upper_body": false,            // 肩+髋可信、腿不足：动作层据此判上半身直立/前倾
     "knee_vel": -12.4,              // 角速度（度/秒）
     "angle_source": { "knee_L": "3d", "knee_R": "3d", "elbow_L": "2d", "...": "..." },
-    "extrapolated": [],             // 本帧按最后速度外推的点
+    // 本帧按最后速度外推的点。上肢末端（肘/腕）在外推 + 骨长约束生效（父关节可见、
+    // 已有最后骨长）时可见度抬到 visMin，因此可能同时出现在角度/手臂信号里；
+    // 下肢仍保持不可见（fail-closed）。出现这些名字时动作层冻结计数，
+    // unreliable 会带 extrapolated。
+    "extrapolated": [],
     "bones_ok": { "foreArm_L": true, "thigh_R": false, "...": true },
     // 手臂方位角（3D）：azimuth_* 是相机口径（0°=朝镜头，±180°=远离镜头）；
     // azimuth_body_* 是受试者自身口径（0°=身体前方）= azimuth − body.yaw。
@@ -64,8 +77,12 @@
     // yaw：0=正对镜头，±180=背对，正=面向画面右。旧导出没有这个字段。
     "body": {
       "enabled": true, "facing": "back", "facing_raw": "back",
-      "yaw": 176.3, "yaw_source": "3d", "confidence": 0.89,
-      "side": null, "shoulder_ratio": 0.21, "width_ratio": 0.57,
+      "yaw": 176.3,             // 原始 yaw（未平滑），口径与旧导出一致
+      "yaw_smooth": 176.5,      // 可选：3D yaw 的圆周平滑值；方位角换算用它，UI/导出仍是 yaw。
+                                // 2D 粗档或置信不足时为 null
+      "yaw_source": "3d", "confidence": 0.89,
+      "side": null, "shoulder_ratio": 0.21, "hip_ratio": null, "width_ratio": 0.57,
+      "landmark": "shoulder",   // 可用：shoulder（首选）/ hip（肩被挡时退回髋线）/ null
       "reasons": []
     },
     // 操作设备：ROI 是否配置 + 手/肘判据的逐侧原始布尔（动作层的 operating 还要过 800ms 保持窗；

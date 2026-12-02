@@ -8,7 +8,8 @@ import { Tracker, iou, area, optimalAssign } from '../js/track.js';
 import {
   PersonPipelines, assignHands, logLimitFor, LOG_LIMITS, wristSideFor, nearestHandSide,
   HAND_ASSIGN_MAX_DIST,
-  TrackShapeStabilizers, classifyHandsByTrack, bindClassifiedHands, pickRoiPersons,
+  TrackShapeStabilizers, classifyHandsByTrack, classifyHandsOnly, classifyHandsByTrackSettled,
+  bindClassifiedHands, pickRoiPersons,
 } from '../js/multi.js';
 import { readFile } from 'node:fs/promises';
 import { matchLabel, headBox, wristBox, assessPpe, PpeMonitor, gloveRegion } from '../js/ppe.js';
@@ -565,6 +566,65 @@ console.log('\n[6d] 逐 track 手势稳定器');
     if (got !== directShape) same = false;
   });
   check('单人（track 0）路由与直接喂稳定器逐帧一致', same);
+}
+
+// —— 6d2. 静态图片 hands-only 的手势收敛 ——
+console.log('\n[6d2] 静态图片手势收敛');
+{
+  const fake = (kp) => ({ shape: kp.shape, label: '', fingers: {}, pinch: 0, score: 1 });
+  const hand = (shape) => ({ handedness: 'Left', kp: { shape }, score: 0.9 });
+
+  // 复现 code review 的问题：静态图片只推进一次，稳定器冷启动返回 unknown。
+  const one = new TrackShapeStabilizers({ streak: 3, keepMs: 250 });
+  const once = classifyHandsByTrack([hand('open')], 1000, one, () => 0, fake).list[0].cls.shape;
+  check('只 update 一次 → unknown（静态图 bug 的根因）', once === 'unknown', once);
+
+  const settled = new TrackShapeStabilizers({ streak: 3, keepMs: 250 });
+  const list = classifyHandsByTrackSettled(
+    [hand('open')], 1000, settled, () => 0, { frames: 12, classify: fake },
+  );
+  check('settle 12 帧 → 手势稳定', list[0].cls.shape === 'open', list[0].cls.shape);
+  check('settle 后 label 也跟着稳定', list[0].cls.label !== '—', list[0].cls.label);
+}
+
+// —— 6d3. hands-only：没有（可信的）人体时仍分类手 ——
+console.log('\n[6d3] hands-only 手势分类');
+{
+  const fake = (kp) => ({ shape: kp.shape, label: '', fingers: {}, pinch: 0, score: 1 });
+  const hand = (shape, owner = null) => ({
+    handedness: 'Left', kp: { shape }, score: 0.9,
+    ...(owner != null ? { owner_track_id: owner } : {}),
+  });
+
+  // 归属一律忽略：手带着「已被人物门剔除的 track 7」的归属，也要照常分类。
+  // 这正是「姿态把一只手凑成了伪人、手部包含门把伪人剔掉」之后的场景——
+  // 伪人是假的，手是真的，不能跟着伪人一起丢掉。
+  const st = new TrackShapeStabilizers({ streak: 1, keepMs: 250 });
+  const list = classifyHandsOnly([hand('fist', 7), hand('open', 99)], 1000, st, { classify: fake });
+  check('带着被剔除 track 的归属也能分类', list.length === 2 && list.every((h) => h.cls.shape !== 'unknown'),
+    list.map((h) => h.cls.shape).join(','));
+  check('侧别沿用模型输出（没有人体腕点可纠正）', list.every((h) => h.handedness === 'Left'));
+
+  // 隔离靠「调用方传独立实例」，不靠函数内部回落：hands-only 稳定器与 track 稳定器
+  // 是两个 TrackShapeStabilizers 实例，各自有 track 0 槽位，互不影响。
+  const handsOnlyStable = new TrackShapeStabilizers({ streak: 1, keepMs: 250 });
+  const trackStable = new TrackShapeStabilizers({ streak: 1, keepMs: 250 });
+  trackStable.forTrack(0).L.update('open', 1000);
+  const only = classifyHandsOnly([hand('fist')], 1100, handsOnlyStable, { classify: fake });
+  check('独立实例：hands-only 得到 fist', only[0].cls.shape === 'fist', only[0].cls.shape);
+  check('track 稳定器不受影响，仍是 open',
+    trackStable.forTrack(0).L.last === 'open', trackStable.forTrack(0).L.last);
+
+  // 侧别必须回到模型原始输出：手可能刚被 assignHands 按伪人的腕点纠正过。
+  const corrected = {
+    ...hand('open'), handedness: 'Left', handedness_raw: 'Right', side: 'L', side_from: 'wrist',
+  };
+  const restored = classifyHandsOnly([corrected], 1200, new TrackShapeStabilizers({ streak: 1 }), { classify: fake });
+  check('侧别回到 handedness_raw', restored[0].handedness === 'Right', restored[0].handedness);
+  check('清掉 side/side_from（没有人体几何可用）',
+    !('side' in restored[0]) && !('side_from' in restored[0]));
+  const noRaw = classifyHandsOnly([hand('fist')], 1300, new TrackShapeStabilizers({ streak: 1 }), { classify: fake });
+  check('没有 handedness_raw 时保持模型输出不变', noRaw[0].handedness === 'Left', noRaw[0].handedness);
 }
 
 // —— 6e. 多人 ROI 预算 ——

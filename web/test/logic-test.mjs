@@ -6,6 +6,7 @@
 
 import { angleDeg, angleDeg3, OneEuro, Hold, RepCounter, PhaseSequence, SignalEngine, KpFilter, BoneLengthGuard } from '../js/signals.js';
 import { ActionEngine, ARM_ACTIONS } from '../js/actions.js';
+import { validateParams, resolveParams } from '../js/params.js';
 import { classifyHand, HandShapeStabilizer } from '../js/handshape.js';
 import { toHands, handOrientation, spreadRatio } from '../js/handformat.js';
 import { wristRoiBox, offsetHand, wristsToRetry, nearestWristSide } from '../js/handroi.js';
@@ -538,13 +539,36 @@ console.log('\n[13] 可见性门控');
   // 肩+髋仍然可信：只判「上半身直立」，不冒充站/坐（legs_visible=false）
   check('膝/踝不可见但肩髋可见 → upper_body=true', sHidden.upper_body === true);
   check('肩髋可见时 legs_visible=false', sHidden.legs_visible === false);
-  // 横着的框（手臂/设备特写）不能凭猜出来的髋判上半身朝向
+  // 宽框本身不是「不是人」的证据：手臂张开/背身手肘外张/伏在设备上作业都会让 bbox 比高还宽。
+  // 躯干明确朝上时仍应判上半身（2026-11-27：b787/变压器素材里这类真实帧曾被整段判成 null）。
   const sWide = new SignalEngine().update({ ...person(hiddenLegs), bbox: [0, 0, 220, 147] }, 1000);
-  check('横向大框 → upper_body=false', sWide.upper_body === false,
+  check('横向大框 + 躯干直立 → upper_body=true', sWide.upper_body === true,
     `bbox=220×147 upper=${sWide.upper_body}`);
   const sTall = new SignalEngine().update({ ...person(hiddenLegs), bbox: [0, 0, 103, 267] }, 1000);
   check('竖长框 → upper_body=true', sTall.upper_body === true,
     `bbox=103×267 upper=${sTall.upper_body}`);
+
+  // 宽框 + 躯干接近水平（髋与肩同高）：这才像「手+设备特写被凑成人」，仍要挡住。
+  const flatLegs = hiddenLegs.map((p) => [...p]);
+  flatLegs[7] = [92, 100, 1]; flatLegs[8] = [108, 100, 1];   // 髋抬到肩平面 → uprightness≈0
+  const sFlatWide = new SignalEngine().update({ ...person(flatLegs), bbox: [0, 0, 220, 147] }, 1000);
+  check('横向大框 + 躯干水平 → upper_body=false', sFlatWide.upper_body === false,
+    `up=${Number.isFinite(sFlatWide.uprightness) ? sFlatWide.uprightness.toFixed(2) : sFlatWide.uprightness}`);
+
+  // 伏身作业（uprightness≈0.32）：宽框在默认门槛下放行；把 wideMinUpright 收紧到 0.8
+  // 后重新挡住——证明这是一个可配置门，而不是写死的特判。
+  // 直立度是躯干与竖直方向的 cos，不能只靠拉长躯干来调：髋在肩正下方时恒为 1，
+  // 必须把髋横向挪开（dx=120、dy=40 → 40/√(120²+40²)≈0.32）。
+  const leanBody = hiddenLegs.map((p) => [...p]);
+  leanBody[7] = [160, 140, 1]; leanBody[8] = [280, 140, 1];   // 髋中点 x=220、y=140
+  const sLeanWide = new SignalEngine().update({ ...person(leanBody), bbox: [0, 0, 220, 147] }, 1000);
+  check('横向大框 + 伏身（up≈0.5）→ upper_body=true', sLeanWide.upper_body === true,
+    `up=${sLeanWide.uprightness.toFixed(2)}`);
+  const sLeanTight = new SignalEngine({
+    signals: { upperBody: { wideMinUpright: 0.8 } },
+  }).update({ ...person(leanBody), bbox: [0, 0, 220, 147] }, 1000);
+  check('wideMinUpright=0.8 → 同一帧被挡住',
+    sLeanTight.upper_body === false, `up=${sLeanTight.uprightness.toFixed(2)}`);
   const aeHidden = new ActionEngine();
   let rHidden = null;
   for (let i = 0; i < 12; i++) rHidden = aeHidden.update(sHidden, 1000 + i * 100);
@@ -1946,6 +1970,147 @@ console.log('\n[33] 头部朝向时序');
   for (let i = 0; i < 10; i++) c = se.update(withHead(105), 1400 + i * 40);
   check('新值持续 >250ms 后接受', Number.isFinite(c.head.yaw), `yaw=${c.head.yaw}`);
   check('接受后方向翻到左', c.head.dir === 'left', c.head.dir);
+}
+
+// —— 34. 遮挡/上半身：骨长约束外推 + 尺度锚点保持 ——
+console.log('\n[34] 遮挡恢复与上半身尺度');
+{
+  // 34.1 腕点被挡：线性外推会继续往右走；骨长约束把它拉回「肘 + 最后骨长」的圆环。
+  const kf = new KpFilter({ minCutoff: 1, beta: 0.05 }, 0.3, 300,
+    { enabled: true, minRatio: 0.6, maxRatio: 1.2 });
+  const frame = (x, y, v, elbowVis = 1) => {
+    const k = standKp.map((p) => [...p]);
+    k[3] = [85, 150, elbowVis];
+    k[5] = [x, y, v];
+    return k;
+  };
+  kf.run(frame(80, 190, 1), 0);
+  kf.run(frame(100, 202, 1), 0.1);
+  const good = kf.run(frame(120, 214, 1), 0.2);
+  const prevLen = Math.hypot(good.kp[5][0] - good.kp[3][0], good.kp[5][1] - good.kp[3][1]);
+  const ex = kf.run(frame(200, 260, 0), 0.3);
+  const len = Math.hypot(ex.kp[5][0] - ex.kp[3][0], ex.kp[5][1] - ex.kp[3][1]);
+  check('外推点仍标记 extrapolated', ex.extrapolated.includes('wrist_L'));
+  check('外推点被骨长约束', ex.constrained.includes('wrist_L'), `len=${len.toFixed(2)}`);
+  check('约束后落在最后骨长的容差带内',
+    len >= prevLen * 0.6 - 1e-6 && len <= prevLen * 1.2 + 1e-6,
+    `len=${len.toFixed(2)} bone=${prevLen.toFixed(2)}`);
+  check('外推方向保留（仍在肘的右侧）', ex.kp[5][0] > ex.kp[3][0],
+    `wrist.x=${ex.kp[5][0].toFixed(1)} elbow.x=${ex.kp[3][0].toFixed(1)}`);
+
+  // 受约束的上肢外推点必须获得可用可见度，否则下游 vis>=0.3 门控会把它丢掉
+  // （code review 发现的「死计算」）。
+  check('受约束的腕点可见度抬到 visMin', ex.kp[5][2] >= 0.3, `vis=${ex.kp[5][2]}`);
+
+  // 下肢不抬可见度：遮挡时补出来的膝点不能驱动站/坐/蹲
+  const legFrame = (y, v) => {
+    const k = standKp.map((p) => [...p]);
+    k[7] = [92, 220, 1];
+    k[9] = [90, y, v];
+    return k;
+  };
+  kf.run(legFrame(300, 1), 0);
+  kf.run(legFrame(320, 1), 0.1);
+  kf.run(legFrame(340, 1), 0.2);
+  const exLeg = kf.run(legFrame(420, 0), 0.3);
+  check('膝点也被骨长约束', exLeg.constrained.includes('knee_L'));
+  check('下肢外推点仍保持低可见度（fail-closed）', exLeg.kp[9][2] < 0.3,
+    `vis=${exLeg.kp[9][2]}`);
+
+  // 父关节也看不见时不约束（没有可信锚点，保持旧行为）
+  const exNoParent = kf.run(frame(200, 260, 0, 0), 0.4);
+  check('父关节不可见 → 不做骨长约束', !exNoParent.constrained.includes('wrist_L')
+    && exNoParent.extrapolated.includes('wrist_L'));
+
+  // 34.2 信号层：受约束的腕点要真的进入手臂信号（开/关约束对比）
+  const occlKp = standKp.map((p) => [...p]);
+  occlKp[5] = [80, 200, 0.05];
+  const runArm = (enabled) => {
+    const se = new SignalEngine({
+      signals: { occlusion: { boneConstraint: { enabled, minRatio: 0.6, maxRatio: 1.5 } } },
+    });
+    se.update(person(standKp), 0);
+    se.update(person(standKp), 100);
+    return se.update(person(occlKp), 200);
+  };
+  const armOn = runArm(true);
+  const armOff = runArm(false);
+  check('约束开启：遮挡帧仍能算出手臂伸出', Number.isFinite(armOn.armPose.reach_L),
+    `reach=${armOn.armPose.reach_L}`);
+  check('约束关闭：遮挡帧 reach 仍为 NaN（旧行为）', Number.isNaN(armOff.armPose.reach_L));
+  check('两种情况下都标记 extrapolated', armOn.extrapolated.includes('wrist_L')
+    && armOff.extrapolated.includes('wrist_L'));
+
+  // 下肢反向断言：同样有骨长约束，但膝盖遮挡不能把膝角「补」出来
+  const seLeg = new SignalEngine();
+  seLeg.update(person(standKp), 0);
+  seLeg.update(person(standKp), 100);
+  const legOccl = standKp.map((p) => [...p]);
+  legOccl[9] = [90, 420, 0];
+  legOccl[10] = [110, 420, 0];
+  legOccl[11] = [88, 460, 0];
+  legOccl[12] = [112, 460, 0];
+  const legSig = seLeg.update(person(legOccl), 200);
+  check('下肢遮挡：膝角仍为 NaN（外推不抬可见度）', Number.isNaN(legSig.knee_pick),
+    `knee=${legSig.knee_pick}`);
+  check('下肢遮挡：leg_vertical_pick 仍为 NaN',
+    Number.isNaN(legSig.leg_vertical_pick), `lv=${legSig.leg_vertical_pick}`);
+  // 有历史时也不能沿用上一帧角度：OneEuro.filter(NaN) 会返回 xPrev，
+  // 必须由 ok2d 挡住（否则腿被桌子挡住仍用站立膝角）。
+  check('下肢遮挡：angles.knee_L 也不得沿用旧值',
+    Number.isNaN(legSig.angles.knee_L), `knee=${legSig.angles.knee_L}`);
+
+  // 34.3 尺度的三种来源：躯干 / 短时保持 / 肩宽比例
+  const upperKp = () => {
+    const k = standKp.map((p) => [...p]);
+    k[7] = [110, 200, 0];
+    k[8] = [90, 200, 0];
+    return k;
+  };
+  const seA = new SignalEngine({ signals: { scaleHoldMs: 800 } });
+  const full = seA.update(person(standKp), 0);
+  check('全身 → scale_source=torso', full.scale_source === 'torso' && near(full.scale, 120, 1),
+    `source=${full.scale_source} scale=${full.scale}`);
+  const held = seA.update(person(upperKp()), 400);
+  check('髋刚消失（<800ms）→ 沿用本人躯干长',
+    held.scale_source === 'torso_hold' && near(held.scale, 120, 8),
+    `source=${held.scale_source} scale=${held.scale}`);
+
+  const seB = new SignalEngine();
+  const shoulderOnly = seB.update(person(upperKp()), 0);
+  check('从未见过髋 → scale_source=shoulder',
+    shoulderOnly.scale_source === 'shoulder' && near(shoulderOnly.scale, 28, 3),
+    `source=${shoulderOnly.scale_source} scale=${shoulderOnly.scale}`);
+
+  const seC = new SignalEngine({ signals: { scaleHoldMs: 800 } });
+  seC.update(person(standKp), 0);
+  const expired = seC.update(person(upperKp()), 1600);
+  check('超过保持窗 → 改用肩宽比例', expired.scale_source === 'shoulder',
+    `source=${expired.scale_source}`);
+
+  // 34.4 新参数在加载期拦住写错的组合（静默失效比报错难查）
+  const throws = (over) => {
+    try { validateParams(over); return false; } catch { return true; }
+  };
+  check('骨长容差反了 → 报错', throws({ signals: { occlusion: { boneConstraint: { minRatio: 2 } } } }));
+  check('骨长容差 maxRatio < 1 → 报错', throws({ signals: { occlusion: { boneConstraint: { maxRatio: 0.9 } } } }));
+  check('boneConstraint.enabled 写成字符串 → 报错',
+    throws({ signals: { occlusion: { boneConstraint: { enabled: 'false' } } } }));
+  check('scaleHoldMs < 0 → 报错', throws({ signals: { scaleHoldMs: -1 } }));
+  check('handsOnly.enabled 非布尔 → 报错', throws({ perception: { handsOnly: { enabled: 'yes' } } }));
+  check('handsOnly 被写成 null → 报错', throws({ perception: { handsOnly: null } }));
+  check('handsOnly 默认开启', resolveParams({}).perception.handsOnly.enabled === true);
+  check('wideMinUpright > 1 → 报错', throws({ signals: { upperBody: { wideMinUpright: 1.2 } } }));
+  check('wideMinUpright < 0 → 报错', throws({ signals: { upperBody: { wideMinUpright: -0.1 } } }));
+  check('upperBody.minAspect <= 0 → 报错', throws({ signals: { upperBody: { minAspect: 0 } } }));
+  check('合法的新参数 → 通过', !throws({
+    signals: {
+      scaleHoldMs: 500,
+      occlusion: { boneConstraint: { minRatio: 0.7, maxRatio: 1.3 } },
+      upperBody: { minAspect: 0.8, wideMinUpright: 0.3 },
+    },
+    perception: { handsOnly: { enabled: false } },
+  }));
 }
 
 console.log(`\n结果：${pass} 通过，${fail} 失败`);

@@ -425,26 +425,28 @@ export const POSTURE_IDS = ACTION_CATALOG.map((a) => a.id);
 // retired：已下线——界面与新标注都不再出现，只保留给历史数据评估（删掉会让旧 label
 //          变成 unknown）。不要把 retired 条目放进任何「新增标注」的下拉里。
 // context：不是手臂动作，是上下文事件；面板单独一行显示，不混进动作网格。
+// sides：引擎同时输出 `${flag}L` / `${flag}R` 逐侧布尔；labels 可写 side:"L"|"R"，
+//        评估器按 (动作, 侧) 单独出 recall/precision（见 docs/eval.md「逐侧粒度」）。
 export const ARM_ACTIONS = [
-  { id: 'operating', name: '操作设备', flag: 'operating' },
+  { id: 'operating', name: '操作设备', flag: 'operating', sides: true },
   // 机场加油特有：取样瓶/取样管举到眼前对光检查。判据见 signals.arm.sampling，
   // 与 hand_head 的区别是多了「手在身体前方」这道门 + 1s 保持窗。
-  { id: 'oil_sample', name: '油样取样', flag: 'oilSample' },
+  { id: 'oil_sample', name: '油样取样', flag: 'oilSample', sides: true },
   // 变压器/设备放油取样：半蹲在放油阀旁，双手在阀口与接油盆之间。
   // 与 oil_sample（举瓶到眼前对光看）是两种不同流程，判据见 signals.arm.drain。
-  { id: 'drain_sample', name: '放油取样', flag: 'drainSample' },
-  { id: 'reach', name: '伸手', flag: 'reaching' },
-  { id: 'carry', name: '持物', flag: 'carrying' },
-  { id: 'point', name: '指向', flag: 'pointing' },
-  { id: 'arm_raised', name: '举手', flag: 'armRaised' },
+  { id: 'drain_sample', name: '放油取样', flag: 'drainSample', sides: true },
+  { id: 'reach', name: '伸手', flag: 'reaching', sides: true },
+  { id: 'carry', name: '持物', flag: 'carrying', sides: true },
+  { id: 'point', name: '指向', flag: 'pointing', sides: true },
+  { id: 'arm_raised', name: '举手', flag: 'armRaised', sides: true },
   // 上下文事件：说明「人在设备旁」，不说明手在设备上
   { id: 'near_equipment', name: '在设备旁', flag: 'nearEquipment', context: true },
   // 不在面板显示，但仍可评估/标注
   { id: 'arms_open', name: '张开双臂', flag: 'armsOpen', hidden: true },
   { id: 'both_up', name: '双手高举', flag: 'bothHandsUp', hidden: true },
-  { id: 'hand_head', name: '手在头部', flag: 'handAtHead', hidden: true },
+  { id: 'hand_head', name: '手在头部', flag: 'handAtHead', hidden: true, sides: true },
   // 已下线：仅保留给历史数据
-  { id: 'wave', name: '挥手', flag: 'waving', retired: true },
+  { id: 'wave', name: '挥手', flag: 'waving', retired: true, sides: true },
   { id: 'crossed', name: '抱臂', flag: 'crossed', retired: true },
   { id: 'hips', name: '叉腰', flag: 'onHips', retired: true },
   { id: 'arm_front', name: '前平举', flag: 'armFront', retired: true },
@@ -459,6 +461,10 @@ export const ARM_VISIBLE_ACTIONS = ARM_ACTIONS.filter((a) => !a.hidden && !a.ret
 export const ARM_LABEL_ACTIONS = ARM_ACTIONS.filter((a) => !a.retired);
 export const ARM_FLAG_IDS = ARM_ACTIONS.map((a) => a.flag);
 export const ARM_ID_TO_FLAG = Object.fromEntries(ARM_ACTIONS.map((a) => [a.id, a.flag]));
+// 有逐侧输出的动作（导出里有 `${flag}L` / `${flag}R`）。评估器的 labels `side` 只对这些动作有效；
+// 用它代替在评估器里手抄一份名单，避免新增逐侧动作时漏掉。
+export const ARM_SIDED_ACTIONS = ARM_ACTIONS.filter((a) => a.sides);
+export const SIDED_FLAG_IDS = ARM_SIDED_ACTIONS.map((a) => a.flag);
 
 // 计数类：RepCounter（或 PhaseSequence）维护计数，labels 用 id + count。
 export const REP_ACTIONS = [
