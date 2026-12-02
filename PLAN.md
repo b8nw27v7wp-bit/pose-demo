@@ -1,6 +1,6 @@
 # 通用人体姿态识别 —— 感知 Demo + 动作识别引擎 落地计划
 
-版本 v1.2 ｜ 2026-11-05 ｜ 状态：P1 已交付；§12.3 的参数层与评估器已落地；§13 的 R0~R7 工具链已落地；**§16–§18 是审核后的两线补全与优化计划（姿态 / 物体·PPE）；§19 是 2026-11-17 的现状快照与 11-09~11-17 落地记录**
+版本 v1.2 ｜ 2026-11-05 ｜ 状态：P1 已交付；§12.3 的参数层与评估器已落地；§13 的 R0~R7 工具链已落地；**§16–§18 是审核后的两线补全与优化计划（姿态 / 物体·PPE）；§19 是 2026-11-17 的现状快照与 11-09~11-17 落地记录；§20 是 2026-12-01 的评估器代码审查计划**
 （计划里的 v0.1 为「机场加油车作业合规识别」专用版，已废弃，本文件取代它；
 当前仓库的**初始版**是 `package.json` 0.1.0，只交付浏览器 Demo + 评估/采集工具链）
 
@@ -1660,7 +1660,7 @@ R12-2 的遗留：ROI 预算按「人数」而非推理次数计（2 人各缺�
 | 项 | 当前值（来源） |
 |---|---|
 | 姿态 | 4 个：`stand` / `sit` / `upper_upright` / `upper_lean`（`web/js/actions.js` 的 `ACTION_CATALOG`） |
-| 手臂 | 15 个 `ARM_ACTIONS`：面板 6（operating / oil_sample / reach / carry / point / arm_raised）+ 上下文 1（near_equipment）+ 隐藏可标注 3（arms_open / both_up / hand_head）+ 已下线 5（wave / crossed / hips / arm_front / arm_side） |
+| 手臂 | 16 个 `ARM_ACTIONS`：面板 7（operating / oil_sample / **drain_sample** / reach / carry / point / arm_raised）+ 上下文 1（near_equipment）+ 隐藏可标注 3（arms_open / both_up / hand_head）+ 已下线 5（wave / crossed / hips / arm_front / arm_side） |
 | 计数 | 2 个 `REP_ACTIONS`：grasp 在用；clap 已 retired（仅历史数据评估） |
 | 手势 | 8 种 + unknown 弃权（`web/js/handshape.js` 的 `SHAPE_LABELS`） |
 | 回归 | `npm test` **1152 项全绿**（16 个套件，2026-11-17 接手轮实测；分项见 README「验证」） |
@@ -1750,6 +1750,237 @@ R12-2 的遗留：ROI 预算按「人数」而非推理次数计（2 人各缺�
 | U-6 | `web/js/geometry.js:404` | `drawMinTorsoDrop=0` 在俯拍/深弯腰（髋高于肩）时会隐藏真人骨架；文档只讨论了误检，未覆盖这种机位 |
 | U-7 | `web/js/signals.js` head | `use3d` 实际依赖 `signals.world.enabled`；两者不一致时静默退回 2D，`validateParams` 不提示 |
 
+### 19.6 2026-11-26 蹲下姿态误报（背身 + 下半身被设备挡住）
+
+用户反馈：工人背对相机站着（只拍到上半身）时多出一副蹲姿骨架。定位结果与处理：
+
+- **根因**：下半身被设备挡住/出画时，Pose 会把腿「折进躯干」——膝落到髋上方
+  0.33~0.58 个躯干长、踝悬在腰线附近；2D 膝角、`leg_vertical_pick`、`hip_knee_drop`
+  都是同一批坏点，world 3D 也跟着拟合成一致的「蹲姿」，于是判据全部成立。
+- **修复**：新增 `knee_above_hip_pick`（看 `leg_vertical_pick` 那条腿）与 `legs_trusted`，
+  门槛 `signals.legs.kneeAboveHipMax=0.3`；`legs_trusted=false` 时蹲下/站/坐都不吃腿信号、
+  `legs_visible=false`（退回上半身推断），界面 `drawSkeleton` 不再画该帧髋以下的骨架。
+- **验证**：`runs/b787-jar-demo-2026-11-26-r2` 回放，修复前 9 帧 `crouch`（316.16–316.89s）
+  → 修复后 0 帧、同段 `upper_upright`；`transformer-crouch-seg2.jsonl` 真蹲 17 帧不变。
+  `crouch-test` 23→33 项、新增 `draw-test` 9 项，`npm test` 1511 项全绿。
+- **仍然没有的数字**：① 真蹲被误弃权（`knee_above_hip_pick > 0.3` 的真蹲）没有段级真值，
+  低机位素材要重标；② 遮挡场景只验证了 1 段本机素材；③ 阈值 0.3 来自「伪 0.33~0.58 /
+  真蹲 ≤0」这一组实测，不是甲方机位拟合值。
+
+### 19.7 2026-12-01 评估器补全（验证后的缺口修复）
+
+一轮「评估器完整程度」验证（`npm run eval` / `--fit` / `--loso` / `--resample` /
+`--compare` / `--sweep` / `--baseline` / `--timeline` / `--autolabel` / `npm run accuracy`）
+确认工具链功能齐全，并补了 4 处会误导结果的地方：
+
+- **`drainSample` 失败信号映射**：`SIGNALS_FOR` 补 `elev_L/R / hands_close / knee / uprightness`。
+  此前它不在映射里，失败区间会回退到 `uprightness/knee`，看不到「手没放低/没靠拢」。
+- **`--fit-out` 空结果告警**：分位桶够样本但没有 v1 映射可翻译时（当前试点只剩
+  `operating` / `near_equipment`），写出 `params: {}` 会同时打印警告并在报告里列出，
+  不再看起来像「拟合成功」。
+- **`--resample` 源帧率告警**：报告新增每段源帧率；目标 fps 高于源帧率时按帧率归并告警
+  （5 fps 素材跑 15 fps 等同原始数据）。
+- **空分组不渲染**：有素材但没有可评估动作的机位/受试不再输出空表，逐段明细仍保留。
+
+测试：`eval-test` 338 → **349**、`manifest-test` 27 → **28**，README / `npm test` 合计 1511 → **1523**。
+实拍数字没有变化：仍是 `operating` 3TP/3FN/3FP、`near_equipment` 3/3/1，n=6；
+`--loso` 仍缺 `subject`，手势/计数/头部/PPE/手部关键点仍无实拍标注（见 §19.3）。
+
 ---
 
-*文档维护：每完成一个阶段，更新本文件对应阶段的状态与实测数据，不另建文档。§13 的状态列随 R0~R10 推进更新；§16/§17 的 R12/R13 与 R11 状态随两线推进更新。*
+## 20. 评估器代码审查计划（2026-12-01）
+
+> 触发：一轮「评估器完整程度」验证发现，**测试全绿不等于文档/输出一致**——`docs/eval.md`
+> 的旧口径、`--timeline` 表头、`--fit` 用法说明都和后端实际行为对不上。这一节先把已发现的
+> 偏差记录在 §20.1，再给出对评估器本身的系统审查计划。审查完成后，发现按「已修 / 未处理」
+> 并入 §19，不另建报告文件（与 §19.4 的文档维护口径一致）。
+
+### 20.1 本轮已对齐的文档/输出偏差
+
+| # | 位置 | 原来写的 | 实际行为 | 处理 |
+|---|---|---|---|---|
+| D-1 | `docs/eval.md` 试点口径 | `near_equipment` 4/2/3（R .667 / P .571） | 3/3/1（R .5 / P .75）；labels 自 11-20 未变 | 已更新为 2026-12-01 复跑值，并注明旧值来历 |
+| D-2 | `--timeline` 表头 | `计数(蹲/俯/掌/拿)` | 只有 `clap` / `grasp`（蹲/俯卧撑已下线） | 改为 `计数(掌/拿)` |
+| D-3 | `--fit` 报告用法 | 鼓掌 `up` 取 `stand/knee` 的 P5 | 实际取 `clap_baseline/hands_close` 的 P95 | 已改；同时写清角度/比例余量 |
+| D-4 | `--dir` 输入格式 | 只写 `.json` 容器与 `.jsonl` | 还接受裸数组、`{records}` | 文档补全 |
+| D-5 | LOSO 数据条件 | “要求每份 labels 都填 `subject`” | 至少 2 个带非空字符串 `subject` 的受试；其余告警后跳过 | 文档改为实际条件 |
+| D-6 | `--compare` 参数冲突 | 未列 `--baseline` | 实际拒绝 `--baseline` | 文档补上 |
+| D-7 | 分组统计空表 | 有素材就渲染分组表 | 没有可评估动作段的分组已跳过 | 文档与代码同步 |
+| D-8 | `drainSample` | 不在 `SIGNALS_FOR`，动作表也漏了 | 是 `ARM_FLAG_IDS` 之一，失败证据回退到错误信号 | 已补映射与动作表（§19.7） |
+| D-9 | PLAN §19.1 手臂数 | 15 个 | 16 个（`drain_sample` 于 11-18 新增） | 已改为 16，并拆出面板 7 |
+| D-10 | README 测试数 | 1511 项 / 338 评估器 | 1523 项 / 349 评估器 | 已更新 |
+| D-11 | README 试点口径 | near 4/2/3 | 3/3/1 | 已更新 |
+| D-12 | `docs/signals.md` 试点口径 | near 4/2/3 | 3/3/1 | 已更新 |
+| D-13 | 准确率样本量 | operating/near `n=6/6、7` | `6/6、6/4`（near 的 precision 只有 4 段） | 已更新 |
+| D-14 | sweep 示例 | `actions.reps.clap.down`（clap 已 retired） | 改用 `actions.posture.stand.kneeGt` | 已更新 |
+| D-15 | `--autolabel` 计数起点 | “取进入 down 相位那一帧” | 鼓掌/历史是 `down`，拿取是 `reach` | 已更新 |
+| D-16 | `--baseline` 输入 | “需要 summary 数组” | 也接受裸 summary 数组 | 已更新 |
+| D-17 | 抖动合并语义 | 只写 `mergeMs` 规则 | 抖动统计实际用 `mergeMs=0` | 已写清 |
+| D-18 | 共用 labels 的 `head` / `ppe` 段 | 文档说可共用 | 主评估器报“未知动作名”、清单报“未知动作”，exit 2 | 主评估器/清单/分位拟合统一跳过辅助段 + 文档 |
+| D-19 | 准确率多人池化 | “原样带过去” | 多 track 按 TP/FN/FP 池化后重算 n/CI | 已写清 |
+
+> 这些是**已经发生的偏差**，不是假设。审查的下一轮要回答的是：还有哪些文档承诺、
+> 报告文字、退出码和指标口径没有对应的测试或断言。
+
+### 20.2 目标
+
+1. **一致性**：`docs/eval.md`、README、PLAN 里关于评估器的每条承诺，都能在代码里找到唯一实现，
+   且有测试或可复现命令兜底。
+2. **可解释**：报告里的每个数字都能追到 TP/FN/FP 的归因与样本量；不出现“静默变绿”。
+3. **可回归**：改阈值、改导出契约、改多人/手势路径时，能靠合成 fixture + 基线报告判断有没有
+   改变结论。
+4. **可维护**：`evaluate.mjs` 已 3345 行；审查给出拆分建议与回归策略，但**拆分不与行为修复
+   混在同一次提交**。
+
+### 20.3 范围
+
+| 层 | 文件（2026-12-01 行数） | 审查重点 |
+|---|---|---|
+| 主评估器 | `web/test/evaluate.mjs`（3345） | 输入、回放、段语义、指标、报告、门槛、拟合、CLI |
+| 主评估器单测 | `web/test/eval-test.mjs`（2130） | 覆盖缺口、失败路径、CLI 与函数双路径 |
+| 公共读取 | `web/test/frame-io.mjs`（79） | BOM、JSONL、video_time 单调 |
+| 准确率桥 | `web/test/accuracy-report.mjs`（218）、`web/js/accuracy.js`（129） | flag→id、池化、样本量、过期指纹 |
+| 标注辅助 | `web/test/autolabel.mjs`（240）、`web/js/hardcase.js`（157） | 只产正例、计数起点、反例语法原样落盘 |
+| 清单 | `web/test/manifest-check.mjs`（368） | 退出码 0/1/2、截断 labels、覆盖度 |
+| 独立评估器 | `ppe-eval.mjs`（1024）、`headpose-eval.mjs`（387）、`handkp-eval.mjs`（497）、`mot17-eval.mjs`（466） | 与主报告的边界、命名/口径是否会被误当成同一份准确率 |
+| 文档 | `docs/eval.md`、README「量化动作准确率」、PLAN §12/§13/§19 | 每条承诺 ↔ 代码 |
+
+**不在范围**：模型/阈值本身好不好（需要实拍真值，见 §19.3）；浏览器实时链路（只作为
+replay 的对照）；UI 视觉与交互；PPE/头部/手部关键点的精度结论。
+
+### 20.4 审查维度与检查单
+
+#### A. 输入与契约
+- 帧格式：`{frames}` / 裸数组 / `{records}` / JSONL / 单行 meta / BOM / CRLF / 空文件；
+  读不出来必须报错，不能当成 0 样本。
+- 目录：`--dir` 重复、重叠目录、大小写别名、`a.jsonl` 与 `a.frames.json` 同 base、
+  无 labels 的帧、重复 clip 名、manifest/report/meta/labels 排除。
+- 字段：`persons[].kp/kp_world/hands/bbox/scale/frame_w/frame_h`、`objects`、`objects_ts`、
+  `video_time` 缺失或部分缺失时的行为。
+- labels：三种时间写法、`startSec` 回绕、越界、`start > end`、NaN、未知动作名、
+  `track` 不存在、`expect`/`!`/`none`/`noArm` 冲突。
+
+#### B. 回放一致性（与页面同口径）
+- `replaySingle` 与 `replayMulti` 的分叉是否只由 `export_mode`/人数决定；
+  `gapMs=1000`、`track_uid` 映射、`assignHands`、grip hands、objects 时序。
+- 2D/3D 分支、`legs_trusted`、手部缺失时的退路是否与 `app.js` 一致。
+- 方法：同一份确定性回放导出，页面 `actions.flags` 与评估器 `timeline.act.flags`
+  逐帧对比（抽 2~3 段：单人、多人、背身挡腿）。
+
+#### C. 段语义与指标
+- 正例/反例/`none`/`noArm`/`!动作`/`expect:false` 的 pass 条件与 FP 归因。
+- 计数：`count`/`tol`、反例期望 0、负增量、跨段连发、每 20 次误差。
+- 手势：正例分母、`minRatio`、弃权四类、`none` 窗口 FP、归属 margin。
+- 不变量：`TP+FN = 正例段数`（按 action/track）；`FP` 之和 = 反例段失败归因；
+  Wilson 区间包含点估计；`nRecall/nPrecision` 与 summary 行一致。
+
+#### D. 报告真实性
+- 每个小节只在有数据时出现；空分组/无手势/无姿态标注不渲染误导性空表。
+- `SIGNALS_FOR` 覆盖所有 `POSTURE_IDS` / `FLAG_IDS` / `REP_IDS` / `NO_ARM`；
+  失败区间的信号列与动作实际依赖一致。
+- 报告文字与计算一致：`--fit` 用法、`--resample` 源帧率、LOSO 条件、门槛单位。
+- 方法：对每个动作构造一个 FN 和一个 FP fixture，断言报告表里的
+  `关键信号`/`observed`/`falseAlarms` 与 JSON 一致。
+
+#### E. 门槛、对比、拟合、验证
+- 退出码：0 / 1（参数或读取错误）/ 2（有段失败或门槛未达标）是否覆盖所有路径。
+- 空素材 + 门槛、baseline 未匹配、跨模型 baseline、`--compare` 参数冲突、
+  `--resample` + `startFrame`、`--fit-out` 空结果、`--loso` 缺 subject。
+- 拟合方向：下限取 P5 − margin、上限取 P95 + margin；两侧取 min/max；整数取整去重；
+  `down >= up` / `kneeGt >= kneeLt` 跳过并告警。
+- LOSO：训练集/留出集重放的是同一套参数；非字符串 subject 不进训练；
+  每折 `fitted` 与参数指纹可追溯。
+
+#### F. 多人 / 手势 / PPE 边界
+- 所有汇总键（baseline/sweep/compare/LOSO/accuracy）是否统一用 `(action, track)`；
+  旧单人报告的回退是否只在“该动作只有一行”时发生。
+- 手势归属与逐 track 分母；`none` 段手势 FP 是否只记一次。
+- PPE/头部/手部关键点是否仍明确“不在主报告/不在验收范围”，页面不会误读。
+
+#### G. 健壮性与性能
+- 大文件（单人 20000 / 多人 6000 帧）、深目录、符号链接、Windows 路径与大小写、
+  非 UTF-8、损坏 JSONL。
+- 重放次数：`--sweep` 基准 + 4 变体、LOSO folds × 全部素材、`--compare` 2 遍；
+  是否需要缓存 timeline、是否会出现内存峰值。
+- 3345 行单文件的拆分建议：输入 / 回放 / 指标 / 报告 / CLI；**先加快照回归，再搬代码**。
+
+#### H. 测试覆盖
+- `evaluate.mjs` 的导出函数是否都有直接单测；CLI 路径与函数路径是否都覆盖。
+- 失败路径（throw / exit 1 / exit 2）是否有测试，而不是只测 happy path。
+- 用「文档承诺 → 测试名」映射表找空档；优先补：
+  输入格式矩阵、FP 归因、baseline 回退、多人键、手势弃权、报告小节空/非空。
+
+### 20.5 高风险点（按当前行号）
+
+| 位置 | 风险 |
+|---|---|
+| `loadFrames` / `parseJsonl`（~171–222） | 格式嗅探把 meta 当帧、BOM/多行、空文件静默 |
+| `replay` / `replaySingle` / `replayMulti`（~340–432） | 单人/多人双路径漂移、track/uid、手部归属 |
+| `resolveRange`（~443） | `video_time` 回绕、`find` 取第一次命中、越界 |
+| `activeRanges`（~489） | 区间合并与翻转次数；mergeMs=0 的边界 |
+| `gestureFrames`（~680） | 归属、弃权分母、主目标回退 |
+| `segmentTrack`（~979） | uid 优先/id 回退、缺 track 报错 |
+| `evaluateClip`（~1020） | 反例 FP 归因、none/noArm 边界、latency |
+| `gestureSummary` / `summarize`（~1159 / ~1262） | 池化、n、track 键、FP 重复计 |
+| `postureConfusion`（~1357） | 同帧多真值冲突、`!姿态` 跳过 |
+| `fitThresholds` / `fitToParams`（~1621 / ~1732） | 按 track 取信号、映射方向、空结果 |
+| `evaluateGates`（~1907） | baseline 匹配/回退、missing 数据、未匹配 |
+| `toMarkdown`（~2481） | 报告文字与小节真实性 |
+| `autoLabelClip`（~2626） | 计数周期起点、retired 动作 |
+| `runSingle` / `runLoso` / `runSweep`（~3000+） | 重放次数、退出码、重采样告警 |
+| `pairsFromDir` / `labeledPairsFromDir` | 配对、去重、大小写、重叠目录 |
+
+### 20.6 方法
+
+1. **文档-代码对账**：逐条抄下 `docs/eval.md` 的承诺，标代码位置与测试名；没有测试的标红。
+2. **合成 fixture**：为每个动作构造已知 TP/FN/FP 的最小片段，覆盖正例、反例、none、noArm。
+3. **对账报告**：同一份 JSON 与 Markdown 交叉检查（summary ↔ 门槛 ↔ 逐段明细）。
+4. **页面 vs 离线**：用确定性回放导出，逐帧对比页面 flags 与评估器 timeline。
+5. **故障注入**：坏 JSON、空目录、缺字段、跨模型 baseline、参数冲突，确认都显式失败。
+6. **不变量检查**：TP+FN、FP 归因总和、Wilson 边界、计数误差单调性。
+7. **人工走读**：按 A–H 维度逐段读代码；测试只作为证据，不作为审查结论。
+
+### 20.7 交付物
+
+- 本文 §20.1 的偏差表持续更新；审查发现按严重度（P0/P1/P2）记在 §20.5 下方，
+  修复后并入 §19，**不新建审核报告文件**（与 §19.4 的清理口径一致）。
+- 新增/修改的测试：`eval-test.mjs`、`accuracy-test.mjs`、`manifest-test.mjs` 等。
+- 文档修正：`docs/eval.md`、README 验证清单、PLAN 状态。
+- 若拆分 `evaluate.mjs`：单独的 refactor 提交，先落快照测试，行为零变化。
+
+### 20.8 排期（建议）
+
+| 阶段 | 内容 | 人日 |
+|---|---|---|
+| 0 | 对账表 + fixture 清单（A/H） | 0.5 |
+| 1 | 输入与回放（A/B） | 1.5 |
+| 2 | 段语义、指标、报告（C/D） | 1.5 |
+| 3 | 门槛、拟合、LOSO、对比（E） | 1 |
+| 4 | 多人/手势/PPE 边界（F） | 0.5 |
+| 5 | 健壮性/性能与拆分评估（G） | 0.5 |
+| 6 | 修复 + 测试 + 文档（D 类） | 1 |
+| 合计 |  | **6.5 人日** |
+
+### 20.9 验收标准
+
+1. `docs/eval.md` / README / PLAN 中评估器的每个 CLI 参数、报告小节、退出码都有代码位置与测试。
+2. 不存在静默绿灯：空素材 + 门槛、baseline 未匹配、未知动作、缺 hands/objects/profile、
+   手势门槛无数据，都必须显式失败或明确告警。
+3. 合成 fixture 与试点数据上，C/D 的不变量全部成立；报告文字与实际计算一致。
+4. 所有 P0 修复；P1 修复或写入 §19.3；P2 分级记录。
+5. `npm test` 全绿；`npm run eval` 的指标变化能逐条解释（或明确“未变”）。
+6. 文档 diff 经过第二轮校对，不再出现“测试数/动作数/阈值口径”这类可机械核对的偏差。
+
+### 20.10 风险与边界
+
+- **审查会改行为**：任何阈值/归因改动都可能改变试点数字；用固定 fixture + 基线报告
+  对比，先证明“为什么变”，再接受变化。
+- **实拍数据不足**：审查能证明“代码按文档跑”，不能证明“对真实场景准”；后者仍是 §19.3
+  的数据缺口。
+- **单文件重构风险**：3345 行拆分会引入行为漂移；拆分为独立阶段，先快照后搬移。
+- **不要把独立评估器混成一个数字**：PPE/头部/手部关键点有各自的口径与样本，
+  审查只检查边界与命名，不把它们并进主报告。
+
+---
+
+*文档维护：每完成一个阶段，更新本文件对应阶段的状态与实测数据，不另建文档。§13 的状态列随 R0~R10 推进更新；§16/§17 的 R12/R13 与 R11 状态随两线推进更新；§20 的审查发现修复后并入 §19，不保留临时审核报告。*

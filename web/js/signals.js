@@ -511,6 +511,9 @@ export class SignalEngine {
     // 相机方位角换算成受试者自身方位（油样取样「手在身体前方」、背身的前伸/指向）。
     this.bodyFacingCfg = p.bodyFacing || {};
     this.bodyFacingHold = new DirectionHold();
+    // 腿证据可信度：背身/下半身被挡时 Pose 会把腿折进躯干（膝落到髋上方），
+    // 这样凑出来的「蹲姿」不该进判定，也不该画出来（见 params.js signals.legs）。
+    this.legsCfg = p.legs || {};
   }
 
   reset() {
@@ -826,6 +829,21 @@ export class SignalEngine {
         || (Number.isFinite(legL2) && V('ankle_L') >= V('ankle_R'))) ? 'L' : 'R';
       legVerticalPick = legPickSide === 'L' ? legL2 : legR2;
     }
+
+    // 膝相对髋在画面里的高度（正 = 膝在髋上方，单位躯干长），看 leg_vertical_pick 用的那条腿。
+    // 背身 + 下半身被设备挡住/出画时，Pose 会把腿折进躯干：膝落到髋上方 0.3~0.6 个躯干长，
+    // 踝悬在腰线附近，2D 膝角看着弯、腿竖直比看着小——和真蹲一模一样，但真蹲的膝在髋下方
+    // （实测真蹲 ≤0，伪骨架 0.33~0.58）。超过门槛时判腿证据不可信：
+    //   蹲下不吃它；legs_visible=false（姿态退回上半身推断）；界面不画这条腿。
+    // 缺腿（膝/踝不可见）时给 NaN，不在这里下结论（没有证据 ≠ 假证据）。
+    const kneeAboveHipSide2d = (s) => {
+      if ((V(`hip_${s}`) ?? 0) < VIS_MIN || (V(`knee_${s}`) ?? 0) < VIS_MIN) return NaN;
+      return (P(`hip_${s}`)[1] - P(`knee_${s}`)[1]) / scale;
+    };
+    const kneeAboveHipPick = legPickSide ? kneeAboveHipSide2d(legPickSide) : NaN;
+    const kneeAboveHipMax = Number.isFinite(this.legsCfg.kneeAboveHipMax)
+      ? this.legsCfg.kneeAboveHipMax : 0.3;
+    const legsTrusted = !Number.isFinite(kneeAboveHipPick) || kneeAboveHipPick <= kneeAboveHipMax;
 
     // 髋相对膝的高度（髋在膝下方为正，单位躯干长）：蹲下的深度信号，也用来排除
     // 单膝跪地/弓步（髋远高于膝）。世界坐标 z/x 不影响重力轴投影，背身机位同样可算。
@@ -1459,8 +1477,11 @@ export class SignalEngine {
       && wristR[1] > shoulderMid[1] + ch.above * scale
       && wristR[1] < hipY + ch.below * scale;
 
-    // 下半身是否足以判站/坐：膝角与腿竖直比都要有值（两者都隐含膝/踝可见）。
-    const legsVisible = Number.isFinite(kneePick) && Number.isFinite(legVertical);
+    // 下半身是否足以判站/坐：膝角与腿竖直比都要有值（两者都隐含膝/踝可见），
+    // 而且腿的几何得可信——背身/下半身被挡时模型会把腿折进躯干，凑出来的膝角与
+    // 腿竖直比都「有值」但方向是反的（膝在髋上方）。那种帧按「腿证据不可用」处理：
+    // 蹲下/站/坐弃权，姿态退回上半身推断，界面也不画这条腿的骨架。
+    const legsVisible = Number.isFinite(kneePick) && Number.isFinite(legVertical) && legsTrusted;
     // 只有上半身可用：肩、髋都可信（躯干轴成立），但膝/踝不足。
     // 这是「上半身直立/前倾」的唯一依据——没有髋就不猜躯干朝向（见 actions.buildPostures）。
     // 几何门：上半身框通常高于宽；横着的框多半是手臂/设备特写被模型凑成了人。
@@ -1598,6 +1619,10 @@ export class SignalEngine {
       // 单腿竖直延伸（背身时远侧脚常被挡住）：蹲下姿态用它，stand/sit 仍用两侧平均。
       leg_vertical_pick: legVerticalPick,
       leg_vertical_pick_side: legPickSide,
+      // 膝相对髋的高度（正 = 膝在画面里位于髋上方，单位躯干长），看 pick 用的那条腿。
+      // 腿证据可信度就是用它判的：超过 signals.legs.kneeAboveHipMax → 伪骨架（腿折进躯干）。
+      knee_above_hip_pick: kneeAboveHipPick,
+      legs_trusted: legsTrusted,
       // 髋-膝高度差 / 躯干长：正=髋在膝下方（蹲），负=髋在膝上方（站/跪）。
       // 蹲下姿态用它排除单膝跪地/弓步；3D 优先（背身时 2D 投影更容易骗人）。
       hip_knee_drop: hipKneeDrop,

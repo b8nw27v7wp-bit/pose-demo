@@ -11,7 +11,7 @@ import {
   wilson, postureConfusion, armCooccurrence, groupSummaries,
   evaluateGates, sweepVariants, diffSummary, compareSummaries, compareSegments,
   temporalStats, gestureFrames, gestureSummary, gestureSummaryIfAny,
-  fitToParams, resampleFrames, FIT_MIN_SAMPLES,
+  fitToParams, resampleFrames, estimateFps, FIT_MIN_SAMPLES,
   objectsInfo, objectModelChange, formatObject,
 } from './evaluate.mjs';
 import { DEFAULT_PARAMS, mergeParams, profileParams, profileName, paramsHash, validateParams } from '../js/params.js';
@@ -277,6 +277,10 @@ console.log('\n[7] 时间线输出');
   }
   const text = toTimeline(recs, replay(recs), 10);
   check('时间线含表头', text.includes('视频秒') && text.includes('姿态'));
+  // 表头只列还在用的计数动作；蹲/俯卧撑已下线，不能再出现在标注表里。
+  check('时间线计数列只列在用动作',
+    text.split('\n')[0].includes('计数(掌/拿)') && !/蹲|俯/.test(text.split('\n')[0]),
+    text.split('\n')[0]);
   check('时间线行数受 --every 控制', text.split('\n').length === 5, `lines=${text.split('\n').length}`);
   check('时间线含判定结果', /stand|—/.test(text));
 }
@@ -634,6 +638,46 @@ console.log('\n[13] 失败区间');
     && s2.fail.falseAlarms.includes('stand'));
   check('误报区间落在标注窗口内', s2.fail.sec[0] >= 1.9 && s2.fail.sec[1] <= 4.2,
     `sec=${JSON.stringify(s2.fail.sec)}`);
+
+  // 放油取样：失败证据必须给出它真正依赖的信号（抬臂角/腕距/膝角），
+  // 不能因为没有 SIGNALS_FOR 条目就回退到 uprightness/knee。
+  const dsRow = (ts) => ({
+    ts,
+    empty: false,
+    sig: { armPose: { elev_L: 150, elev_R: 148, hands_close: 0.4 }, knee_pick: 70, uprightness: 0.5 },
+    act: { postureId: null, flags: { drainSample: true }, reps: { grasp: 0, clap: 0 } },
+  });
+  const ds = evaluateClip([{ ts: 0 }, { ts: 500 }], {
+    segments: [{ action: '!drainSample', start: 0, end: 500 }],
+  }, [dsRow(0), dsRow(500)]);
+  const dsSeg = ds.segments[0];
+  check('drainSample 失败证据含抬臂角/腕距/膝角', dsSeg.pass === false
+    && dsSeg.fail.signals?.elev_L?.min === 150
+    && dsSeg.fail.signals?.hands_close?.min === 0.4
+    && dsSeg.fail.signals?.knee?.min === 70,
+  JSON.stringify(dsSeg.fail?.signals));
+
+  // headpose-eval / ppe-eval 与主 labels 共用文件：主评估器必须跳过这两类，
+  // 不能把它们报成「未知动作名」并让 exit code 变成 2。
+  const mixed = evaluateClip(recs, {
+    segments: [
+      { action: 'head', start: 0, end: 1000, yaw: 'left' },
+      { action: 'ppe', start: 0, end: 1000, target: 'helmet', expect: 'worn' },
+      { action: 'stand', start: 0, end: 1000 },
+    ],
+  }, tl);
+  check('共用 labels 的 head/ppe 段被主评估器跳过',
+    mixed.segments.length === 1 && mixed.segments[0].action === 'stand' && mixed.segments[0].pass === true,
+    JSON.stringify(mixed.segments.map((s) => ({ type: s.type, action: s.action, pass: s.pass }))));
+
+  // 分位拟合同样不能把辅助段算进去：head/…、ppe/… 桶会污染阈值表。
+  const auxFit = fitThresholds(
+    [{ segments: [{ action: 'head', start: 0, end: 1000 }, { action: 'stand', start: 0, end: 1000 }] }],
+    [tl], [recs],
+  );
+  check('辅助段不进入分位桶',
+    !Object.keys(auxFit).some((k) => /^(head|ppe)\//.test(k)) && Object.keys(auxFit).some((k) => k.startsWith('stand/')),
+    Object.keys(auxFit).filter((k) => /^(head|ppe)\//.test(k)).join(',') || 'ok');
 }
 
 // —— 14. 自动标注草稿 ——
@@ -924,6 +968,24 @@ console.log('\n[20] 分组与门槛');
     { baseline: base, maxDrop: 0.05 },
   );
   check('下降未超过 maxDrop 时通过', bOk.passed === true);
+
+  // 空分组（有素材、但没有可评估的动作段）不渲染空表，只保留有数字的分组。
+  const gmd = toMarkdown({
+    clips: [], summary: summarize([cSide]), totalFrames: 60,
+    groups: {
+      camera: {
+        key: 'camera',
+        groups: [
+          { name: 'empty-cam', clips: 1, summary: [] },
+          { name: 'front', clips: 1, summary: summarize([cFront]) },
+        ],
+        degradation: [],
+      },
+      subject: { key: 'subject', groups: [], degradation: [] },
+    },
+  });
+  check('空分组不渲染空表', !gmd.includes('### empty-cam') && gmd.includes('### front'),
+    gmd.includes('### empty-cam') ? 'empty-cam 仍在' : 'ok');
 }
 
 // —— 21. 灵敏度扫描与 A/B 对比（纯函数） ——
@@ -1455,6 +1517,19 @@ console.log('\n[28] R4 拟合工具');
   const thin = fitToParams({ 'stand/knee': { n: FIT_MIN_SAMPLES - 1, p5: 160, p95: 175 } });
   check('样本不足不采用', !thin.params.actions && thin.warnings.length === 0,
     `params=${JSON.stringify(thin.params)}`);
+  // 有足够分位、但动作不在 v1 映射里（试点只有 operating/near_equipment）：
+  // --fit-out 会写出空 profile，必须明确告警，不能静默「拟合成功」。
+  const unmapped = fitToParams({ 'operating/reach_L': { n: 30, p5: 0.2, p50: 0.6, p95: 1.2 } });
+  check('有分位但无可翻译阈值 → 空 params 且告警',
+    !Object.keys(unmapped.params).length && unmapped.warnings.some((w) => /没有可自动转换/.test(w)),
+    JSON.stringify(unmapped.warnings));
+  const emptyFitMd = toMarkdown({
+    clips: [], summary: [], totalFrames: 0,
+    fitProfile: { params: {}, warnings: ['没有可自动转换的阈值：测试原因'] },
+  });
+  check('空拟合报告把具体原因写进报告',
+    emptyFitMd.includes('没有可自动转换的阈值：测试原因'),
+    emptyFitMd.slice(-200));
 
   const bad = fitToParams({
     'clap_baseline/hands_close': { n: 20, p5: 0.9, p95: 0.3 },
@@ -1478,6 +1553,10 @@ console.log('\n[28] R4 拟合工具');
     `n=${rs.length}`);
   check('重采样保留 meta', rs.meta?.model === 'lite');
   check('目标帧率高于源帧率时不丢帧', resampleFrames(recs, 60).length === 10);
+  check('estimateFps：10fps 合成帧', estimateFps(recs) === 10, `got=${estimateFps(recs)}`);
+  check('estimateFps：video_time 时间基', estimateFps(recs.map((r, i) => ({ ...r, video_time: i * 0.1 }))) === 10,
+    `got=${estimateFps(recs.map((r, i) => ({ ...r, video_time: i * 0.1 })))}`);
+  check('estimateFps：不足两帧返回 null', estimateFps([{ ts: 0 }]) === null);
   const vrecs = recs.map((r, i) => ({ ...r, video_time: i * 0.1 }));
   check('video_time 时间基同样抽帧', resampleFrames(vrecs, 5).length === 5);
   const center = resampleFrames([{ ts: 0 }, { ts: 50 }, { ts: 200 }], 5);
@@ -1567,6 +1646,17 @@ console.log('\n[28] R4 拟合工具');
       && Array.isArray(rrep.resample?.deltas),
       JSON.stringify(rrep.resample && {
         before: rrep.resample.framesBefore, after: rrep.resample.framesAfter, n: rrep.resample.deltas.length,
+      }));
+    // 素材是 10fps；目标 15fps 不能补帧，必须报「帧数不变 + 源帧率告警」。
+    const rHi = JSON.parse(runCli('--dir', dir, '--resample', '15', '--json').out);
+    check('--resample 目标高于源帧率：帧数不变并告警',
+      rHi.resample?.framesAfter === rHi.resample?.framesBefore
+      && (rHi.resample?.warnings || []).some((w) => /高于源帧率/.test(w)),
+      JSON.stringify({
+        before: rHi.resample?.framesBefore,
+        after: rHi.resample?.framesAfter,
+        sources: rHi.resample?.sources,
+        warnings: rHi.resample?.warnings,
       }));
   } finally {
     await rm(dir, { recursive: true, force: true }).catch(() => {});

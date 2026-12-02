@@ -38,6 +38,8 @@ export function buildPostures(actions) {
       // 蹲下（含背对相机的工人）：膝明显弯曲 + **髋明显下沉** + 躯干不接近水平。
       // 背身时 2D 膝角会被透视压扁（看起来接近伸直），信号层默认优先用 world 3D 膝角，
       // 所以这条在背影机位也能成立；没有 world 时才退回 2D。
+      // 但背身 + 下半身被设备挡住/出画时，模型会把腿折进躯干凑一个「蹲姿」出来，
+      // 膝角/腿竖直比/髋-膝差全是同一批坏点 → 由 signals.legs_trusted 先挡掉（2026-11-26）。
       // 「坐 vs 蹲」用 leg_vertical（踝-髋竖直距离 / 躯干长）区分：坐在椅子上约 0.9~1.0，
       // 深蹲/半蹲约 0~0.7。低凳坐着髋同样很低，几何上仍无法与蹲分开（已知歧义）。
       // 优先级高于「坐」：膝角/直立度量级太接近，反过来蹲会被「坐」吃掉。
@@ -47,7 +49,11 @@ export function buildPostures(actions) {
         // 背身时远侧腿常被近侧腿挡住：leg_vertical_pick 用可见性更高的一条腿，
         // 不再要求两侧膝/踝都可见（stand/sit 仍用两侧平均的 leg_vertical）。
         const legV = Number.isFinite(s.leg_vertical_pick) ? s.leg_vertical_pick : s.leg_vertical;
-        return Number.isFinite(s.knee_pick)
+        // 腿几何不可信时不吃腿证据：背身/下半身被设备挡住时 Pose 会把腿折进躯干，
+        // 膝角「弯」、腿竖直比「小」全是同一批坏点凑出来的（见 signals.js legs_trusted）。
+        // 缺字段的手搓信号不设门。
+        return s.legs_trusted !== false
+          && Number.isFinite(s.knee_pick)
           && Number.isFinite(s.uprightness)
           && Number.isFinite(legV)
           && s.knee_pick > posture.crouch.kneeGt
@@ -62,7 +68,9 @@ export function buildPostures(actions) {
     {
       id: 'sit', name: '坐', prio: 20,
       minMs: posture.sit.minMs, streak: posture.sit.streak,
-      cond: (s) => s.knee_pick > posture.sit.kneeGt
+      // 与蹲下同理：腿证据不可信时不吃腿信号（否则「站着被挡住腿」会被判成坐）。
+      cond: (s) => s.legs_trusted !== false
+        && s.knee_pick > posture.sit.kneeGt
         && s.knee_pick < posture.sit.kneeLt
         && s.uprightness > posture.sit.uprightnessGt
         && s.leg_vertical < posture.sit.legVerticalLt,
@@ -70,7 +78,8 @@ export function buildPostures(actions) {
     {
       id: 'stand', name: '站立', prio: 10,
       minMs: posture.stand.minMs, streak: posture.stand.streak,
-      cond: (s) => s.uprightness > posture.stand.uprightnessGt
+      cond: (s) => s.legs_trusted !== false
+        && s.uprightness > posture.stand.uprightnessGt
         && s.knee_pick > posture.stand.kneeGt
         && s.leg_vertical > posture.stand.legVerticalGt,
     },
@@ -459,6 +468,9 @@ export const ARM_VISIBLE_ACTIONS = ARM_ACTIONS.filter((a) => !a.hidden && !a.ret
 export const ARM_LABEL_ACTIONS = ARM_ACTIONS.filter((a) => !a.retired);
 export const ARM_FLAG_IDS = ARM_ACTIONS.map((a) => a.flag);
 export const ARM_ID_TO_FLAG = Object.fromEntries(ARM_ACTIONS.map((a) => [a.id, a.flag]));
+// 辅助评估段：headpose-eval / ppe-eval 与主 labels 共用同一份 labels 文件，但主评估器、
+// 自动标注与清单都不把它们算成动作段。集中在这里，避免三个工具各写一份又漂移。
+export const AUX_LABEL_ACTIONS = ['head', 'ppe'];
 
 // 计数类：RepCounter（或 PhaseSequence）维护计数，labels 用 id + count。
 export const REP_ACTIONS = [

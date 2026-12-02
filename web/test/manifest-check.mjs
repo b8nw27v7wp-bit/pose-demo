@@ -17,7 +17,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { loadLabels, stripBom } from './frame-io.mjs';
 import {
-  ACTION_CATALOG, ARM_ACTIONS, ARM_ID_TO_FLAG, REP_ACTIONS as REP_REGISTRY,
+  ACTION_CATALOG, ARM_ACTIONS, ARM_ID_TO_FLAG, AUX_LABEL_ACTIONS, REP_ACTIONS as REP_REGISTRY,
 } from '../js/actions.js';
 
 export const CAMERAS = ['front', 'side', 'oblique', 'close'];
@@ -171,6 +171,8 @@ export async function coverageReport(manifest, baseDir, opts = {}) {
       }
       const negated = raw.startsWith('!');
       const rawAction = negated ? raw.slice(1) : raw;
+      // head / ppe 段归 headpose-eval / ppe-eval；共用 labels 时不能报成「未知动作」。
+      if (AUX_LABEL_ACTIONS.includes(rawAction)) continue;
       const action = canonicalAction(rawAction);
       const row = rows[action];
       if (!row) {

@@ -24,7 +24,7 @@ import { pathToFileURL } from 'node:url';
 import { SignalEngine } from '../js/signals.js';
 import {
   ActionEngine, ARM_FLAG_IDS, ARM_ID_TO_FLAG, ARM_LABEL_ACTIONS, POSTURE_IDS,
-  REP_IDS, REP_UI_ACTIONS,
+  REP_IDS, REP_UI_ACTIONS, AUX_LABEL_ACTIONS,
 } from '../js/actions.js';
 import { SHAPE_IDS } from '../js/handshape.js';
 import {
@@ -532,6 +532,10 @@ const NEG_PREFIX = '!';
 const NO_ACTIVITY = 'none';
 const NO_ARM = 'noArm';
 const GESTURE = 'gesture';
+// 辅助评估段：headpose-eval / ppe-eval 与主 labels 共用同一份文件（两条独立的评估线）。
+// 主评估器不评这两类，必须跳过而不是报「未知动作名」——否则共用 labels 会被判成失败段，
+// exit code 变成 2，报告里也会多出一条不是模型错的记录。
+const AUX_SEGMENT_ACTIONS = new Set(AUX_LABEL_ACTIONS);
 
 /**
  * 解析段的语义：
@@ -868,7 +872,9 @@ const SIGNALS_FOR = {
   sit: ['knee', 'uprightness', 'leg_vertical'],
   // 蹲下：膝角（3D 优先）+ 单腿竖直延伸；背身时 2D 膝角会被压扁，失败区间里要能看出
   // 是 3D 没进来还是深度不够（hip_knee_drop）。leg_vertical 只作 pick 缺失时的兜底列。
-  crouch: ['knee', 'uprightness', 'leg_vertical_pick', 'leg_vertical', 'hip_knee_drop'],
+  // knee_above_hip_pick 看「腿证据可信度」（>0.3 → legs_trusted=false，蹲下弃权）。
+  crouch: ['knee', 'uprightness', 'leg_vertical_pick', 'leg_vertical', 'hip_knee_drop',
+    'knee_above_hip_pick'],
   // 上半身姿态只凭躯干朝向判；没有腿证据，所以只看 uprightness。
   upper_upright: ['uprightness'],
   upper_lean: ['uprightness'],
@@ -882,6 +888,10 @@ const SIGNALS_FOR = {
   // 油样取样：腕-鼻距离 + 3D 方位角（无 3D 时方位角为 NaN，退化成纯距离）。
   // 朝向门用的是受试者自身方位角（body_yaw 换算），背身/侧身时与相机方位角不同。
   oilSample: ['reach_head_L', 'reach_head_R', 'azimuth_body_L', 'azimuth_body_R', 'body_yaw'],
+  // 放油取样：蹲/跪 + 双腕低于肩 + 两腕靠拢（signals.js 的 drain_*）。失败时看抬臂角
+  // （是否低到肩下）、腕距与膝/直立度；缺这一项会回退到 uprightness/knee，
+  // 等于把「手没放低/没靠拢」这类原因藏起来。
+  drainSample: ['elev_L', 'elev_R', 'hands_close', 'knee', 'uprightness'],
   // §12.7：这 5 个动作靠「臂是否伸出 + 抬臂角/方位角」判定；手部开合状态不在信号层，
   // 但漏判时看这几列仍能判断是信号没到阈值还是手部没检出。
   reaching: ['reach_L', 'reach_R', 'elev_L', 'elev_R'],
@@ -1025,8 +1035,10 @@ export function evaluateClip(frames, labels, timeline) {
     return gfByTrack.get(key);
   };
   for (const seg of segments) {
-    const range = resolveRange(seg, frames);
     const { action, expect } = parseSegment(seg);
+    // head / ppe 段归各自的评估器；主评估器不看，也不把它算成失败。
+    if (AUX_SEGMENT_ACTIONS.has(action)) continue;
+    const range = resolveRange(seg, frames);
     const ctx = rangeContext(frames, range);
     const picked = segmentTrack(seg, range, frames, tctx, timeline);
     if (picked.error) {
@@ -1562,7 +1574,8 @@ export function temporalStats(clips) {
 /** 逐帧表：标注时对着视频看，比凭空猜时间点可靠得多 */
 export function toTimeline(frames, timeline, every = 1) {
   const lines = [];
-  lines.push('| 视频秒 | 帧 | 膝角 | 肘角 | 直立 | 腿竖 | 抬臂L/R | 抬臂3D | 姿态 | 计数(蹲/俯/掌/拿) | 手臂 | 手L | 手R |');
+  // 计数列只列还在用的 REP_ACTIONS（拿取 / 历史鼓掌）；蹲/俯卧撑已下线，别再写进表头。
+  lines.push('| 视频秒 | 帧 | 膝角 | 肘角 | 直立 | 腿竖 | 抬臂L/R | 抬臂3D | 姿态 | 计数(掌/拿) | 手臂 | 手L | 手R |');
   lines.push('|---|---|---|---|---|---|---|---|---|---|---|---|---|');
   if (!videoTimeMonotonic(frames)) {
     lines.push('', '> ⚠ 这份导出包含多次视频循环，`video_time` 会回绕；「视频秒」列只用于定位，'
@@ -1658,6 +1671,8 @@ export function fitThresholds(labelsByClip, timelines, framesByClip) {
       if (!parsed.expect) continue;
       // 手势段与信号分位无关（它度量的是手型判定，不是姿态信号），跳过以免混进 gesture/… 桶
       if (parsed.action === GESTURE) continue;
+      // head / ppe 段属于独立评估器；不跳过会把同一批帧混进 head/… 桶，污染分位表。
+      if (AUX_SEGMENT_ACTIONS.has(parsed.action)) continue;
       let range;
       try { range = resolveRange(seg, frames); } catch { continue; }
       const picked = segmentTrack(seg, range, frames, tctx, timeline);
@@ -1735,7 +1750,9 @@ export function fitToParams(fit, { margin = 0.1 } = {}) {
   const lower = (v) => v.p5 - m(v.p5);          // 下限型：往下放
   const upper = (v) => v.p95 + m(v.p95);        // 上限型：往上放
 
+  const queried = new Set();
   const take = (bucket, signal) => {
+    queried.add(`${bucket}/${signal}`);
     const v = fitBucket(fit, bucket, signal);
     if (!v) return null;
     sources.push({ key: `${bucket}/${signal}`, n: v.n, p5: v.p5, p95: v.p95 });
@@ -1798,6 +1815,17 @@ export function fitToParams(fit, { margin = 0.1 } = {}) {
   const reach = [take('reaching', 'reach_L'), take('reaching', 'reach_R')].filter(Boolean);
   if (reach.length) set('signals.arm.extend.minReach', ratio(Math.max(...reach.map(lower))));
 
+  // 有可用分位、但一个都翻译不了（例如当前试点只标了 operating / near_equipment）：
+  // 必须明说，否则 --fit-out 会静默写出空 profile，看起来像「拟合好了」。
+  // 用「够样本却没有被任何映射查询过的桶」判断，而不是 sources：未知动作根本不会进 take()。
+  const usable = Object.keys(fit || {}).filter((k) => fit[k] && fit[k].n >= FIT_MIN_SAMPLES
+    && Number.isFinite(fit[k].p5) && Number.isFinite(fit[k].p95));
+  const untranslated = usable.filter((k) => !queried.has(k));
+  if (!Object.keys(params).length && untranslated.length) {
+    warnings.push(`没有可自动转换的阈值：${untranslated.length} 个分位桶不在 v1 映射里`
+      + '（只覆盖 stand / sit / clap / armRaised / reaching），请人工按分位表填写');
+  }
+
   return { params, warnings, sources };
 }
 
@@ -1834,6 +1862,31 @@ export function resampleFrames(frames, fps) {
   }
   out.meta = list.meta;
   return out;
+}
+
+/**
+ * 从时间基估算源帧率（相邻帧间隔的中位数）。只用于报告提示，不参与抽帧。
+ * 与 resampleFrames 用同一套时间基：有 `video_time` 且单调时用秒，否则用 `ts`。
+ * 不足两帧或间隔非正时返回 null（不猜）。
+ */
+export function estimateFps(frames) {
+  const list = frames || [];
+  if (list.length < 2) return null;
+  const hasVideo = list.every((f) => Number.isFinite(f && f.video_time))
+    && videoTimeMonotonic(list);
+  const timeOf = (f) => (hasVideo ? f.video_time * 1000 : f && f.ts);
+  const deltas = [];
+  let prev = null;
+  for (const f of list) {
+    const t = timeOf(f);
+    if (!Number.isFinite(t)) continue;
+    if (prev !== null && t > prev) deltas.push(t - prev);
+    prev = t;
+  }
+  if (!deltas.length) return null;
+  deltas.sort((a, b) => a - b);
+  const median = deltas[Math.floor(deltas.length / 2)];
+  return median > 0 ? +(1000 / median).toFixed(1) : null;
 }
 
 // —— 门槛 ---------------------------------------------------------------
@@ -2266,6 +2319,11 @@ function renderResample(rs, lines) {
   if (!rs) return;
   lines.push(`## 帧率敏感性（重采样到 ${rs.fps} fps）`, '');
   lines.push(`- 帧数：${rs.framesBefore} → ${rs.framesAfter}`);
+  if (rs.sources?.length) {
+    const rates = [...new Set(rs.sources.map((s) => s.fps))];
+    lines.push(`- 源帧率：${rates.map((f) => `${rs.sources.filter((s) => s.fps === f).length} 段 ${f ?? '?'} fps`).join('、')}`);
+  }
+  for (const w of rs.warnings || []) lines.push(`- ⚠ ${w}`);
   const changed = rs.deltas.filter((d) => d.changed);
   if (!changed.length) {
     lines.push('- ✅ 所有动作的 recall / precision / 计数误差都没有变化。', '');
@@ -2296,6 +2354,9 @@ function renderFitProfile(fitProfile, lines) {
   const rows = flattenParams(fitProfile.params);
   if (!rows.length) {
     lines.push('没有可自动转换的阈值（分位样本不足或缺少对应标注段）。', '');
+    // 空结果也要把具体原因带出来（例如「24 个分位桶不在 v1 映射里」）；
+    // 只写通用一句话，等于把 fitToParams 的诊断丢掉。
+    if (fitProfile.warnings?.length) lines.push(`> ⚠ ${fitProfile.warnings.join('；')}`, '');
     return;
   }
   lines.push('| 参数 | 拟合值 |', '|---|---|');
@@ -2347,8 +2408,12 @@ function renderGroups(groups, lines) {
     if (!g || !g.groups.length) continue;
     // 全是"(未标注)"时不渲染：一整个分组表只有一行"(未标注)"，纯噪声
     if (!g.groups.some((x) => x.name !== '(未标注)')) continue;
+    // 分组里有素材、但一段可评估的动作都没标（例如 8 段硬负例各占一个机位）：
+    // 空表只会淹没真正有数字的分组，直接跳过；它们在逐段明细里仍然可见。
+    const withData = g.groups.filter((x) => (x.summary || []).length > 0);
+    if (!withData.length) continue;
     lines.push(`## 分组统计 · 按${title}`, '');
-    for (const group of g.groups) {
+    for (const group of withData) {
       lines.push(`### ${group.name}（${group.clips} 段）`, '');
       lines.push('| 动作 | recall [95%CI] (n) | precision [95%CI] (n) | 计数误差/20次 |');
       lines.push('|---|---|---|---|');
@@ -2498,7 +2563,7 @@ export function toMarkdown(report) {
     }
     lines.push('',
       '> 怎么用：鼓掌的 `down` 取 `clap_baseline/hands_close` 的 P5 附近（两手合拢），',
-      '> `up` 取 `stand/knee` 的 P5 附近（站直的最低角）。留 10~15° 余量，不要贴着分位写。',
+      '> `up` 取同一桶的 P95 附近（两手张开）；角度类留 10~15°（或 10%）余量，不要贴着分位写。',
       '> 分位是「这段数据里 95% 的帧都低于此值」，不是阈值本身——阈值要靠留余量。',
       '> 反例段不参与分位计算。', '');
   }
@@ -3014,8 +3079,26 @@ async function runSingle(args, loaded, profile) {
     evalLoaded = loaded.map((i) => ({ ...i, frames: resampleFrames(i.frames, args.resample) }));
     const framesAfter = evalLoaded.reduce((n, i) => n + i.frames.length, 0);
     const baseRun = runEvaluation(loaded, profile.params, { confusion: false });
+    // 目标帧率高于源帧率时抽帧只会保留全部原帧（不能补帧）。报告必须说清楚，
+    // 否则「--resample 15」跑在 5 fps 素材上会看起来像「15 fps 也没问题」。
+    const sources = loaded.map((i) => ({
+      clip: i.labels?.name || path.basename(i.path || '') || null,
+      fps: estimateFps(i.frames),
+    }));
+    // 按源帧率归并：同一批 5 fps 素材只报一条，不要把同一条警告重复 N 遍。
+    const byFps = new Map();
+    for (const s of sources) {
+      if (s.fps === null || args.resample <= s.fps * 1.05) continue;
+      if (!byFps.has(s.fps)) byFps.set(s.fps, []);
+      byFps.get(s.fps).push(s.clip || '素材');
+    }
+    const warnings = [...byFps.entries()].map(([fps, clips]) => {
+      const names = `${clips.slice(0, 3).join('、')}${clips.length > 3 ? ' 等' : ''}`;
+      return `${clips.length} 段素材源约 ${fps} fps（${names}），目标 ${args.resample} fps 高于源帧率；`
+        + '重采样只会丢帧、不会补帧，本次结果等同原始数据';
+    });
     resampleBase = {
-      fps: args.resample, framesBefore, framesAfter,
+      fps: args.resample, framesBefore, framesAfter, sources, warnings,
       baseSummary: summarize(baseRun.clips),
     };
   }
@@ -3054,6 +3137,8 @@ async function runSingle(args, loaded, profile) {
       fps: resampleBase.fps,
       framesBefore: resampleBase.framesBefore,
       framesAfter: resampleBase.framesAfter,
+      sources: resampleBase.sources,
+      warnings: resampleBase.warnings,
       deltas: compareSummaries(resampleBase.baseSummary, summary),
     }
     : null;
@@ -3075,6 +3160,10 @@ async function runSingle(args, loaded, profile) {
     };
     await writeFile(args.fitOut, JSON.stringify(written, null, 2), 'utf8');
     if (!args.quiet) console.error(`已写入拟合 profile：${args.fitOut}`);
+    if (!Object.keys(fitProfile.params).length && !args.quiet) {
+      console.error('⚠ 没有可自动转换的阈值，写出的 profile params 为空；'
+        + '请按报告里的分位表人工填写，或先补 stand / sit / armRaised / reaching 标注');
+    }
   }
 
   const report = {

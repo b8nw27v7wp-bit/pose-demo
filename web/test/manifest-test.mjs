@@ -133,6 +133,21 @@ console.log('\n[2] coverageReport');
     && alias.rows[0].pos === 1,
     JSON.stringify({ unknown: alias.unknownActions, row: alias.rows[0] }));
 
+  // headpose-eval / ppe-eval 与主 labels 共用文件：清单不能把 head / ppe 段报成未知动作。
+  await writeFile(path.join(dir, 'e.labels.json'), JSON.stringify({
+    segments: [
+      { action: 'head', start: 0, end: 1000, yaw: 'left' },
+      { action: 'ppe', start: 0, end: 1000, target: 'helmet', expect: 'worn' },
+      { action: 'stand', start: 0, end: 1000 },
+    ],
+  }));
+  const aux = await coverageReport({
+    clips: [{ clip: 'a.frames.json', labels: 'e.labels.json', camera: 'front', subject: 'A', model: 'full' }],
+  }, dir, { actions: ['stand'] });
+  check('head/ppe 辅助段不报未知动作',
+    aux.unknownActions.length === 0 && aux.rows[0].pos === 1,
+    JSON.stringify({ unknown: aux.unknownActions, row: aux.rows[0] }));
+
   // 上下文动作（nearEquipment）不是「做了什么」：none / noArm 反例不追究它，
   // 与 evaluate.mjs 的 culprits(includeContext=false) 同口径。
   const ctxRows = await coverageReport(manifest, dir, {

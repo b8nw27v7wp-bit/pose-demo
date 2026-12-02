@@ -22,16 +22,21 @@ function tone(vis) {
  * @param {Array} kp33 MediaPipe 33 点（归一化坐标 + visibility）
  * @param {number} w 画布宽（像素）
  * @param {number} h 画布高
- * @param {{points?: boolean, clear?: boolean, alpha?: number}} opts
- *        points=false 只画连线；clear=false 时叠加绘制（多人场景用）；alpha 控制整条骨架透明度
+ * @param {{points?: boolean, clear?: boolean, alpha?: number, legs?: boolean}} opts
+ *        points=false 只画连线；clear=false 时叠加绘制（多人场景用）；alpha 控制整条骨架透明度；
+ *        legs=false 不画腿（髋以下）——腿证据不可信时不画，否则折进躯干的伪骨架看起来像蹲姿
  */
-export function drawSkeleton(ctx, kp33, w, h, { points = true, clear = true, alpha = 1 } = {}) {
+export function drawSkeleton(ctx, kp33, w, h, { points = true, clear = true, alpha = 1, legs = true } = {}) {
   if (!kp33) return;
+  // 髋以下：23/24 是髋（保留），25~32 是膝/踝/脚（不可信时连同连线一起丢）
+  const legPt = (i) => i >= 25;
+  const skipPair = (a, b) => !legs && a >= 23 && b >= 23 && (legPt(a) || legPt(b));
 
   if (clear) ctx.clearRect(0, 0, w, h);
   ctx.lineCap = 'round';
 
   for (const [a, b] of POSE_CONNECTIONS) {
+    if (skipPair(a, b)) continue;
     const pa = kp33[a], pb = kp33[b];
     if (!pa || !pb) continue;
     const vis = Math.min(pa.visibility ?? 0, pb.visibility ?? 0);
@@ -51,6 +56,7 @@ export function drawSkeleton(ctx, kp33, w, h, { points = true, clear = true, alp
   for (let i = 0; i < kp33.length; i++) {
     const p = kp33[i];
     if (!p || (p.visibility ?? 0) < 0.2) continue;
+    if (!legs && legPt(i)) continue;
     const good = (p.visibility ?? 0) >= 0.7;
     ctx.fillStyle = good ? COLORS.joint : COLORS.jointLow;
     ctx.beginPath();

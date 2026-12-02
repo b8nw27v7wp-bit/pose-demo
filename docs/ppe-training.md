@@ -244,7 +244,8 @@ node web/test/ppe-eval.mjs --dir eval-data --min-ppe-recall 0.9 --max-ppe-fa-per
 node web/test/ppe-eval.mjs --self-test        # 合成帧自测，不需要素材
 ```
 
-labels 段（与 `docs/eval.md` 同一份文件，段之间按 `action` 区分）：
+labels 段（与 `docs/eval.md` 同一份文件，段之间按 `action` 区分；主评估器会跳过
+`action:"ppe"` / `action:"head"` 段，不会把它们算成动作失败）：
 
 ```jsonc
 { "action": "ppe", "target": "helmet", "expect": "missing",
