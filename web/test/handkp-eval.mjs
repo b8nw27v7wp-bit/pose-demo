@@ -10,7 +10,9 @@
 //
 // 口径细节见 docs/signals.md「手部关键点质量」与 docs/frame-schema.md。
 
-import { readFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { loadFrames, stripBom, videoTimeMonotonic } from './frame-io.mjs';
 import {
@@ -92,6 +94,8 @@ function parseArgs(argv) {
   if (!out.alpha.length || out.alpha.some((x) => !(x > 0 && x < 1))) throw new Error('--alpha 必须在 0~1 之间');
   if (!(out.maxGapMs > 0)) throw new Error('--max-gap-ms 必须 > 0');
   if (!(out.tolMs >= 0)) throw new Error('--tol-ms 必须 >= 0');
+  if (!(out.staticMove >= 0)) throw new Error('--static-move 必须 >= 0');
+  if (!(out.staticScale >= 0)) throw new Error('--static-scale 必须 >= 0');
   return out;
 }
 
@@ -121,14 +125,25 @@ function topWorst(perBone, n = 5) {
 
 function buildReport(frames, opts, gt) {
   const timeMode = resolveTimeMode(frames, opts.time);
+  const warnings = [];
   if (opts.time === 'auto' && timeMode !== 'video') {
     console.error('提示：video_time 缺失或非单调，已退回 ts 时间基。');
+  }
+  // 显式 --time video 时不替用户改时间基，但非单调必须说出来：
+  // 循环播放的多圈会被拼成一条序列，静止对/骨长 CV 都会失真。
+  if (timeMode === 'video' && !videoTimeMonotonic(frames)) {
+    warnings.push('--time video 但 video_time 非单调（循环播放/拖动过）：'
+      + '多圈会被拼成一条序列，建议改用 --time auto 或 ts');
   }
   const { series, meta } = buildSeries(frames, {
     timeMode,
     trackMode: opts.track,
     gapMs: opts.maxGapMs,
   });
+  if (meta.mixedExport) {
+    warnings.push('多人模式（--track multi）下部分帧没有 verdicts[].hands：这些帧的整帧 hands 未计入，'
+      + '避免混用单人/多人归属');
+  }
 
   const jitter = jitterStats(series, { staticMove: opts.staticMove, staticScale: opts.staticScale });
   const boneAll = boneCV(series);
@@ -151,6 +166,7 @@ function buildReport(frames, opts, gt) {
   const report = {
     input: opts.input,
     timeMode,
+    warnings,
     track: opts.track,
     maxGapMs: opts.maxGapMs,
     tolMs: opts.tolMs,
@@ -167,6 +183,8 @@ function buildReport(frames, opts, gt) {
       sourceHist: meta.sourceHist,
       sideHist: meta.sideHist,
       fallbackMulti: meta.fallbackMulti,
+      framesWithVerdicts: meta.framesWithVerdicts,
+      mixedExport: meta.mixedExport,
     },
     series: {
       n: series.length,
@@ -190,6 +208,7 @@ function buildReport(frames, opts, gt) {
       palm: bonePalm.summary,
       static: boneStatic.summary,
       allRuns: boneAll.runsUsed,
+      palmRuns: bonePalm.runsUsed,
       staticRuns: boneStatic.runsUsed,
       perBone: boneAll.perBone,
       worstBones: topWorst(boneAll.perBone),
@@ -214,6 +233,21 @@ function buildReport(frames, opts, gt) {
   return report;
 }
 
+/** 输入/GT 匹配层面的硬错误；返回空数组才输出报告。指标为 0 不是错误，没数据才是。 */
+export function reportProblems(rep) {
+  const p = [];
+  if (rep.coverage.frames > 0 && rep.coverage.handsSeen === 0) {
+    p.push('没有检出任何手：检查导出时手部模型是否开启、素材里是否真有手；0 手不能当成 0 质量。');
+  } else if (rep.coverage.handsSeen > 0 && rep.coverage.handsValid === 0) {
+    p.push('输入里有手但没有可用 kp：hand-bench 记录需补 kp，或改用 raw export JSONL。');
+  }
+  if (rep.gt && rep.gt.matched === 0) {
+    p.push(`GT 有 ${rep.gt.labeled} 只手，但没有一只与预测匹配（检查时间基、--tol-ms、侧别或 --side-any）；`
+      + 'PCK/MPJPE 没有样本，不能当成 0 精度。');
+  }
+  return p;
+}
+
 const f4 = (x) => (Number.isFinite(x) ? x.toFixed(4) : '—');
 const f2 = (x) => (Number.isFinite(x) ? x.toFixed(2) : '—');
 
@@ -222,11 +256,22 @@ function renderMarkdown(r) {
   const j = r.jitter;
   const b = r.boneCV;
   const lines = [];
-  lines.push('# 手部关键点质量（无真值代理）');
+  lines.push(r.gt ? '# 手部关键点评估（含 GT）' : '# 手部关键点质量（无真值代理）');
   lines.push('');
-  lines.push('> **没有关键点真值 ⇒ 下面是稳定性/精度代理，不是准确率。**');
+  if (r.gt) {
+    lines.push('> PCK/MPJPE 按 `handkp-gt v0` 真值计算；抖动/骨长 CV/尺度 CV 仍是稳定性代理，不是准确率。');
+  } else {
+    lines.push('> **没有关键点真值 ⇒ 下面是稳定性/精度代理，不是准确率。**');
+  }
+  lines.push(`> 独立工具：不并入 \`evaluate.mjs\` 主报告，也不产生动作 TP/FN。`);
   lines.push(`> 输入：\`${r.input}\` · 时间基：${r.timeMode} · 分组：${r.track}`);
   lines.push('');
+  if (r.warnings?.length) {
+    lines.push('## 告警');
+    lines.push('');
+    for (const w of r.warnings) lines.push(`- ⚠ ${w}`);
+    lines.push('');
+  }
   lines.push('## 覆盖');
   lines.push('');
   lines.push('| 帧 | 有手帧 | 有效手帧 | 检出/有效手 | 退化 | 未归属 | 来源 roi/wrist/none |');
@@ -264,7 +309,7 @@ function renderMarkdown(r) {
   lines.push('| 口径 | 段数 | 骨样本 | median | P90 |');
   lines.push('|---|---|---|---|---|');
   lines.push(`| 全骨（含手型变化/透视缩短，**不是纯噪声**） | ${b.allRuns} | ${b.all.n} | ${f4(b.all.median)} | ${f4(b.all.p90)} |`);
-  lines.push(`| 掌骨子集 | ${b.allRuns} | ${b.palm.n} | ${f4(b.palm.median)} | ${f4(b.palm.p90)} |`);
+  lines.push(`| 掌骨子集 | ${b.palmRuns} | ${b.palm.n} | ${f4(b.palm.median)} | ${f4(b.palm.p90)} |`);
   lines.push(`| 静止段（噪声代理） | ${b.staticRuns} | ${b.static.n} | ${f4(b.static.median)} | ${f4(b.static.p90)} |`);
   if (b.static.n) {
     lines.push('');
@@ -304,7 +349,7 @@ function renderMarkdown(r) {
 
 // —— 自测 ——
 
-function selfTest() {
+async function selfTest() {
   let pass = 0;
   let fail = 0;
   const check = (name, cond, detail = '') => {
@@ -434,6 +479,79 @@ function selfTest() {
       !err && !!j && j.jointSamples === 20, err ? err.message : `samples=${j?.jointSamples}`);
   }
 
+  const baseOpts = {
+    input: 'self', time: 'ts', track: 'single', maxGapMs: 300, tolMs: 100, sideAny: false,
+    alpha: [0.05, 0.1, 0.15], staticMove: 0.05, staticScale: 0.05,
+  };
+
+  console.log('\n[self-test 7] 空手 / GT 无匹配必须报错');
+  {
+    const empty = buildReport([{ ts: 0, video_time: 0, hands: [] }], baseOpts, null);
+    check('没有检出任何手 → 明确报错',
+      reportProblems(empty).some((x) => /没有检出任何手/.test(x)), reportProblems(empty).join(' | '));
+
+    const badKp = buildReport([{
+      ts: 0, video_time: 0,
+      hands: [{ handedness: 'Right', side_from: 'roi', kp: [[0, 0]] }],
+    }], baseOpts, null);
+    check('有手但没有可用 kp → 明确报错',
+      reportProblems(badKp).some((x) => /没有可用 kp/.test(x)), reportProblems(badKp).join(' | '));
+
+    const gt = { hands: [{ t: 9, side: 'Right', kp: mkHand() }], skipped: [] };
+    const noMatch = buildReport([mkFrame(0, mkHand())], baseOpts, gt);
+    check('GT 无一匹配 → 明确报错（不是 0 精度）',
+      noMatch.gt.matched === 0
+      && reportProblems(noMatch).some((x) => /没有一只与预测匹配/.test(x)));
+  }
+
+  console.log('\n[self-test 8] 报告标题/口径随是否有 GT 变化');
+  {
+    const gt = { hands: [{ t: 0, side: 'Right', kp: mkHand() }], skipped: [] };
+    const withGt = renderMarkdown(buildReport([mkFrame(0, mkHand())], baseOpts, gt));
+    const noGt = renderMarkdown(buildReport([mkFrame(0, mkHand())], baseOpts, null));
+    check('有 GT：标题写「含 GT」且不再说「没有关键点真值」',
+      /含 GT/.test(withGt) && !/没有关键点真值/.test(withGt));
+    check('无 GT：明确代理不是准确率', /不是准确率/.test(noGt));
+    check('报告写明不并入主报告', /不并入/.test(noGt));
+  }
+
+  console.log('\n[self-test 9] 显式 --time video 非单调告警');
+  {
+    const frames = [0, 100, 200].map((t, i) => ({
+      ts: t, video_time: i === 2 ? 0.05 : i * 0.1,
+      hands: [{ handedness: 'Right', side_from: 'roi', kp: mkHand() }],
+    }));
+    const r = buildReport(frames, { ...baseOpts, time: 'video' }, null);
+    check('video_time 回绕 → 报告带告警',
+      r.warnings.some((w) => /非单调/.test(w)), r.warnings.join(' | '));
+  }
+
+  console.log('\n[self-test 10] frame-io：只有 video_time 的帧不再被静默丢掉');
+  {
+    const dir = await mkdtemp(path.join(tmpdir(), 'handkp-'));
+    const file = path.join(dir, 'v.jsonl');
+    try {
+      await writeFile(file, '{"video_time":0,"hands":[]}\n{"video_time":0.1,"hands":[]}\n', 'utf8');
+      const fr = await loadFrames(file);
+      check('只有 video_time 的 JSONL 帧也能读出', fr.length === 2, String(fr.length));
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+
+  console.log('\n[self-test 11] 多人模式部分帧缺 verdicts → 告警');
+  {
+    const frames = [
+      mkFrame(0, mkHand()),
+      { ts: 100, video_time: 0.1, hands: [{ handedness: 'Right', side_from: 'roi', kp: mkHand() }] },
+    ];
+    frames[0].verdicts = [{ track_uid: 1, hands: [{ handedness: 'Right', side_from: 'roi', kp: mkHand() }] }];
+    const r = buildReport(frames, { ...baseOpts, track: 'multi' }, null);
+    check('有 verdicts 的帧与整帧 hands 的帧混在一起时告警',
+      r.coverage.mixedExport === true && r.warnings.some((w) => /verdicts/.test(w)),
+      r.warnings.join(' | '));
+  }
+
   console.log(`\nself-test：${pass} 通过，${fail} 失败`);
   return fail ? 1 : 0;
 }
@@ -472,8 +590,9 @@ async function main(argv) {
   }
 
   const report = buildReport(frames, opts, gt);
-  if (report.coverage.handsSeen > 0 && report.coverage.handsValid === 0) {
-    console.error('输入里有手但没有可用 kp：hand-bench 记录需补 kp，或改用 raw export JSONL。');
+  const problems = reportProblems(report);
+  if (problems.length) {
+    for (const p of problems) console.error(p);
     return 1;
   }
 

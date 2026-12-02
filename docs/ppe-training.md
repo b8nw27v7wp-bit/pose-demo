@@ -233,7 +233,7 @@ labels 数对上、检出框非空、`no_helmet` 没被当成 helmet 正例。
 - `unknown` 额外带 `reason_code`：`no_positive`（正例不足）/ `config_mismatch`（类别没配）/
   `occluded`（头/腕不可见）。原有可读 `reason` 文案保留，供 UI 显示。
 
-## 10. PPE 事件评估（R13-1 骨架）
+## 10. PPE 事件评估（独立工具）
 
 独立工具 `web/test/ppe-eval.mjs`（不改 `evaluate.mjs`）：
 
@@ -262,10 +262,16 @@ labels 段（与 `docs/eval.md` 同一份文件，段之间按 `action` 区分�
 - 指标：per target × camera 的段级混淆矩阵 + recall/precision（Wilson 95%）、
   unknown 弃权率、告警时延（中位数/均值）、告警事件真/假与误报/小时。
   标签要求 worn/missing 而模型给 unknown 时只记弃权，不计入 FN/FP。
+  **unknown 不报 precision**：弃权不计 FP，分母为空，`TP/(TP+FP)` 恒为 1，报出来会被误读成精确率。
 - `--min-ppe-recall` 检查 **missing 事件 recall**；未达标退出码 2。
-  `--max-ppe-fa-per-hour` 检查误报事件/小时；超出退出码 2。
-- **旧数据不会静默算 0**：没有 `verdicts[]`、`verdicts[]` 没有 `ppe`、或所有帧只有
-  一个 verdict（导出只含主目标）都会明确报错/告警。
+  `--max-ppe-fa-per-hour` 检查误报事件/小时；超出退出码 2。片段时长为 0 时误报率没有分母，
+  门槛按「无法验证」失败，不静默通过。
+- `--dir` 里同一 base 的 `.jsonl` 与 `.frames.json` 只评一次（优先 `.jsonl`），报告会写明
+  跳过了哪个别名；否则同一份 labels 会被评两遍，段数/n 翻倍。
+- **旧数据/空标注不会静默算 0**：没有 `verdicts[]`、`verdicts[]` 没有 `ppe`、labels 里没有
+  `action:"ppe"` 的段、所有 ppe 段因 `target`/`expect` 未知被跳过、或所有帧只有一个 verdict
+  （导出只含主目标）都会明确报错/告警。
+  报告头同时写明边界：不产生动作 TP/FN，不并入 `evaluate.mjs` 主报告。
 
 ## 11. 已知限制
 

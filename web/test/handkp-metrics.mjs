@@ -94,6 +94,8 @@ function collectEntries(frames, { timeMode, trackMode }) {
     sourceHist: { roi: 0, wrist: 0, none: 0 },
     sideHist: { L: 0, R: 0 },
     fallbackMulti: false,
+    framesWithVerdicts: 0,
+    mixedExport: false,
   };
   const MIN_SCALE = 5; // px；远景小手 / 侧对时尺度会退化
 
@@ -119,6 +121,11 @@ function collectEntries(frames, { timeMode, trackMode }) {
   frames.forEach((f, fi) => {
     const t = frameTimeMs(f, timeMode);
     if (hasVerdicts) {
+      if (Array.isArray(f.verdicts) && f.verdicts.length) meta.framesWithVerdicts++;
+      const hasVerdictHands = (f.verdicts || []).some((v) => Array.isArray(v?.hands) && v.hands.length);
+      // 录制中途开/关多人：有 verdicts 的帧走逐 track，其余帧的整帧 hands 若计入会混进
+      // 没有归属的单人手，所以跳过；但要显式告警，不能让人以为都统计了。
+      if (!hasVerdictHands && (f.hands || []).length) meta.mixedExport = true;
       for (const v of f.verdicts || []) {
         for (const h of v.hands || []) add(h, v.track_uid ?? v.track_id ?? 0, t, fi);
       }

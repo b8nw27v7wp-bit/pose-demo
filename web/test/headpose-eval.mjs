@@ -46,19 +46,13 @@ export function normBin(axis, value) {
   return v;
 }
 
-function makeStats() {
+// bins 的 key 因轴不同，所以按轴初始化（之前先按 yaw 建一份再覆盖，是死代码）。
+function statsFor(axis) {
   return {
     n: 0, covered: 0, abstain: 0, correct: 0,
-    bins: Object.fromEntries(AXES.yaw.map(() => [])),
+    bins: Object.fromEntries(AXES[axis].map((b) => [b, { n: 0, covered: 0, correct: 0 }])),
     confusion: {},
   };
-}
-
-// bins 的 key 因轴不同，单独初始化
-function statsFor(axis) {
-  const st = makeStats();
-  st.bins = Object.fromEntries(AXES[axis].map((b) => [b, { n: 0, covered: 0, correct: 0 }]));
-  return st;
 }
 
 function prediction(head, axis, rollTolDeg) {
@@ -123,6 +117,8 @@ function segmentTime(frame, useVideo) {
  * 返回每个轴的分档混淆、覆盖率、弃权率、可选 MAE。
  */
 export function evaluateHead(frames, labelsDoc, { rollTolDeg = 10 } = {}) {
+  // CLI 已校验，函数路径也要挡住负数：负容差会把 0° 全判成 left/right。
+  if (!(rollTolDeg >= 0)) throw new Error('rollTolDeg 必须是非负数');
   const segs = Array.isArray(labelsDoc) ? labelsDoc : (labelsDoc?.segments || []);
   const videoOk = videoTimeMonotonic(frames);
   const stats = { yaw: statsFor('yaw'), pitch: statsFor('pitch'), roll: statsFor('roll') };
@@ -131,6 +127,7 @@ export function evaluateHead(frames, labelsDoc, { rollTolDeg = 10 } = {}) {
   let matchedFrames = 0;
   let coveredAny = 0;
   let seenHead = false;
+  let disabledFrames = 0;
   if (!segs.some((s) => !s?.action || s.action === 'head')) {
     warnings.push('labels 里没有 action:"head" 的段；这个工具不会评估动作段');
   }
@@ -159,8 +156,14 @@ export function evaluateHead(frames, labelsDoc, { rollTolDeg = 10 } = {}) {
       matchedFrames += 1;
       const head = f.signals?.head;
       if (head) seenHead = true;
+      if (head?.disabled) disabledFrames += 1;
       let coveredThisFrame = false;
       for (const axis of ['yaw', 'pitch', 'roll']) {
+        // MAE 只看「有真值 + 本帧有角度」，与这个轴有没有分档期望无关：
+        // 标 yaw:"any" 但给了 yawDeg 时仍要报 MAE，不能静默丢掉。
+        const truth = seg[`${axis}Deg`];
+        const value = valueOf(head, axis);
+        if (Number.isFinite(truth) && Number.isFinite(value)) errors[axis].push(Math.abs(value - truth));
         if (expect[axis] === 'any') continue;
         const st = stats[axis];
         const bin = st.bins[expect[axis]];
@@ -180,9 +183,6 @@ export function evaluateHead(frames, labelsDoc, { rollTolDeg = 10 } = {}) {
           st.correct += 1;
           bin.correct += 1;
         }
-        const truth = seg[`${axis}Deg`];
-        const value = valueOf(head, axis);
-        if (Number.isFinite(truth) && Number.isFinite(value)) errors[axis].push(Math.abs(value - truth));
       }
       if (coveredThisFrame) coveredAny += 1;
     }
@@ -190,6 +190,12 @@ export function evaluateHead(frames, labelsDoc, { rollTolDeg = 10 } = {}) {
 
   if (matchedFrames && !seenHead) {
     warnings.push('所有帧都没有 signals.head：这是旧导出，或导出时 head 未接入；先重新导出再评估');
+  } else if (matchedFrames && disabledFrames === matchedFrames) {
+    warnings.push('所有帧的 signals.head.disabled 都是 true（profile 里头部朝向被关闭）：'
+      + '这些帧全部算弃权，不是精度差');
+  } else if (disabledFrames) {
+    warnings.push(`${disabledFrames}/${matchedFrames} 帧 signals.head.disabled=true（头部朝向被关闭），`
+      + '这些帧全部算弃权');
   }
 
   const summarizeAxis = (axis) => {
@@ -238,6 +244,7 @@ export function evaluateHead(frames, labelsDoc, { rollTolDeg = 10 } = {}) {
 export function headToMarkdown(report) {
   const lines = [];
   lines.push(`# 头部朝向评估 · ${report.name || '(未命名)'}`, '');
+  lines.push('- 边界：只评头部角度分档、弃权与 MAE，不产生动作 TP/FN，也不并入 `evaluate.mjs` 主报告。');
   if (report.camera || report.subject) {
     lines.push(`- 机位：${report.camera || '—'} · 受试：${report.subject || '—'}`);
   }
@@ -337,6 +344,9 @@ function selfTest() {
   const r2 = evaluateHead(frames, labelsMs, { rollTolDeg: 10 });
   check('start/end 毫秒标注可用', r2.frames === 3, String(r2.frames));
   check('未知分档抛错', (() => { try { normBin('yaw', 'sideways'); return false; } catch { return true; } })());
+  check('负 roll 容差抛错', (() => {
+    try { evaluateHead(frames, labels, { rollTolDeg: -1 }); return false; } catch { return true; }
+  })());
   const noHead = evaluateHead(frames.map((f) => ({ video_time: f.video_time, signals: null })), labels, {});
   check('没有 signals.head 时给警告', noHead.warnings.some((w) => w.includes('signals.head')));
 
@@ -353,6 +363,28 @@ function selfTest() {
   check('角度为 null 但方向仍在去抖保持窗内 → 弃权',
     rHeld.axes.yaw.n === 2 && rHeld.axes.yaw.covered === 1 && rHeld.axes.yaw.abstain === 1,
     JSON.stringify({ n: rHeld.axes.yaw.n, covered: rHeld.axes.yaw.covered, abstain: rHeld.axes.yaw.abstain }));
+
+  // 分档写 any 但给了角度真值：MAE 仍要算。以前只在「要评分的轴」里收集误差，
+  // yaw:"any" + yawDeg 会静默丢掉 MAE。
+  const anyLabels = {
+    segments: [{ action: 'head', startSec: 0, endSec: 1, yaw: 'any', pitch: 'front', roll: 'any', yawDeg: 30 }],
+  };
+  const rAny = evaluateHead(frames, anyLabels, { rollTolDeg: 10 });
+  check('yaw:any + yawDeg 仍报 MAE（nErr=4）',
+    rAny.axes.yaw.n === 0 && rAny.axes.yaw.nErr === 4,
+    JSON.stringify({ n: rAny.axes.yaw.n, nErr: rAny.axes.yaw.nErr }));
+
+  // profile 关闭头部朝向时，head 对象仍在、但 disabled=true、角度全 null。
+  // 这不能看起来像「精度差」，要明确说是配置关闭后的弃权。
+  const offFrames = frames.map((f) => ({
+    video_time: f.video_time,
+    signals: { head: { ...f.signals.head, disabled: true, yaw: null, pitch: null, roll: null, yaw_dir: null, pitch_dir: null } },
+  }));
+  const rOff = evaluateHead(offFrames, labels, { rollTolDeg: 10 });
+  check('head.disabled 全帧 → 明确告警',
+    rOff.warnings.some((w) => /disabled/.test(w)), rOff.warnings.join(' | '));
+  check('报告写明不并入主报告', headToMarkdown(r).includes('不并入'));
+
   console.log(`\nself-test：${pass} 通过，${fail} 失败`);
   return fail ? 1 : 0;
 }

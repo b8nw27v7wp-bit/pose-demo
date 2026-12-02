@@ -6,6 +6,17 @@ import { readFile } from 'node:fs/promises';
 /** 去掉 Windows 编辑器常见的 UTF-8 BOM：JSON.parse 看到它会直接抛错。 */
 export const stripBom = (s) => (s && s.charCodeAt(0) === 0xFEFF ? s.slice(1) : s);
 
+/**
+ * 一行/一个对象是不是帧记录。以前只认 `ts`，只有 `video_time` 的帧（手写 fixture、
+ * 个别导出后处理）会被静默丢掉，最终变成「0 帧」而不是报错。
+ */
+const isFrameRecord = (o) => !!o && typeof o === 'object' && (
+  typeof o.ts === 'number'
+  || typeof o.video_time === 'number'
+  || Array.isArray(o.verdicts)
+  || Array.isArray(o.hands)
+);
+
 export async function loadFrames(path) {
   const text = await readFile(path, 'utf8');
   const trimmed = stripBom(text).trim();
@@ -25,7 +36,7 @@ export async function loadFrames(path) {
       if (Array.isArray(obj)) return obj;
       if (Array.isArray(obj.frames)) return obj.frames;
       if (Array.isArray(obj.records)) return obj.records;
-      if (obj && typeof obj.ts === 'number') return [obj];
+      if (isFrameRecord(obj)) return [obj];
     } catch {
       // 首行是 meta 的 JSONL：整份不是合法 JSON → 往下按行解析
     }
@@ -38,7 +49,7 @@ export async function loadFrames(path) {
     try { rec = JSON.parse(s); } catch { continue; }
     if (Array.isArray(rec)) frames.push(...rec);
     else if (rec && Array.isArray(rec.frames)) frames.push(...rec.frames);
-    else if (rec && typeof rec.ts === 'number') frames.push(rec);
+    else if (isFrameRecord(rec)) frames.push(rec);
   }
   return frames;
 }

@@ -280,11 +280,11 @@ MediaPipe 会把「手 + 取样管/瓶子」补成一个完整的人（鼻/肩/�
 ## 验证
 
 ```bash
-npm test                            # 22 槽位 + 66 几何 + 90 头部朝向 + 14 头部角度评估 + 56 人体朝向 + 26 设备框 + 36 operating + 39 油样/放油取样 + 23 蹲下 + 334 逻辑 + 49 动作提示 + 37 准确率 + 338 评估器 + 46 难例 + 21 自动标注 + 27 清单 + 7 信号对比 + 133 多人 + 31 ONNX + 54 PPE + 25 PPE 评估 + 18 手部关键点；合计 1492 项
+npm test                            # 22 槽位 + 66 几何 + 90 头部朝向 + 18 头部角度评估 + 56 人体朝向 + 26 设备框 + 36 operating + 39 油样/放油取样 + 23 蹲下 + 334 逻辑 + 49 动作提示 + 37 准确率 + 338 评估器 + 46 难例 + 21 自动标注 + 27 清单 + 7 信号对比 + 133 多人 + 31 ONNX + 54 PPE + 33 PPE 评估 + 27 手部关键点；合计 1513 项
 node web/test/slot-test.mjs         # 22 项：估计器槽位的同 key 复用、换 key 重建、并发创建先后完成都不覆盖、close 作废在途创建、失败不污染槽位、superseded 标记
 node web/test/geometry-test.mjs     # 66 项：旧矩形规整（含归一化值域 fail-closed）、多边形配置/点内测试/面积/矩形裁剪、多 zone 最大重叠、resolveRegions 优先级与 fail-closed、人框有效性、头部 9 点换算、人物有效性门（细长条/躯干过长/躯干倒置的绘制门/锚点不可见、整块身体落在手框里、缺字段 fail-open）
 node web/test/headpose-test.mjs     # 90 项：头部朝向 yaw/pitch/roll 的 2D 默认与 3D 显式开关（含 yaw_3d/pitch_3d/roll_3d 诊断字段与刚性转头）、受试者左右符号、侧倾、部分头点（缺鼻/单眼）、尺度门/鼻-眼几何门/眼耳一致性门/roll 上限门、缺 visibility（2D/3D 同口径）、耳对回退、2D/3D 阈值分开、方向滞回与去抖、单轴不可用不拼 null、UI 文案
-node web/test/headpose-eval.mjs --self-test  # 14 项：头部角度分档评估、弃权/覆盖率（含角度为 null 但方向仍在去抖保持窗内时算弃权）、roll 容差、MAE/P90、秒/毫秒标注、未知分档报错、无 signals.head 警告
+node web/test/headpose-eval.mjs --self-test  # 18 项：头部角度分档评估、弃权/覆盖率（含角度为 null 但方向仍在去抖保持窗内时算弃权）、roll 容差（含负值报错）、MAE/P90（分档 any 但有角度真值时也算）、秒/毫秒标注、未知分档报错、无 signals.head / head.disabled 警告、边界文案
 node web/test/bodyfacing-test.mjs   # 56 项：人体朝向的 2D 肩顺序/肩宽比/侧对鼻向/缺尺度不猜、3D 肩线 yaw 符号与边界、肩宽越界/鼻深矛盾的置信度惩罚；背身时相机方位角↔身体方位角换算、油样取样「手在身体前方」、背身指向/前平举用 body 口径、旧信号退回相机口径、profile 值域校验
 node web/test/logic-test.mjs        # 334 项：角度/滤波/滞回/计数门控/姿态互斥（蹲下 vs 坐 vs 站立 vs 上半身直立/前倾）/置信冻结/手势分类/手势去抖（累计命中、unknown 跳过、无推帧间隔过期）/可见性门控/抱臂抗转身/手部映射/3D 与 2D 逐侧退回/挥手同侧/骨骼一致性/外推/自适应周期/统计/拿取阶段机（含 releaseMs 闭锁）/注册表 flag 一致/上半身构图/腕部 ROI/手归属/平举物理门/换侧滞回/角度突变剔除/不可靠原因/手-臂对应/手型与左右侧绑定/操作设备掉帧容忍（含引擎漏调用的大间隔）/设备框与 ROI 的 union/fail-closed/多边形 ROI/人框有效性/operating 不成立时不报 zone/头部时序与坏点门
 node web/test/armhint-test.mjs      # 49 项：15 个动作的提示覆盖、手部关闭/未加载/未检出、无 3D/配置关闭、置信不足、多动作提示优先级、准确率文案（提示行与 tooltip）、左右手粒度、无画面时按 profile 标 ROI/检测框不可用（detector-only 还要求物体检测已开且就绪）、人框有效性文案
@@ -301,8 +301,8 @@ node web/test/signal-compare-test.mjs  # 7 项：动作 id/flag 等价、反例�
 node web/test/multi-test.mjs        # 133 项：跟踪 id 稳定/防换 id/超时换 id（含先 prune 再匹配）、每人独立状态机与 gap 重置、流水线上限只淘汰过期项、手部归属（bbox 内/腕部外扩 + 次近人 margin + 整帧左右侧按腕点纠正）、逐 track 手势去抖隔离、ROI 预算与 minScalePx、PPE 标签/几何/unknown 语义/持续门槛、平铺几何、运动/外观/最优分配、物体框坐标（像素/归一化）、导出上限与 meta 接线、face/hand 区域
 node web/test/onnx-test.mjs         # 31 项：YOLOv8 输出解码（[C,N]/[N,C]）、逐类别 NMS、letterbox 逆变换、形状/缺省参数校验、sidecar 类别顺序/inputSize/缺失校验、生成脚本的 --labels 路径/注释解析
 node web/test/ppe-test.mjs          # 54 项：track_uid 稳定与旧数据回退、PPE 计时随 id 变化、requirePositive 窗口护栏（按帧去重）、reason_code（no_positive/config_mismatch/occluded/no_hand）、头部 face 区域、手套 hand 区域（含 fallbackWrist=false）、hands 透传、短 kp_head 兜底
-node web/test/ppe-eval.mjs --self-test  # 25 项：PPE 事件评估骨架（多 track、unknown 暂停/弃权、label.track 中途进场与 uid 绑定、bbox 失配、段级 camera 分组、旧数据明确报错、告警事件按 clip 匹配）
-node web/test/handkp-eval.mjs --self-test  # 18 项：手部 21 点质量评测（刚性/平移/缩放不变性、单关节噪声与形变、侧别/间隔/来源拆分、PCK/MPJPE、退化输入、缺关节不崩）
+node web/test/ppe-eval.mjs --self-test  # 33 项：PPE 事件评估（多 track、unknown 暂停/弃权、label.track 中途进场与 uid 绑定、bbox 失配、段级 camera 分组、旧数据/无 PPE 段/段全部被跳过明确报错、告警事件按 clip 匹配、unknown 不报 precision、时长 0 的误报门槛判失败、--dir 同 base 去重）
+node web/test/handkp-eval.mjs --self-test  # 27 项：手部 21 点质量评测（刚性/平移/缩放不变性、单关节噪声与形变、侧别/间隔/来源拆分、PCK/MPJPE、退化输入、缺关节不崩、空手/GT 无匹配报错、有 GT 时报告口径、--time video 非单调/多人缺 verdicts 告警、只有 video_time 的帧也能读）
 ```
 
 页面级（需要 serve.py 已启动）：
@@ -656,9 +656,11 @@ profile 还可以写 `"model": "lite"` 声明阈值校准所用的姿态模型�
   浏览器 30fps 实播与 5fps 回放的滤波时间基不同，引用以
   `node web/test/evaluate.mjs --input eval-data/incoming/transformer-crouch-seg2.jsonl --timeline` 为准。
   **没有背身蹲姿的人工段级真值**；这条素材里背身帧只有 2 帧。坐 vs 蹲（低凳）的歧义仍存在。
-- 手部关键点质量 **18/18**（自测，**不是准确率**）：刚性/平移/缩放不变性、单关节噪声与形变、
-  侧别/间隔/跨来源拆分、PCK/MPJPE、退化输入、缺关节不崩。仓库里没有手部关键点真值，
-  无真值时代理指标（抖动/骨长 CV/尺度 CV）的实测见 `docs/signals.md`「手部关键点质量」。
+- 手部关键点质量 **27/27**（自测，**不是准确率**）：刚性/平移/缩放不变性、单关节噪声与形变、
+  侧别/间隔/跨来源拆分、PCK/MPJPE、退化输入、缺关节不崩；没有检出任何手、或给了 GT
+  却一只都没匹配时明确报错（不再输出全 0 报告）；有 GT 时报告标题/口径改为「含 GT」。
+  仓库里没有手部关键点真值，无真值时代理指标（抖动/骨长 CV/尺度 CV）的实测见
+  `docs/signals.md`「手部关键点质量」。
 - 准确率单测 **37/37**：评估报告 flag→动作 id 映射、n/95%CI 原样保留、样本不足不报百分比但保留段数/TP/FN/FP、
   没有数据写「未评估」、合成来源标记、档位边界、报告加载的 404/格式错误/网络异常容错、
   参数指纹不一致时标记报告过期
