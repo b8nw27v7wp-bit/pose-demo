@@ -70,22 +70,34 @@ function parseArgs(argv) {
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     const next = () => argv[++i];
+    const val = (name) => {
+      const v = argv[++i];
+      if (v === undefined || v.startsWith('--')) throw new Error(`${name} 需要一个值`);
+      return v;
+    };
     if (a === '--dir') {
-      const d = next();
+      const d = val('--dir');
       out.dir = d;
       out.dirs.push(d);
     }
     else if (a === '--recursive') out.recursive = true;
-    else if (a === '--input') out.input = next();
-    else if (a === '--labels') out.labels = next();
-    else if (a === '--report') out.report = next();
-    else if (a === '--profile') out.profile = next();
-    else if (a === '--out') out.out = next();
-    else if (a === '--compare') out.compare = [next(), next()];
-    else if (a === '--baseline') out.baseline = next();
+    else if (a === '--input') out.input = val('--input');
+    else if (a === '--labels') out.labels = val('--labels');
+    else if (a === '--report') out.report = val('--report');
+    else if (a === '--profile') out.profile = val('--profile');
+    else if (a === '--out') out.out = val('--out');
+    else if (a === '--compare') {
+      const a1 = next();
+      const a2 = next();
+      if (!a1 || !a2 || a1.startsWith('--') || a2.startsWith('--')) {
+        throw new Error('--compare 需要两个 profile 路径');
+      }
+      out.compare = [a1, a2];
+    }
+    else if (a === '--baseline') out.baseline = val('--baseline');
     else if (a === '--allow-model-change') out.allowModelChange = true;
-    else if (a === '--sweep') out.sweep = next();
-    else if (a === '--sweep-actions') out.sweepActions = next().split(',').map((s) => s.trim()).filter(Boolean);
+    else if (a === '--sweep') out.sweep = val('--sweep');
+    else if (a === '--sweep-actions') out.sweepActions = val('--sweep-actions').split(',').map((s) => s.trim()).filter(Boolean);
     else if (a === '--min-recall') out.minRecall = num(next(), '--min-recall');
     else if (a === '--min-precision') out.minPrecision = num(next(), '--min-precision');
     else if (a === '--max-count-err') out.maxCountErr = num(next(), '--max-count-err');
@@ -98,14 +110,18 @@ function parseArgs(argv) {
     else if (a === '--loso') out.loso = true;
     else if (a === '--max-loso-drop') out.maxLosoDrop = num(next(), '--max-loso-drop');
     else if (a === '--margin') out.margin = num(next(), '--margin');
-    else if (a === '--fit-out') out.fitOut = next();
+    else if (a === '--fit-out') out.fitOut = val('--fit-out');
     else if (a === '--resample') out.resample = num(next(), '--resample');
     else if (a === '--fit') out.fit = true;
     else if (a === '--json') out.json = true;
     else if (a === '--quiet') out.quiet = true;
     else if (a === '--timeline') out.timeline = true;
     else if (a === '--autolabel') out.autolabel = true;
-    else if (a === '--every') out.every = Math.max(1, Number(next()) || 1);
+    else if (a === '--every') {
+      const v = Number(next());
+      if (!Number.isInteger(v) || v < 1) throw new Error('--every 必须是正整数');
+      out.every = v;
+    }
     else if (a === '-h' || a === '--help') out.help = true;
     else throw new Error(`未知参数 ${a}`);
   }
@@ -181,9 +197,11 @@ function runEvaluation(loaded, params, { confusion = true } = {}) {
   const confusions = [];
   const arms = [];
   let totalFrames = 0;
+  let evaluatedFrames = 0;
   for (const item of loaded) {
     totalFrames += item.frames.length;
     if (!item.labels) continue;
+    evaluatedFrames += item.frames.length;
     const timeline = replay(item.frames, params);
     clips.push(evaluateClip(item.frames, item.labels, timeline, { params }));
     if (confusion) {
@@ -195,7 +213,7 @@ function runEvaluation(loaded, params, { confusion = true } = {}) {
     clipFrames.push(item.frames);
   }
   return {
-    clips, timelines, clipLabels, clipFrames, totalFrames,
+    clips, timelines, clipLabels, clipFrames, totalFrames, evaluatedFrames,
     confusion: confusion ? { postures: mergeConfusions(confusions), arms: mergeArms(arms) } : null,
     temporal: temporalStats(clips),
     gestures: gestureSummaryIfAny(clips),
@@ -204,6 +222,18 @@ function runEvaluation(loaded, params, { confusion = true } = {}) {
     handsOnly: handsOnlySummary(clips),
     conditions: conditionSummary(clips),
   };
+}
+
+/**
+ * 整段素材 0 检出：既可能是模型全漏，也可能是导出为空/数据对不上模型输入。
+ * 关键点层分不出这两种情况，但报告必须说清楚「track 无法校验」，否则
+ * label.track 写错会安静地变成一片 FN。返回可直接并入 scanWarnings 的文案。
+ */
+function zeroDetectionWarnings(clips) {
+  return clips
+    .filter((c) => c.detectedFrames === 0)
+    .map((c) => `素材「${c.clip || '(未命名)'}」：${c.frames} 帧全部 0 检出，`
+      + '所有标注段按 FN / 弃权计；`track` 标注无法校验（需先确认模型是否跑起来、导出是否完整）');
 }
 
 function modelInfo(loaded, profile) {
@@ -357,6 +387,8 @@ async function runSingle(args, loaded, profile) {
       + '空素材 + 门槛不能当作达标）');
   }
   const { models, warning } = modelInfo(loaded, profile);
+  const scanWarnings = loaded.warnings || [];
+  scanWarnings.push(...zeroDetectionWarnings(run.clips));
   if (warning && !args.quiet) console.error(`⚠ ${warning}`);
   const objInfo = objectsInfo(loaded);
   if (objInfo.warning && !args.quiet) console.error(`⚠ ${objInfo.warning}`);
@@ -418,9 +450,12 @@ async function runSingle(args, loaded, profile) {
     paramsHash: profile.hash,
     models,
     modelWarning: warning,
+    scanWarnings,
     objects: objInfo.models,
     objectWarning: objInfo.warning || baselineObjectWarning,
     totalFrames: run.totalFrames,
+    // 只有带 labels 的素材进了 clips/summary；帧数分母必须与段数同口径。
+    evaluatedFrames: run.evaluatedFrames,
     clips: run.clips,
     summary,
     confusion: run.confusion,
@@ -507,6 +542,8 @@ async function runCompare(args, loaded, a, b) {
       conditions: runB.conditions,
     },
     totalFrames: runA.totalFrames,
+    evaluatedFrames: runA.evaluatedFrames,
+    scanWarnings: [...(loaded.warnings || []), ...zeroDetectionWarnings(runA.clips)],
     clipCount: runA.clips.length,
     deltas: compareSummaries(summaryA, summaryB),
     changes: compareSegments(runA.clips, runB.clips),

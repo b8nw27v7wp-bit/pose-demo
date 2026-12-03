@@ -293,6 +293,7 @@ FN 是「没人/没设备」还是「手没够到」。
 | fail-closed | `nearEquipment.equipmentFallbackRoi`：默认 `null` 跟随 `operating`；显式 `true` 时不受 `operating` 的 fail-closed 影响，显式 `false` 时只认检测框 | 没有框且开关为 false → 不判，ROI 完全不参与 |
 | 两肩可见 | ≥ `nearEquipment.minShoulderVis`(0.4) | 挡掉只检出手臂/设备的特写 |
 | 人体框竖直 | `requireUprightBox=true` 时 h ≥ 0.9·w | 挡横向特写；关掉会提高召回、也增加特写误报 |
+| 竖直门放宽 | `uprightBoxRelaxed=true` 时改用与 `upper_body` 相同的判据：宽框只要 `uprightness > signals.upperBody.wideMinUpright` 仍算人 | 伏在设备上作业的人框常比高还宽（refuel 37–39s）；默认 false 保持旧行为。放宽后仍由重叠/肩可见度/有效性门挡特写 |
 | 人框有效性（可选） | `nearEquipment.validity.enabled=true` 时：面积/高度比例、出画比例、肩/躯干可见度 | 默认**关闭**，逐位保持旧行为；挡过小/满屏/大半出画的特写。`person.bbox` 由全部 33 点取极值，`minInFrame` 默认只取 0.5 |
 | 保持 | ≥ `actions.holds.nearEquipment`(1000ms) | 上下文事件，不是单帧 |
 

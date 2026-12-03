@@ -1695,6 +1695,18 @@ console.log('\n[30] 在设备旁');
   check('横向框 → false（几何门）', horizontal.arm.near_equipment === false,
     `overlap=${horizontal.arm.near_equipment_overlap?.toFixed(3)}`);
 
+  // 伏在设备上作业时人框常比高还宽，但躯干明确朝上。uprightBoxRelaxed 用与 upper_body
+  // 相同的放宽判据放行；躯干水平（卧姿）的宽框仍要挡住，不能把特写一起放进来。
+  const roiAll = { x: 0, y: 0, w: 1, h: 1 };
+  const wideSig = (kp, cfg = {}) => new SignalEngine({
+    signals: { arm: { operating: { roi: roiAll }, nearEquipment: cfg } },
+  }).update({ ...person(kp), bbox: [0, 100, 240, 220], frame_w: 500, frame_h: 500 }, 1000);
+  check('宽框 + 躯干直立：默认严格门挡住', wideSig(standKp).arm.near_equipment === false);
+  check('宽框 + 躯干直立：uprightBoxRelaxed 放行',
+    wideSig(standKp, { uprightBoxRelaxed: true }).arm.near_equipment === true);
+  check('宽框 + 躯干水平：放宽后仍挡住',
+    wideSig(lieKp, { uprightBoxRelaxed: true }).arm.near_equipment === false);
+
   const noRoi = new SignalEngine().update(nearPerson([50, 150, 150, 250]), 1000);
   check('无 ROI → false', noRoi.arm.near_equipment === false);
 

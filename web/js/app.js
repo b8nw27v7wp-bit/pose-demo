@@ -2392,6 +2392,9 @@ function objectMetaSnapshot(oi = objectInfo()) {
     // 类别顺序错了比模型错了更难查：把顺序本身也指纹化（evaluate 的 baseline 校验会用）
     labelsHash: Array.isArray(objectCfg.labels) && objectCfg.labels.length
       ? paramsHash({ labels: objectCfg.labels }) : null,
+    // 同时写出类别本身：hash 会随指纹算法/构建版本变化，只有 hash 时无法判断两份导出
+    // 到底是「类别不同」还是「同一套类别的旧 hash」。报告据此决定要不要报警。
+    labels: Array.isArray(objectCfg.labels) ? [...objectCfg.labels] : null,
     manifestOk: oi?.manifest?.ok ?? null,
   };
 }

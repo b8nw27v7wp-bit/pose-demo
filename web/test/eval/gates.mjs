@@ -63,10 +63,17 @@ export function evaluateGates(summary, opts = {}) {
     // recall / 弃权率都是 null，门槛会静默通过。判定依据必须是「有手势段」，
     // 不能只看 rows.length——这正是文档承诺的「缺数据要报出来」。
     const gestureSegments = Number(gestureRows?.segments) || 0;
-    if (!rows.length || !gestureSegments) {
+    if (!gestureSegments) {
       violations.push({
         action: GESTURE, metric: 'gestureRecall', kind: 'missing',
         threshold: minGestureRecall, message: '门槛需要带手势标注的素材',
+      });
+    } else if (!rows.length) {
+      // 标了 gesture 段却没有可计算的行：shape/hand 写法错，或导出没有 hands 字段。
+      violations.push({
+        action: GESTURE, metric: 'gestureRecall', kind: 'missing',
+        threshold: minGestureRecall,
+        message: '有手势段但没有可计算的手势指标（检查 shape/hand 写法，或导出是否带 hands）',
       });
     }
     for (const row of rows) {
@@ -115,11 +122,20 @@ export function evaluateGates(summary, opts = {}) {
   // 「只有手」这条路径实际没给出信息）。
   const handsOnlyGate = Number.isFinite(minHandsOnlyDecided);
   if (handsOnlyGate) {
-    if (!handsOnly || !handsOnly.hands) {
+    const hasFrames = Number(handsOnly?.frames) > 0;
+    const hasHands = Number(handsOnly?.hands) > 0;
+    if (!handsOnly || (!hasFrames && !hasHands)) {
       violations.push({
         action: '(hands_only)', metric: 'handsOnlyDecided', kind: 'missing',
         threshold: minHandsOnlyDecided,
         message: '门槛需要带 hands_only 帧的导出（perception.handsOnly 打开）',
+      });
+    } else if (!hasHands) {
+      // 帧在、手部模型一只都没检出：不是「没采数据」，要指向模型/素材。
+      violations.push({
+        action: '(hands_only)', metric: 'handsOnlyDecided', kind: 'missing',
+        threshold: minHandsOnlyDecided,
+        message: 'hands_only 帧里没有检出任何手（检查手部模型是否开启、画面里是否真有手）',
       });
     } else if (handsOnly.decidedRate !== null && handsOnly.decidedRate < minHandsOnlyDecided) {
       violations.push({
@@ -141,16 +157,23 @@ export function evaluateGates(summary, opts = {}) {
       byAction.set(b.action, list);
     }
     let matched = 0;
+    let compared = 0;
+    const matchedKeys = new Set();
     for (const row of summary || []) {
       let b = base.get(rowKey(row));
       if (!b) {
         const cands = byAction.get(row.action) || [];
-        if (cands.length === 1) b = cands[0];
+        // 旧单人报告没有 track 时可按动作回退；但 side 是后加的维度，
+        // 拿旧的聚合行去比逐侧行（或反过来）是苹果比橘子。逐侧行必须显式重跑基线。
+        const unsided = cands.filter((c) => !c.side);
+        if (!row.side && unsided.length === 1) b = unsided[0];
       }
       if (!b) continue;
       matched += 1;
+      matchedKeys.add(rowKey(b));
       for (const metric of ['recall', 'precision']) {
         if (row[metric] === null || row[metric] === undefined || b[metric] === null || b[metric] === undefined) continue;
+        compared += 1;
         const floor = +(b[metric] - maxDrop).toFixed(3);
         if (row[metric] < floor) {
           violations.push({
@@ -161,6 +184,19 @@ export function evaluateGates(summary, opts = {}) {
           });
         }
       }
+    }
+    // baseline 有、当前报告整条消失的动作也是回归：以前只遍历当前行，
+    // 某个动作不再产出/不再标注时会静默从比较里消失，门槛照常通过。
+    for (const [key, b] of base) {
+      if (matchedKeys.has(key)) continue;
+      violations.push({
+        action: b.action,
+        ...(b.track != null ? { track: b.track } : {}),
+        ...(b.side ? { side: b.side } : {}),
+        metric: 'baseline_missing', kind: 'baseline_missing',
+        value: '缺失', threshold: '存在',
+        message: 'baseline 里有这个动作，当前报告没有对应行（整条消失）',
+      });
     }
     // 一条都没匹配上不能当「全部达标」：多半是报告格式或字段变了，静默跳过是最坏的绿灯。
     // 空 baseline（summary 为 [] 或全是无效行）同样是假绿：没有可比较的数据就谈不上"没下降"。
@@ -173,6 +209,14 @@ export function evaluateGates(summary, opts = {}) {
       violations.push({
         action: '(baseline)', metric: 'matched', value: `0/${base.size}`, threshold: '≥1',
         kind: 'baseline_unmatched',
+      });
+    } else if (compared === 0) {
+      // 行对上了，但两边都没有可比较的 recall/precision（例如全是 null）。
+      // 这仍然是“没有可比数据”，不能让 CI 当没下降通过。
+      violations.push({
+        action: '(baseline)', metric: 'matched', value: `${matched}/${base.size} 行无可比指标`,
+        threshold: '≥1', kind: 'baseline_no_metrics',
+        message: 'baseline 行存在，但没有可比较的 recall/precision',
       });
     }
   }

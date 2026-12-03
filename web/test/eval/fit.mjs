@@ -1,11 +1,14 @@
 // fit.mjs — 阈值分位拟合、profile 转换、帧率重采样。
 // 从 evaluate.mjs 拆出（PLAN §19.9）；行为不变。
-import { REP_IDS } from '../../js/actions.js';
+import { REP_IDS, POSTURE_IDS } from '../../js/actions.js';
 import { videoTimeMonotonic } from '../frame-io.mjs';
 import { resolveRange } from './replay.mjs';
 import {
-  timelineContext, parseSegment, segmentTrack, AUX_SEGMENT_ACTIONS, GESTURE,
+  timelineContext, parseSegment, segmentTrack, AUX_SEGMENT_ACTIONS, GESTURE, FLAG_IDS,
 } from './metrics.mjs';
+
+/** 可以拿来做分位拟合的动作集合：姿态 / 手臂 flag / 计数。 */
+const FIT_ACTION_IDS = new Set([...POSTURE_IDS, ...FLAG_IDS, ...REP_IDS]);
 
 // —— B 阶段：阈值分位拟合 -----------------------------------------------
 
@@ -70,6 +73,10 @@ export function fitThresholds(labelsByClip, timelines, framesByClip) {
       if (parsed.action === GESTURE) continue;
       // head / ppe 段属于独立评估器；不跳过会把同一批帧混进 head/… 桶，污染分位表。
       if (AUX_SEGMENT_ACTIONS.has(parsed.action)) continue;
+      // 只拟合真实动作。`abstain`（以及 none/noArm、未知动作名）是评估口径，不是动作：
+      // `abstain` 的 expect=true 会漏过上面的反例过滤，生成 `abstain/…` 分位桶，
+      // 把「看不清的帧」的信号分布当成某个动作的 P5/P95 去定阈值。
+      if (!FIT_ACTION_IDS.has(parsed.action)) continue;
       let range;
       try { range = resolveRange(seg, frames); } catch { continue; }
       const picked = segmentTrack(seg, range, frames, tctx, timeline);

@@ -125,6 +125,13 @@ console.log('\n[4] 校验');
   const seg = segmentFor(looped, 'clap');
   check('video_time 回绕 → 退回 ts 毫秒', seg.start === 0 && seg.end === 66 && seg.startSec === undefined,
     JSON.stringify(seg));
+  // 只比首末两帧会漏掉「中间绕过一圈、末帧又追回来」的窗口（3s 窗口跨过循环接缝时常见）：
+  // 首末 2.80 → 2.85 在递增，但中间已经回绕到 0.10，秒数会把两段不同画面标成一段。
+  const midWrap = [frameAt(0, 2.8), frameAt(33, 2.9), frameAt(66, 0.1), frameAt(99, 2.85)];
+  const midSeg = segmentFor(midWrap, 'clap');
+  check('窗口内（非首末）回绕 → 也退回 ts 毫秒',
+    midSeg.start === 0 && midSeg.end === 99 && midSeg.startSec === undefined,
+    JSON.stringify(midSeg));
 }
 
 // —— 5. 反例导出：action 原样写进 segment 与 meta ——

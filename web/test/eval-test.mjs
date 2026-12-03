@@ -20,7 +20,7 @@ import {
 import { DEFAULT_PARAMS, mergeParams, profileParams, profileName, paramsHash, validateParams } from '../js/params.js';
 import { SignalEngine } from '../js/signals.js';
 import { ActionEngine } from '../js/actions.js';
-import { videoTimeMonotonic, loadFrames as loadFramesIo } from './frame-io.mjs';
+import { videoTimeMonotonic, loadFrames as loadFramesIo, parseFramesText } from './frame-io.mjs';
 import { ARM_ACTIONS, REP_ACTIONS, POSTURE_IDS } from '../js/actions.js';
 import { writeFile, readFile, mkdtemp, mkdir, rm } from 'node:fs/promises';
 import os from 'node:os';
@@ -311,9 +311,12 @@ console.log('\n[8] 回归（审查修复）');
     && pilot.signals.arm.operating.equipmentLabels[0] === 'panel');
   check('pilot-panel operating 失败即不判',
     pilot.signals.arm.operating.equipmentFallbackRoi === false);
-  check('pilot-panel operating 保持窗 1500/600',
-    pilot.actions.holds.operating === 1500
+  check('pilot-panel operating 保持窗 1000/600',
+    pilot.actions.holds.operating === 1000
     && pilot.actions.holds.operatingMaxGap === 600);
+  check('pilot-panel nearEquipment 用放宽的竖直门',
+    pilot.signals.arm.nearEquipment.uprightBoxRelaxed === true
+    && pilot.signals.arm.nearEquipment.requireUprightBox === true);
 
   // 头部阈值写错要在加载时报错，而不是让 head 三轴静默恒 null / 方向逐帧翻转
   //（与 validateDrainParams 同一口径）。
@@ -425,6 +428,29 @@ console.log('\n[9] 输入格式');
       '--quiet', '--report', path.join(dir, 'report2.md'),
     ]);
     check('--quiet 时 stdout 为空', quietOut.trim() === '', JSON.stringify(quietOut));
+
+    // 两套读取器必须对「什么算一帧」给出同一答案（PLAN §19.15）。以前 input.mjs 只认
+    // ts/persons，frame-io 还认 video_time/verdicts/hands；同一份 JSONL 在 evaluate 与
+    // headpose/ppe/handkp 下会读出不同的帧集。这里用一份混排文件做对账。
+    const mixed = path.join(dir, 'mixed.jsonl');
+    await writeFile(mixed, [
+      JSON.stringify({ schema: 'frame.jsonl v0', frame_count: 5 }),
+      JSON.stringify([{ ts: 0, persons: [] }, { ts: 100, persons: [] }]),
+      JSON.stringify({ frames: [{ ts: 200, persons: [] }] }),
+      JSON.stringify({ ts: 300, video_time: 0.3, persons: [] }),
+      // 只有 video_time 的帧（手写 fixture / 后处理导出）：两边都要认
+      JSON.stringify({ video_time: 0.4 }),
+      '',
+    ].join('\n'), 'utf8');
+    const textParsed = parseFramesText(await readFile(mixed, 'utf8'), mixed);
+    const evalFrames = await loadFrames(mixed);
+    const ioFrames = await loadFramesIo(mixed);
+    check('输入读取口径合并：JSONL 行内数组 / {frames} / 裸 video_time 帧都认',
+      textParsed.frames.length === 5 && evalFrames.length === 5 && ioFrames.length === 5,
+      JSON.stringify({ text: textParsed.frames.length, eval: evalFrames.length, io: ioFrames.length }));
+    check('输入读取口径合并：meta 行仍不进帧',
+      textParsed.meta?.frame_count === 5 && evalFrames.meta?.frame_count === 5
+        && textParsed.frames.every((f) => f.frame_count === undefined));
   } finally {
     await rm(dir, { recursive: true, force: true }).catch(() => {});
   }
@@ -462,13 +488,20 @@ console.log('\n[10] pairsFromDir');
     check('没有同名 labels 也保留（由评估器报缺）', pairs.find((p) => p.frames.endsWith('c.jsonl'))?.labels === null);
     check('总对数正确', names.length === 3, names.join(','));
 
-    const rec = await pairsFromDir(dir, { recursive: true });
+    const recWarnings = [];
+    const rec = await pairsFromDir(dir, { recursive: true, warnings: recWarnings });
     const recNames = rec.map((p) => path.basename(p.frames)).sort();
     check('递归识别子目录 labels + 同名帧', recNames.includes('e.jsonl')
       && rec.find((p) => p.frames.endsWith('e.jsonl'))?.labels
         === path.join(dir, 'nested', 'e.labels.json'), recNames.join(','));
     check('递归模式只返回有 labels 的配对', !recNames.includes('c.jsonl'), recNames.join(','));
     check('只有 labels 没有帧的文件被跳过', recNames.length === 3, recNames.join(','));
+    check('孤儿 labels 写入扫描告警', recWarnings.some((w) => /没有同名帧文件/.test(w)),
+      JSON.stringify(recWarnings));
+    const scanMd = toMarkdown({
+      mode: 'single', clips: [], summary: [], totalFrames: 0, scanWarnings: ['跳过没有同名帧文件的 labels：x'],
+    });
+    check('报告头渲染扫描告警', scanMd.includes('⚠ 跳过没有同名帧文件的 labels：x'), scanMd.slice(0, 120));
   } finally {
     await rm(dir, { recursive: true, force: true }).catch(() => {});
   }
@@ -486,10 +519,13 @@ console.log('\n[10b] 重复帧别名');
       ['mixed.jsonl', '{"ts":0}\n'],
       ['MIXED.labels.json', '{"segments":[]}'],
     ]) await writeFile(path.join(dir, name), body);
-    const pairs = await pairsFromDir(dir);
+    const dupWarnings = [];
+    const pairs = await pairsFromDir(dir, { warnings: dupWarnings });
     const dups = pairs.filter((p) => path.basename(p.frames).startsWith('dup.'));
     check('a.jsonl 与 a.frames.json 只配对一次', dups.length === 1 && dups[0].labels != null,
       JSON.stringify(pairs.map((p) => path.basename(p.frames))));
+    check('重复帧别名写入扫描告警', dupWarnings.some((w) => /多个帧文件/.test(w)),
+      JSON.stringify(dupWarnings));
     check('优先当前 JSONL 格式', dups[0].frames.endsWith('dup.jsonl'), dups[0].frames);
     const mixed = pairs.find((p) => p.frames.endsWith('mixed.jsonl'));
     // Windows 文件系统不区分大小写：MIXED.labels.json 必须配上 mixed.jsonl；
@@ -674,13 +710,23 @@ console.log('\n[13] 失败区间');
     JSON.stringify(mixed.segments.map((s) => ({ type: s.type, action: s.action, pass: s.pass }))));
 
   // 分位拟合同样不能把辅助段算进去：head/…、ppe/… 桶会污染阈值表。
+  // abstain 是评估口径（expect=true 但不是动作），以前会漏过反例过滤生成 abstain/… 桶，
+  // 把「看不清的帧」的信号分布当成动作的 P5/P95。
   const auxFit = fitThresholds(
-    [{ segments: [{ action: 'head', start: 0, end: 1000 }, { action: 'stand', start: 0, end: 1000 }] }],
+    [{
+      segments: [
+        { action: 'head', start: 0, end: 1000 },
+        { action: 'ppe', start: 0, end: 1000, target: 'helmet', expect: 'worn' },
+        { action: 'abstain', start: 0, end: 1000 },
+        { action: 'stand', start: 0, end: 1000 },
+      ],
+    }],
     [tl], [recs],
   );
-  check('辅助段不进入分位桶',
-    !Object.keys(auxFit).some((k) => /^(head|ppe)\//.test(k)) && Object.keys(auxFit).some((k) => k.startsWith('stand/')),
-    Object.keys(auxFit).filter((k) => /^(head|ppe)\//.test(k)).join(',') || 'ok');
+  check('辅助段与 abstain 不进入分位桶',
+    !Object.keys(auxFit).some((k) => /^(head|ppe|abstain)\//.test(k))
+      && Object.keys(auxFit).some((k) => k.startsWith('stand/')),
+    Object.keys(auxFit).filter((k) => /^(head|ppe|abstain)\//.test(k)).join(',') || 'ok');
 }
 
 // —— 14. 自动标注草稿 ——
@@ -922,12 +968,63 @@ console.log('\n[19] 混淆矩阵');
   }, recs);
   check('重叠标注记为冲突', clash.ambiguous > 0, `ambiguous=${clash.ambiguous}`);
 
+  // 多人：不同 track 在同一帧有不同姿态是正常数据，不是标注冲突；
+  // 每条 track 用自己的预测行计一次，不能按帧下标合并成 AMBIGUOUS。
+  const mkTrackRows = (posture) => [0, 1].map((i) => ({
+    ts: i * 100, empty: false,
+    act: { postureId: posture, flags: {}, reps: {} }, sig: {},
+  }));
+  const multiPrimary = mkTrackRows('stand');
+  const multiTracks = new Map([[1, mkTrackRows('stand')], [2, mkTrackRows('sit')]]);
+  Object.defineProperty(multiPrimary, 'tracks', { value: multiTracks });
+  Object.defineProperty(multiPrimary, 'primaryTrack', { value: [1, 1] });
+  Object.defineProperty(multiPrimary, 'uidToTrack', { value: new Map() });
+  const multiFrames = [{ ts: 0 }, { ts: 100 }];
+  const multiConf = postureConfusion(multiPrimary, {
+    segments: [
+      { action: 'stand', track: 1, start: 0, end: 100 },
+      { action: 'sit', track: 2, start: 0, end: 100 },
+    ],
+  }, multiFrames);
+  check('多人不同 track 的同帧姿态不算标注冲突',
+    multiConf.frames === 4 && multiConf.ambiguous === 0
+      && multiConf.matrix[multiConf.labels.indexOf('stand')][multiConf.labels.indexOf('stand')] === 2
+      && multiConf.matrix[multiConf.labels.indexOf('sit')][multiConf.labels.indexOf('sit')] === 2,
+    JSON.stringify({ frames: multiConf.frames, ambiguous: multiConf.ambiguous, matrix: multiConf.matrix }));
+  const badTrackConf = postureConfusion(multiPrimary, {
+    segments: [{ action: 'stand', track: 9, start: 0, end: 100 }],
+  }, multiFrames);
+  check('混淆矩阵遇到不存在的 track 跳过，不拿主目标顶替',
+    badTrackConf.frames === 0 && badTrackConf.ambiguous === 0,
+    JSON.stringify({ frames: badTrackConf.frames, ambiguous: badTrackConf.ambiguous }));
+
   const raisedRecs = [];
   for (let i = 0; i < 30; i++) raisedRecs.push(frame(i * 100, RAISED));
   const arms = armCooccurrence(replay(raisedRecs));
   const ai = arms.labels.indexOf('armRaised');
   check('手臂共现对角线有计数', arms.matrix[ai][ai] > 0, `n=${arms.matrix[ai][ai]}`);
   check('共现矩阵与标签等长', arms.matrix.length === arms.labels.length);
+  // 上下文事件不是手臂动作：nearEquipment 默认不进「手臂共现」，否则列名暗示一个
+  // 不存在的手臂状态（与 none/noArm 反例、清单覆盖度同一口径，见 PLAN §19.15）。
+  check('共现矩阵默认排除上下文事件 nearEquipment',
+    !arms.labels.includes('nearEquipment') && arms.excludedContext?.includes('nearEquipment'),
+    JSON.stringify(arms.labels));
+  const armsCtx = armCooccurrence(replay(raisedRecs), { includeContext: true });
+  check('includeContext=true 恢复上下文列',
+    armsCtx.labels.includes('nearEquipment') && armsCtx.matrix.length === arms.labels.length + 1,
+    `${armsCtx.labels.length}`);
+  check('多人混淆矩阵标记人帧口径', multiConf.multi === true, `multi=${multiConf.multi}`);
+  const armsReport = toMarkdown({
+    mode: 'single', clips: [], summary: [], totalFrames: 0,
+    confusion: { postures: null, arms },
+  });
+  check('共现报告写明排除上下文列',
+    armsReport.includes('上下文事件 nearEquipment 不计入'), armsReport.slice(-200));
+  const multiConfMd = toMarkdown({
+    mode: 'single', clips: [], summary: [], totalFrames: 0,
+    confusion: { postures: { ...multiConf, multi: true }, arms: null },
+  });
+  check('多人混淆矩阵报告写「人帧」', multiConfMd.includes('人帧'), multiConfMd.slice(-200));
 }
 
 // —— 20. 分组统计与门槛 ——
@@ -1158,6 +1255,42 @@ console.log('\n[23] 时延与抖动');
   const mins = clip.duration_s / 60;
   check('抖动按分钟折算', standFlicker?.perMinute === +(standFlicker.runs / mins).toFixed(2),
     `flicker=${JSON.stringify(standFlicker)}`);
+  check('单人素材不带人·分钟字段（旧口径不变）',
+    t.personMinutes === undefined && t.multiTrack === undefined, JSON.stringify(Object.keys(t)));
+  // 多人素材：翻转次数按 track 相加，分母必须换成「人·分钟」，否则 2 人素材的
+  // 抖动率天然是单人的 2 倍（只是人多了，不是更不稳）。
+  const tMulti = temporalStats([{
+    duration_s: 60, person_s: 120, activity: { stand: 3 }, segments: [],
+  }]);
+  check('多人抖动以人·分钟为分母',
+    tMulti.personMinutes === 2
+      && tMulti.flicker.find((r) => r.action === 'stand')?.perMinute === 1.5,
+    JSON.stringify({ pm: tMulti.personMinutes, f: tMulti.flicker }));
+
+  // 整段 0 检出：track 标注无从校验，但不能把「没检测到人」静默当成模型判错。
+  const emptyRecs = Array.from({ length: 10 }, (_, i) => ({
+    ts: i * 100, person_count: 0, persons: [], signals: null, actions: null,
+  }));
+  const emptyTl = replay(emptyRecs);
+  const emptyClip = evaluateClip(emptyRecs, {
+    name: 'empty', segments: [{ action: 'stand', start: 0, end: 900, track: 0 }],
+  }, emptyTl);
+  check('整段 0 检出：detectedFrames=0', emptyClip.detectedFrames === 0,
+    `detected=${emptyClip.detectedFrames}`);
+  check('整段 0 检出：显式标 track 也无法校验',
+    emptyClip.segments[0].trackUnverified === true,
+    JSON.stringify(emptyClip.segments[0]));
+  const emptyMd = toMarkdown({
+    mode: 'single', clips: [emptyClip], summary: [], totalFrames: 10, evaluatedFrames: 10,
+  });
+  check('0 检出写进逐段明细', emptyMd.includes('整段 0 检出'), emptyMd.slice(-300));
+  // 报告头的段数/帧数必须同口径：未评估的无 labels 帧要单独说明，不能混进「共 N 帧」。
+  const hdrMd = toMarkdown({
+    mode: 'single', clips: [], summary: [], totalFrames: 100, evaluatedFrames: 60,
+  });
+  check('报告头区分已评估帧与无 labels 帧',
+    hdrMd.includes('0 段标注，共 60 帧') && hdrMd.includes('另有 40 帧没有 labels'),
+    hdrMd.split('\n').find((l) => l.includes('素材')) || '');
 
   const { recs: sqRecs } = clapClip();
   const sqClip = evaluateClip(sqRecs, { segments: [] }, replay(sqRecs));
@@ -1553,6 +1686,17 @@ console.log('\n[28] R4 拟合工具');
   check('空拟合报告把具体原因写进报告',
     emptyFitMd.includes('没有可自动转换的阈值：测试原因'),
     emptyFitMd.slice(-200));
+  const sourceFitMd = toMarkdown({
+    clips: [], summary: [], totalFrames: 0,
+    fitProfile: {
+      params: { 'actions.posture.stand.kneeGt': 150 },
+      sources: [{ key: 'stand/knee', n: 20, p5: 160, p95: 175 }],
+      warnings: [],
+    },
+  });
+  check('拟合报告渲染来源分位桶',
+    sourceFitMd.includes('来源分位桶') && sourceFitMd.includes('stand/knee'),
+    sourceFitMd.slice(-300));
 
   const bad = fitToParams({
     'clap_baseline/hands_close': { n: 20, p5: 0.9, p95: 0.3 },
@@ -1733,6 +1877,26 @@ console.log('\n[29] 多人评估口径');
   const tl = replay(mf);
   check('多人 replay 带逐 track 时间线', tl.tracks instanceof Map && tl.tracks.size === 2
     && tl.tracks.get(0).length === mf.length, `tracks=${tl.tracks && tl.tracks.size}`);
+
+  // --timeline / --autolabel 也必须逐 track：扁平主目标会在换人时把两条时间线拼在一起。
+  const multiTimeline = toTimeline(mf, tl, 1);
+  check('多人 --timeline 逐 track 出表',
+    multiTimeline.includes('## track 0') && multiTimeline.includes('## track 1'),
+    multiTimeline.slice(0, 160));
+  const multiDraft = autoLabelClip(mf, tl, { name: 'multi-draft' });
+  check('多人 --autolabel 草稿逐 track 带 track 字段',
+    multiDraft.segments.length > 0
+      && multiDraft.segments.every((s) => s.track === 0 || s.track === 1)
+      && new Set(multiDraft.segments.map((s) => s.track)).size === 2,
+    JSON.stringify(multiDraft.segments.slice(0, 4)));
+  const uidMf = mf.map((f) => ({
+    ...f, persons: f.persons.map((p, i) => ({ ...p, track_uid: 100 + i })),
+  }));
+  const uidDraft = autoLabelClip(uidMf, replay(uidMf), { name: 'uid-draft' });
+  check('多人 --autolabel 优先写 track_uid',
+    uidDraft.segments.length > 0
+      && uidDraft.segments.every((s) => s.track === 100 || s.track === 101),
+    JSON.stringify(uidDraft.segments.slice(0, 4)));
   const lastA = tl.tracks.get(0)[tl.tracks.get(0).length - 1];
   const lastB = tl.tracks.get(1)[tl.tracks.get(1).length - 1];
   check('A 判出挥手、B 没有', lastA.act.flags.waving === true && lastB.act.flags.waving === false,
@@ -1956,6 +2120,36 @@ console.log('\n[29] 多人评估口径');
 
   const two = objectsInfo([loaded[0], { meta: { objects: { backend: 'onnx', model: 'other.onnx', inputSize: 640, modelHash: h('b') } } }]);
   check('两套物体模型 → 警告', two.models.length === 2 && /不能跨模型合并/.test(two.warning || ''), two.warning || '');
+
+  // 试点导出里同一套 ["panel","valve","gauge"] 出现两个 labelsHash（旧指纹算法）：
+  // 有类别数组时按数组判同，不能仅凭 hash 断言「跨模型」。
+  const legacySame = objectsInfo([
+    { meta: { labels: ['panel', 'valve', 'gauge'], objects: { backend: 'onnx', model: 'm.onnx', inputSize: 320, modelHash: h('a'), labelsHash: 'old1' } } },
+    { meta: { labels: ['panel', 'valve', 'gauge'], objects: { backend: 'onnx', model: 'm.onnx', inputSize: 320, modelHash: h('a'), labelsHash: 'old2' } } },
+  ]);
+  check('同一套类别 + 不同 labelsHash → 不误报跨模型',
+    legacySame.models.length === 1 && !legacySame.warning,
+    JSON.stringify(legacySame.models));
+  const legacyDiff = objectsInfo([
+    { meta: { labels: ['panel', 'valve', 'gauge'], objects: { backend: 'onnx', model: 'm.onnx', inputSize: 320, modelHash: h('a'), labelsHash: 'x' } } },
+    { meta: { labels: ['panel', 'valve'], objects: { backend: 'onnx', model: 'm.onnx', inputSize: 320, modelHash: h('a'), labelsHash: 'y' } } },
+  ]);
+  check('类别数组不同 → 仍报跨模型', legacyDiff.models.length === 2 && /不能跨模型合并/.test(legacyDiff.warning || ''), legacyDiff.warning || '');
+  const newLabels = objectsInfo([
+    { meta: { objects: { backend: 'onnx', model: 'm.onnx', inputSize: 320, modelHash: h('a'), labelsHash: 'a', labels: ['panel', 'valve'] } } },
+    { meta: { labels: ['panel', 'valve'], objects: { backend: 'onnx', model: 'm.onnx', inputSize: 320, modelHash: h('a'), labelsHash: 'b' } } },
+  ]);
+  check('新旧导出的类别写法等价', newLabels.models.length === 1, JSON.stringify(newLabels.models));
+  // 试点那批导出的类别写在 params.perception.objects.labels 里（不是 meta 顶层）。
+  const fromParams = objectsInfo([
+    { meta: { params: { perception: { objects: { labels: ['panel', 'valve', 'gauge'] } } }, objects: { backend: 'onnx', model: 'm.onnx', inputSize: 320, modelHash: h('a'), labelsHash: 'p1' } } },
+    { meta: { params: { perception: { objects: { labels: ['panel', 'valve', 'gauge'] } } }, objects: { backend: 'onnx', model: 'm.onnx', inputSize: 320, modelHash: h('a'), labelsHash: 'p2' } } },
+  ]);
+  check('旧导出 params 里的类别也能判同',
+    fromParams.models.length === 1 && !fromParams.warning, JSON.stringify(fromParams.models));
+  check('报告头优先写类别名',
+    /labels:panel\/valve\/gauge/.test(formatObject(legacySame.models[0])),
+    formatObject(legacySame.models[0]));
   check('相同 modelHash → 不阻断 baseline', objectModelChange([h('a')], { objects: [{ modelHash: h('a') }] }) === null);
   const change = objectModelChange([h('b')], { objects: [{ modelHash: h('a') }] });
   check('不同 modelHash → 拒绝并提示 --allow-model-change', !!change && /--allow-model-change/.test(change.message),
@@ -2209,6 +2403,9 @@ console.log('\n[32] 输入矩阵与标注错误');
     let badErr = null;
     try { await loadFrames(bad); } catch (e) { badErr = e; }
     check('截断的 JSONL 明确报错（不当 0 样本）', !!badErr, badErr?.message || '未抛错');
+    check('主评估器的坏 JSONL 报文件与行号',
+      /bad\.jsonl/.test(badErr?.message || '') && /第 2 行/.test(badErr?.message || ''),
+      badErr?.message || '未抛错');
 
     const empty = path.join(dir, 'empty.jsonl');
     await writeFile(empty, '', 'utf8');
@@ -2229,6 +2426,19 @@ console.log('\n[32] 输入矩阵与标注错误');
       check(`起点晚于终点报错：${JSON.stringify(seg)}`, /起点晚于终点/.test(err?.message || ''),
         err?.message || '未抛错');
     }
+
+    // 越界不是「接近范围」：以前帧号/秒数会被夹到最后帧，正例记 FN、反例自动通过。
+    for (const seg of [
+      { action: 'stand', startFrame: 3, endFrame: 4 },
+      { action: 'stand', startFrame: -1, endFrame: 1 },
+      { action: 'stand', startSec: 1.0, endSec: 2.0 },
+      { action: 'stand', start: -100, end: -50 },
+    ]) {
+      let err = null;
+      try { evaluateClip(frames, { segments: [seg] }, tl); } catch (e) { err = e; }
+      check(`越界时间标注报错：${JSON.stringify(seg)}`,
+        /帧号越界|落在素材之外/.test(err?.message || ''), err?.message || '未抛错');
+    }
   } finally {
     await rm(dir, { recursive: true, force: true }).catch(() => {});
   }
@@ -2244,6 +2454,37 @@ console.log('\n[33] 空数据 / 空基线 / 手势门槛');
     && gEmpty.violations.some((v) => v.kind === 'baseline_empty'),
     JSON.stringify(gEmpty.violations));
 
+  const gNoMetrics = evaluateGates(
+    [{ action: 'stand', recall: 0.5, precision: 0.5 }],
+    { baseline: { summary: [{ action: 'stand' }] } },
+  );
+  check('baseline 行存在但指标全空 → 不绿灯',
+    gNoMetrics.passed === false
+      && gNoMetrics.violations.some((v) => v.kind === 'baseline_no_metrics'),
+    JSON.stringify(gNoMetrics.violations));
+
+  const gMissing = evaluateGates(
+    [{ action: 'stand', recall: 1, precision: 1 }],
+    { baseline: { summary: [
+      { action: 'stand', recall: 1, precision: 1 },
+      { action: 'sit', recall: 1, precision: 1 },
+    ] } },
+  );
+  check('baseline 里整条消失的动作判失败',
+    gMissing.passed === false
+      && gMissing.violations.some((v) => v.kind === 'baseline_missing' && v.action === 'sit'),
+    JSON.stringify(gMissing.violations));
+
+  // side 是后加的维度：旧聚合 baseline 不能拿来比逐侧行（反之亦然）。
+  const gSideFallback = evaluateGates(
+    [{ action: 'armRaised', side: 'L', recall: 0.8, precision: 1 }],
+    { baseline: { summary: [{ action: 'armRaised', recall: 0.9, precision: 1 }] } },
+  );
+  check('逐侧行不回退旧聚合 baseline',
+    gSideFallback.passed === false
+      && gSideFallback.violations.some((v) => v.kind === 'baseline_unmatched'),
+    JSON.stringify(gSideFallback.violations));
+
   const fakeGesture = {
     shapes: [{ shape: 'fist', recall: null, precision: 0.5, abstainRate: null }],
     segments: 0,
@@ -2252,6 +2493,24 @@ console.log('\n[33] 空数据 / 空基线 / 手势门槛');
   check('只有 none 段手势误报、没有手势段 → 门槛报缺少数据', gNoPos.passed === false
     && gNoPos.violations.some((v) => v.kind === 'missing'),
     JSON.stringify(gNoPos.violations));
+  const gGestureNoRows = evaluateGates([], {
+    gestureRows: { shapes: [], segments: 1 }, minGestureRecall: 0.8,
+  });
+  check('有手势段但没有可计算指标 → 文案指向 shape/hands',
+    gGestureNoRows.violations.some((v) => /没有可计算的手势指标/.test(v.message || '')),
+    JSON.stringify(gGestureNoRows.violations));
+  const gHandsNoFrames = evaluateGates([], {
+    handsOnly: { frames: 0, hands: 0 }, minHandsOnlyDecided: 0.5,
+  });
+  check('没有 hands_only 帧 → 文案说需要采集/打开开关',
+    gHandsNoFrames.violations.some((v) => /需要带 hands_only 帧/.test(v.message || '')),
+    JSON.stringify(gHandsNoFrames.violations));
+  const gHandsNoHands = evaluateGates([], {
+    handsOnly: { frames: 5, hands: 0 }, minHandsOnlyDecided: 0.5,
+  });
+  check('有 hands_only 帧但 0 只手 → 文案指向模型/素材',
+    gHandsNoHands.violations.some((v) => /没有检出任何手/.test(v.message || '')),
+    JSON.stringify(gHandsNoHands.violations));
   const gPos = evaluateGates([], {
     gestureRows: { shapes: [{ shape: 'fist', recall: 0.9, precision: 1, abstainRate: 0.1 }], segments: 2 },
     minGestureRecall: 0.8,
@@ -2344,6 +2603,13 @@ console.log('\n[34] CLI 参数组合与退出码');
       [['--dir', dir, '--max-drop', '-1'], /必须在 0~1 之间/],
       [['--dir', dir, '--resample', '0'], /正数/],
       [['--dir', dir, '--min-recall', 'abc'], /需要数值/],
+      [['--dir', dir, '--profile'], /--profile 需要一个值/],
+      [['--dir', dir, '--report'], /--report 需要一个值/],
+      [['--dir', dir, '--baseline'], /--baseline 需要一个值/],
+      [['--dir', dir, '--sweep'], /--sweep 需要一个值/],
+      [['--dir', dir, '--fit-out'], /--fit-out 需要一个值/],
+      [['--input', frames, '--timeline', '--every', '1.5'], /--every 必须是正整数/],
+      [['--input', frames, '--timeline', '--every', '0'], /--every 必须是正整数/],
     ];
     for (const [argv, re] of cases) {
       const r = run(...argv);
@@ -2484,7 +2750,7 @@ console.log('\n[37] 快照回归');
     gestures: gestureSummary([clip]),
     temporal: temporalStats([clip]),
   };
-  const SNAPSHOT = `{"summary":[{"action":"armRaised","tp":1,"fn":0,"fp":0,"nRecall":1,"nPrecision":1,"recall":1,"recallCI":[0.207,1],"precision":1,"precisionCI":[0.207,1],"countErr":null},{"action":"stand","tp":1,"fn":0,"fp":1,"nRecall":1,"nPrecision":2,"recall":1,"recallCI":[0.207,1],"precision":0.5,"precisionCI":[0.095,0.905],"countErr":null}],"postures":[[10,0,0,0,0,0,0],[0,0,0,0,0,0,0],[0,0,0,0,0,0,0],[0,0,0,0,0,0,0],[0,0,0,0,0,0,0],[0,0,0,0,0,0,0],[0,0,0,0,0,0,0]],"arms":[[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],[0,15,0,0,10,0,10,0,0,10,10,0,0,0,0,0],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],[0,10,0,0,17,0,17,0,0,16,16,0,0,0,0,0],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],[0,10,0,0,17,0,17,0,0,16,16,0,0,0,0,0],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],[0,10,0,0,16,0,16,0,0,16,16,0,0,0,0,0],[0,10,0,0,16,0,16,0,0,16,16,0,0,0,0,0],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]],"gestures":{"shapes":[{"shape":"fist","decidedPos":20,"hits":20,"fp":0,"unknown":0,"edge":0,"unattributed":0,"noHand":0,"recall":1,"precision":1,"abstain":0,"abstainRate":0},{"shape":"open","decidedPos":0,"hits":0,"fp":0,"unknown":0,"edge":0,"unattributed":0,"noHand":0,"recall":null,"precision":null,"abstain":0,"abstainRate":0}],"attribution":{"hands":20,"attributed":20,"unattributed":0,"multiPersonFrames":0,"noPersonFrames":0,"handsOnlyHands":0,"rate":1},"segments":2},"temporal":{"minutes":0.098,"flicker":[{"action":"armRaised","runs":1,"perMinute":10.17},{"action":"bothHandsUp","runs":1,"perMinute":10.17},{"action":"carrying","runs":1,"perMinute":10.17},{"action":"handAtHead","runs":1,"perMinute":10.17},{"action":"oilSample","runs":1,"perMinute":10.17},{"action":"stand","runs":1,"perMinute":10.17}],"latency":[{"action":"armRaised","n":1,"medianMs":0,"p95Ms":0,"maxMs":0},{"action":"stand","n":1,"medianMs":400,"p95Ms":400,"maxMs":400}]}}`;
+  const SNAPSHOT = `{"summary":[{"action":"armRaised","tp":1,"fn":0,"fp":0,"nRecall":1,"nPrecision":1,"recall":1,"recallCI":[0.207,1],"precision":1,"precisionCI":[0.207,1],"countErr":null},{"action":"stand","tp":1,"fn":0,"fp":1,"nRecall":1,"nPrecision":2,"recall":1,"recallCI":[0.207,1],"precision":0.5,"precisionCI":[0.095,0.905],"countErr":null}],"postures":[[10,0,0,0,0,0,0],[0,0,0,0,0,0,0],[0,0,0,0,0,0,0],[0,0,0,0,0,0,0],[0,0,0,0,0,0,0],[0,0,0,0,0,0,0],[0,0,0,0,0,0,0]],"arms":[[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],[0,15,0,0,10,0,10,0,10,10,0,0,0,0,0],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],[0,10,0,0,17,0,17,0,16,16,0,0,0,0,0],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],[0,10,0,0,17,0,17,0,16,16,0,0,0,0,0],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],[0,10,0,0,16,0,16,0,16,16,0,0,0,0,0],[0,10,0,0,16,0,16,0,16,16,0,0,0,0,0],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]],"gestures":{"shapes":[{"shape":"fist","decidedPos":20,"hits":20,"fp":0,"unknown":0,"edge":0,"unattributed":0,"noHand":0,"recall":1,"precision":1,"abstain":0,"abstainRate":0},{"shape":"open","decidedPos":0,"hits":0,"fp":0,"unknown":0,"edge":0,"unattributed":0,"noHand":0,"recall":null,"precision":null,"abstain":0,"abstainRate":0}],"attribution":{"hands":20,"attributed":20,"unattributed":0,"multiPersonFrames":0,"noPersonFrames":0,"handsOnlyHands":0,"rate":1},"segments":2},"temporal":{"minutes":0.098,"flicker":[{"action":"armRaised","runs":1,"perMinute":10.17},{"action":"bothHandsUp","runs":1,"perMinute":10.17},{"action":"carrying","runs":1,"perMinute":10.17},{"action":"handAtHead","runs":1,"perMinute":10.17},{"action":"oilSample","runs":1,"perMinute":10.17},{"action":"stand","runs":1,"perMinute":10.17}],"latency":[{"action":"armRaised","n":1,"medianMs":0,"p95Ms":0,"maxMs":0},{"action":"stand","n":1,"medianMs":400,"p95Ms":400,"maxMs":400}]}}`;
   const actual = JSON.stringify(snap);
   check('整份结果与快照一致（summary/混淆/共现/手势/时延）', actual === SNAPSHOT,
     actual === SNAPSHOT ? '' : `实际：${actual.slice(0, 300)}…`);
@@ -2501,6 +2767,10 @@ console.log('\n[33] 场景 / 弃权 / hands-only / 条件分桶');
   check('场景标签归一化：空格/连字符 → 下划线、小写',
     normalizeScene([' Upper-Body ', 'lost kp']).join(',') === 'upper_body,lost_kp',
     JSON.stringify(normalizeScene([' Upper-Body ', 'lost kp'])));
+  check('场景标签归一化：一个 tag 里的多个分隔符都替换',
+    normalizeScene(['upper body occluded', 'lost-kp and back']).join(',')
+      === 'upper_body_occluded,lost_kp_and_back',
+    JSON.stringify(normalizeScene(['upper body occluded', 'lost-kp and back'])));
   check('段级场景 = 素材级 ∪ 段级（去重保序）',
     mergeSceneLabels(['back'], ['occluded', 'back']).join(',') === 'back,occluded',
     JSON.stringify(mergeSceneLabels(['back'], ['occluded', 'back'])));
@@ -2514,6 +2784,19 @@ console.log('\n[33] 场景 / 弃权 / hands-only / 条件分桶');
     sceneEv.scene.join(',') === 'back,occluded'
     && sceneEv.segments[0].scene.join(',') === 'back,occluded,upper_body',
     JSON.stringify(sceneEv.segments[0].scene));
+
+  // head / ppe 辅助段会被主评估器跳过；scene 不能按原始 segments 下标回取，
+  // 否则辅助段之后的每一段都拿到前一/错误段的 scene（分组数字会整片错位）。
+  const auxSceneEv = evaluateClip(sceneRecs, {
+    segments: [
+      { action: 'head', start: 0, end: 100, yaw: 'front' },
+      { action: 'stand', start: 1500, end: 5500, scene: ['back'] },
+    ],
+  }, replay(sceneRecs));
+  check('辅助段混排后 scene 不错位',
+    auxSceneEv.segments.length === 1 && auxSceneEv.segments[0].action === 'stand'
+      && auxSceneEv.segments[0].scene.join(',') === 'back',
+    JSON.stringify(auxSceneEv.segments.map((s) => ({ action: s.action, scene: s.scene }))));
 
   const multiScene = summarizeByScene([{
     segments: [
@@ -2569,6 +2852,43 @@ console.log('\n[33] 场景 / 弃权 / hands-only / 条件分桶');
     aSummary.segments === 1 && aSummary.failed === 1
     && aSummary.wrongPosture.stand === 1 && aSummary.wrongFrameRate === 1,
     JSON.stringify(aSummary));
+
+  // 计数增量也是硬判：段失败时 wrongFrames 不能还是 0，报告要能指出是哪个计数动作。
+  const repTline = [
+    { ts: 0, empty: true, act: null, sig: null },
+    { ts: 100, empty: false, act: { postureId: null, flags: {}, reps: { grasp: 1 } },
+      sig: { uprightness: 0.5, knee_pick: 160 } },
+  ];
+  const repClip = evaluateClip([{ ts: 0 }, { ts: 100 }], {
+    name: 'rep', segments: [{ action: 'abstain', start: 0, end: 100 }],
+  }, repTline);
+  const repSummary = abstainSummary([repClip]);
+  check('abstain 因计数失败：wrongFrames 与 wrongReps 都有证据',
+    repClip.segments[0].pass === false
+      && repClip.segments[0].asserted.wrongFrames === 1
+      && repSummary.wrongReps.grasp === 1,
+    JSON.stringify({ asserted: repClip.segments[0].asserted, summary: repSummary }));
+
+  const minReport = (clips, extra = {}) => ({
+    mode: 'single', clips, summary: summarize(clips),
+    totalFrames: clips.reduce((n, c) => n + c.frames, 0),
+    gates: null, temporal: null, gestures: null, scenes: null, abstain: null,
+    handsOnly: null, conditions: null, confusion: null, groups: null,
+    sweep: null, fitProfile: null, loso: null, resample: null, fit: null,
+    ...extra,
+  });
+  const repMd = toMarkdown(minReport([repClip], { abstain: repSummary }));
+  check('abstain 计数失败在报告里有来源',
+    repMd.includes('应弃权，实测硬判：grasp×1') && repMd.includes('误断言计数：grasp×1'),
+    repMd.slice(repMd.indexOf('逐段明细')));
+
+  // unknown 段不一定是动作名写错：side 写在不支持的动作上要显示真正的 error。
+  const sideClip = evaluateClip([{ ts: 0 }, { ts: 100 }], {
+    name: 'side', segments: [{ action: 'sit', side: 'L', start: 0, end: 100 }],
+  }, replay([{ ts: 0 }, { ts: 100 }]));
+  const sideMd = toMarkdown(minReport([sideClip]));
+  check('逐段明细显示 side/track 的真实错误',
+    sideMd.includes('动作 sit 没有逐侧输出'), sideMd.slice(sideMd.indexOf('逐段明细')));
 
   const gateAbstainMissing = evaluateGates([], { minAbstainPass: 0.9 });
   check('abstain 门槛无 abstain 数据 → missing，不假绿',
@@ -2668,6 +2988,19 @@ console.log('\n[33] 场景 / 弃权 / hands-only / 条件分桶');
   check('条件桶：宽框（高/宽 < minAspect）→ bbox:wide',
     conditionTags(wideTl, [1500, 5500], {}).includes('bbox:wide'),
     JSON.stringify(conditionTags(wideTl, [1500, 5500], {})));
+  // 阈值必须来自 profile 参数，而不是写死 0.9：方框默认不宽、minAspect 调到 1.5 才算宽。
+  const squareRecs = standRecs().map((f) => ({
+    ...f, persons: [{ ...f.persons[0], bbox: [0, 0, 100, 100] }],
+  }));
+  const squareTl = replay(squareRecs);
+  check('条件桶：minAspect 来自参数（默认 0.9 不宽、1.5 为宽）',
+    !conditionTags(squareTl, [1500, 5500], {}).includes('bbox:wide')
+      && conditionTags(squareTl, [1500, 5500], { signals: { upperBody: { minAspect: 1.5 } } })
+        .includes('bbox:wide'),
+    JSON.stringify([
+      conditionTags(squareTl, [1500, 5500], {}),
+      conditionTags(squareTl, [1500, 5500], { signals: { upperBody: { minAspect: 1.5 } } }),
+    ]));
 
   const condSummary = conditionSummary([backEv]);
   check('按条件汇总：命中的条件各一行',

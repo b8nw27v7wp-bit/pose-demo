@@ -148,6 +148,23 @@ console.log('\n[2] coverageReport');
     aux.unknownActions.length === 0 && aux.rows[0].pos === 1,
     JSON.stringify({ unknown: aux.unknownActions, row: aux.rows[0] }));
 
+  // gesture/abstain 是评估口径，retired 动作仍可能出现在历史 labels：
+  // 都不能报成「未知动作」；真正的拼错才报。
+  await writeFile(path.join(dir, 'f.labels.json'), JSON.stringify({
+    segments: [
+      { action: 'gesture', hand: 'L', shape: 'fist', start: 0, end: 1000 },
+      { action: 'abstain', start: 0, end: 1000 },
+      { action: 'waving', start: 0, end: 1000 },
+      { action: 'stand', start: 0, end: 1000 },
+    ],
+  }));
+  const knownExtras = await coverageReport({
+    clips: [{ clip: 'a.frames.json', labels: 'f.labels.json', camera: 'front', subject: 'A', model: 'full' }],
+  }, dir, { actions: ['stand'] });
+  check('gesture / abstain / retired 不报未知动作',
+    knownExtras.unknownActions.length === 0 && knownExtras.rows[0].pos === 1,
+    JSON.stringify({ unknown: knownExtras.unknownActions, row: knownExtras.rows[0] }));
+
   // 上下文动作（nearEquipment）不是「做了什么」：none / noArm 反例不追究它，
   // 与 evaluate.mjs 的 culprits(includeContext=false) 同口径。
   const ctxRows = await coverageReport(manifest, dir, {
@@ -239,6 +256,20 @@ console.log('\n[3b] CLI 退出码');
     const missRun = run('--manifest', path.join(d, 'nope.json'));
     check('清单不存在 → 退出码 1', missRun.code === 1 && /读不到或解析不了/.test(missRun.err || ''),
       `code=${missRun.code}`);
+
+    // 未知动作名是 labels 内容错误，不能只在报告里列一行、仍然 exit 0。
+    await writeFile(path.join(d, 'u.labels.json'), JSON.stringify({
+      segments: [{ action: 'moonwalk', start: 0, end: 500 }],
+    }));
+    const uPath = path.join(d, 'unknown.json');
+    await writeFile(uPath, JSON.stringify({
+      version: 1,
+      clips: [{ clip: 'a.frames.json', labels: 'u.labels.json', camera: 'front', subject: 'A', lighting: 'front', model: 'full', fps: 30 }],
+    }));
+    const uRun = run('--manifest', uPath, '--actions', 'stand',
+      '--min-pos', '0', '--min-neg', '0', '--min-subjects', '0', '--min-cameras', '0');
+    check('未知动作 → 退出码 1', uRun.code === 1 && /moonwalk/.test(uRun.out || ''),
+      `code=${uRun.code} out=${(uRun.out || '').split('\n')[0]}`);
   } finally {
     await rm(d, { recursive: true, force: true }).catch(() => {});
   }
@@ -251,6 +282,22 @@ console.log('\n[3] buildManifestSkeleton');
   check('扫到两份帧文件', skeleton.clips.length === 2, `n=${skeleton.clips.length}`);
   check('自动配对同名 labels', skeleton.clips.every((c) => c.labels && c.labels.endsWith('.labels.json')));
   check('元数据留空待填', skeleton.clips.every((c) => c.camera === null && c.fps === null));
+
+  // 同一素材的 a.jsonl 与 a.frames.json 是两种导出：都列进清单会让覆盖度把同一份
+  // labels 数两遍。骨架必须按 base 去重并记录被忽略的别名（与 eval/input.mjs 同口径）。
+  const aliasDir = await mkdtemp(path.join(os.tmpdir(), 'pose-manifest-alias-'));
+  try {
+    await writeFile(path.join(aliasDir, 'x.jsonl'), '{"ts":0}\n');
+    await writeFile(path.join(aliasDir, 'x.frames.json'), '{"frames":[]}');
+    await writeFile(path.join(aliasDir, 'x.labels.json'), JSON.stringify(labels));
+    const alias = await buildManifestSkeleton(aliasDir);
+    check('同 base 帧别名只列一条', alias.clips.length === 1 && alias.clips[0].clip === 'x.jsonl',
+      JSON.stringify(alias.clips.map((c) => c.clip)));
+    check('被忽略的别名有记录', (alias.skipped || []).some((s) => /x\.frames\.json/.test(s)),
+      JSON.stringify(alias.skipped));
+  } finally {
+    await rm(aliasDir, { recursive: true, force: true });
+  }
 }
 
 await rm(dir, { recursive: true, force: true });

@@ -88,9 +88,18 @@ export function segmentFor(windowFrames, action) {
   if (!windowFrames.length) return null;
   const first = windowFrames[0];
   const last = windowFrames[windowFrames.length - 1];
-  const hasVideo = windowFrames.every((f) => Number.isFinite(f.video_time));
-  // 视频循环时 video_time 会回绕（endSec < startSec），这种窗口不能用秒数标，退回 ts。
-  if (hasVideo && last.video_time >= first.video_time) {
+  // 视频循环时 video_time 会回绕，窗口不能用秒数标，退回 ts。
+  // 必须检查**整个窗口**是否单调：只比首末两帧会漏掉「中间绕过一圈、末帧又追回来」的窗口
+  // （3s 窗口跨越循环接缝时很常见），startSec/endSec 会把两段不同的画面标成一段。
+  // 与 web/test/frame-io.mjs 的 videoTimeMonotonic 同口径（那边是 Node 专用，不能直接 import）。
+  let monotonic = true;
+  let prevTime = null;
+  for (const f of windowFrames) {
+    if (!Number.isFinite(f && f.video_time)) { monotonic = false; break; }
+    if (prevTime !== null && f.video_time < prevTime) { monotonic = false; break; }
+    prevTime = f.video_time;
+  }
+  if (monotonic) {
     return {
       action,
       startSec: Math.round(first.video_time * 1000) / 1000,

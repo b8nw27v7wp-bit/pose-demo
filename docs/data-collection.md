@@ -208,6 +208,7 @@ node web/test/evaluate.mjs --input eval-data/squat-side-A-01.frames.jsonl --time
 # 4. 生成/更新清单，填 camera/subject/lighting/model/fps
 node web/test/manifest-check.mjs --init --dir eval-data
 #    已有 manifest.json 时手工追加条目
+#    同一素材的 .jsonl 与 .frames.json 只列一条（优先 .jsonl），被忽略的别名会打在 stderr
 
 # 5. 检查采集是否达标（退出码 0 达标 / 2 覆盖不足 / 1 清单有错）
 node web/test/manifest-check.mjs --manifest eval-data/manifest.json

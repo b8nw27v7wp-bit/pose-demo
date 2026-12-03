@@ -10,40 +10,56 @@ export const stripBom = (s) => (s && s.charCodeAt(0) === 0xFEFF ? s.slice(1) : s
  * 一行/一个对象是不是帧记录。以前只认 `ts`，只有 `video_time` 的帧（手写 fixture、
  * 个别导出后处理）会被静默丢掉，最终变成「0 帧」而不是报错。
  */
-const isFrameRecord = (o) => !!o && typeof o === 'object' && (
+export const isFrameRecord = (o) => !!o && typeof o === 'object' && (
   typeof o.ts === 'number'
   || typeof o.video_time === 'number'
   || Array.isArray(o.verdicts)
   || Array.isArray(o.hands)
+  // 主评估器一直认 persons（旧导出的帧一定有），合并口径时不能把它丢掉。
+  // meta 行没有 persons，不会因此被当成帧。
+  || Array.isArray(o.persons)
 );
 
-export async function loadFrames(path) {
-  const text = await readFile(path, 'utf8');
+/**
+ * 解析一份帧文件文本。**主评估器（eval/input.mjs）也走这里**，两套读取器不许再各写一份：
+ * 之前 input.mjs 只认 `ts`/`persons`、frame-io 认 `ts`/`video_time`/`verdicts`/`hands`，
+ * 同一份 JSONL 在 evaluate 与 headpose/ppe/handkp 下能读出不同的帧集。
+ *
+ * 返回 { frames, meta, kind }：
+ *   kind='container' → meta 是整个容器（{frames:[...], model, fps…}）；
+ *   kind='jsonl'     → meta 是首条 meta 行；
+ *   kind='meta'      → 整份只有一个 meta 对象（0 帧，调用方可据此报「空导出」）；
+ *   kind='array' / 'record' → 没有 meta。
+ * 空文件、坏行都直接抛错并带文件名/行号：静默 0 帧会让指标凭空归零。
+ */
+export function parseFramesText(text, file = '') {
   const trimmed = stripBom(text).trim();
   // 空文件不能当 0 帧返回：调用方（autolabel / headpose / ppe / signal-compare）
   // 会把它读成「这份素材没有帧」，指标凭空变 0 或报告全绿，却没人知道文件是空的。
-  if (!trimmed) throw new Error(`${path}: 空文件`);
+  if (!trimmed) throw new Error(`${file}: 空文件`);
 
   // 整份文件先按 JSON 试一次。裸数组可能是格式化成多行的（`[\n {...},\n ...\n]`），
   // 只按行解析会一行都认不出来，静默返回空数组（signal-compare/autolabel 就白跑了）。
   if (trimmed.startsWith('[')) {
     try {
       const arr = JSON.parse(trimmed);
-      if (Array.isArray(arr)) return arr;
+      if (Array.isArray(arr)) return { frames: arr, meta: null, kind: 'array' };
     } catch { /* 不是整份数组：继续按 JSONL 处理 */ }
   }
   if (trimmed.startsWith('{')) {
     try {
       const obj = JSON.parse(trimmed);
-      if (Array.isArray(obj)) return obj;
-      if (Array.isArray(obj.frames)) return obj.frames;
-      if (Array.isArray(obj.records)) return obj.records;
-      if (isFrameRecord(obj)) return [obj];
+      if (Array.isArray(obj)) return { frames: obj, meta: null, kind: 'array' };
+      if (Array.isArray(obj.frames)) return { frames: obj.frames, meta: obj, kind: 'container' };
+      if (Array.isArray(obj.records)) return { frames: obj.records, meta: obj, kind: 'container' };
+      if (isFrameRecord(obj)) return { frames: [obj], meta: null, kind: 'record' };
+      return { frames: [], meta: obj, kind: 'meta' };
     } catch {
       // 首行是 meta 的 JSONL：整份不是合法 JSON → 往下按行解析
     }
   }
   const frames = [];
+  let meta = null;
   const lines = trimmed.split(/\r?\n/);
   for (let i = 0; i < lines.length; i++) {
     const s = lines[i].trim();
@@ -52,13 +68,20 @@ export async function loadFrames(path) {
     try { rec = JSON.parse(s); } catch (e) {
       // 静默跳过坏行等于把截断/损坏的导出当成功：后面的行要么更少、要么错位，
       // 指标却照常出。明确报出行号，让坏文件变成可修的错误。
-      throw new Error(`${path}: 第 ${i + 1} 行不是合法 JSON（${e.message}）`);
+      throw new Error(`${file}: 第 ${i + 1} 行不是合法 JSON（${e.message}）`);
     }
     if (Array.isArray(rec)) frames.push(...rec);
     else if (rec && Array.isArray(rec.frames)) frames.push(...rec.frames);
+    else if (rec && Array.isArray(rec.records)) frames.push(...rec.records);
     else if (isFrameRecord(rec)) frames.push(rec);
+    else if (!meta && rec && typeof rec === 'object'
+      && (rec.schema !== undefined || rec.frame_count !== undefined)) meta = rec;
   }
-  return frames;
+  return { frames, meta, kind: 'jsonl' };
+}
+
+export async function loadFrames(path) {
+  return parseFramesText(await readFile(path, 'utf8'), path).frames;
 }
 
 export async function loadLabels(path) {

@@ -35,6 +35,18 @@ const CONTEXT_ACTIONS = new Set(ARM_ACTIONS.filter((a) => a.context).map((a) => 
 export const REP_ACTIONS = REP_REGISTRY.map((r) => r.id);
 export const ACTIONS = [...POSTURES, ...ARM_LABEL_ACTIONS, ...REP_ACTIONS];
 
+// labels 里合法但不参与覆盖度统计的写法：head/ppe 归独立评估器，
+// gesture/abstain 是评估口径而不是「要采多少个正例」的动作。
+// retired 动作（wave/crossed/hips/clap）仍可能出现在历史 labels 中，算已知、不报未知。
+const IGNORED_LABEL_ACTIONS = new Set([...AUX_LABEL_ACTIONS, 'gesture', 'abstain']);
+const KNOWN_LABEL_ACTIONS = new Set([
+  ...ACTIONS,
+  ...ARM_ACTIONS.map((a) => a.flag),
+  ...ARM_ACTIONS.map((a) => a.id),
+  ...REP_REGISTRY.map((r) => r.id),
+  'none', 'noArm', 'gesture', 'abstain',
+]);
+
 export const DEFAULT_THRESHOLDS = {
   minPos: 40, minNeg: 20, minSubjects: 2, minCameras: 2,
 };
@@ -171,13 +183,17 @@ export async function coverageReport(manifest, baseDir, opts = {}) {
       }
       const negated = raw.startsWith('!');
       const rawAction = negated ? raw.slice(1) : raw;
-      // head / ppe 段归 headpose-eval / ppe-eval；共用 labels 时不能报成「未知动作」。
-      if (AUX_LABEL_ACTIONS.includes(rawAction)) continue;
+      // head/ppe 归独立评估器；gesture/abstain 是评估口径，不是采集动作。
+      // 共用 labels 时都不能报成「未知动作」。
+      if (IGNORED_LABEL_ACTIONS.has(rawAction)) continue;
       const action = canonicalAction(rawAction);
       const row = rows[action];
       if (!row) {
-        // 合法但不在 --actions 范围内的动作静默跳过；只有真正不认识的名字才提示
-        if (!ACTIONS.includes(rawAction) && !ARM_ID_TO_FLAG[rawAction]) unknownActions.add(raw);
+        // 合法但不在 --actions 范围内的动作静默跳过；只有真正不认识的名字才提示。
+        // retired 动作仍算已知：历史 labels 不该把 CI 打成「未知动作」。
+        if (!KNOWN_LABEL_ACTIONS.has(rawAction) && !KNOWN_LABEL_ACTIONS.has(action)) {
+          unknownActions.add(raw);
+        }
         continue;
       }
       const isNeg = negated || seg.expect === false;
@@ -223,16 +239,37 @@ export async function coverageReport(manifest, baseDir, opts = {}) {
   };
 }
 
-/** 扫目录里的帧文件，配对同名 labels，生成待填的清单骨架 */
+/** Windows 文件系统不区分大小写：同 base 去重必须同口径（与 eval/input.mjs 一致）。 */
+const caseFold = (s) => (process.platform === 'win32' ? s.toLowerCase() : s);
+/** 同 base 多个帧文件时的取舍：优先当前 JSONL，其次 .frames.json。 */
+const frameRank = (f) => (/\.jsonl$/i.test(f) ? 0 : /\.frames\.json$/i.test(f) ? 1 : 2);
+
+/**
+ * 扫目录里的帧文件，配对同名 labels，生成待填的清单骨架。
+ * 同一素材的 a.jsonl 与 a.frames.json 是两种导出：都列进清单会让覆盖度把同一批
+ * labels 数两遍（正例/反例凭空翻倍），所以按 base 只保留一个并记录被忽略的别名。
+ */
 export async function buildManifestSkeleton(dir) {
   const entries = await readdir(dir, { withFileTypes: true });
-  const clips = [];
+  const byBase = new Map();
+  const skipped = [];
   for (const e of entries) {
     if (!e.isFile()) continue;
     const name = e.name;
     if (/\.labels(\.draft)?\.json$/i.test(name)) continue;
     const isFrames = /\.frames\.(json|jsonl)$/i.test(name) || /\.jsonl$/i.test(name);
     if (!isFrames) continue;
+    const base = name.replace(/\.frames\.(json|jsonl)$/i, '').replace(/\.(json|jsonl)$/i, '');
+    const key = caseFold(base);
+    const prev = byBase.get(key);
+    if (!prev) { byBase.set(key, name); continue; }
+    const keep = frameRank(name) < frameRank(prev) ? name : prev;
+    const drop = keep === name ? prev : name;
+    byBase.set(key, keep);
+    skipped.push(`同 base 帧文件「${base}」：清单用 ${keep}，忽略 ${drop}`);
+  }
+  const clips = [];
+  for (const name of byBase.values()) {
     const base = name.replace(/\.frames\.(json|jsonl)$/i, '').replace(/\.(json|jsonl)$/i, '');
     const labels = (await exists(path.join(dir, `${base}.labels.json`)))
       ? `${base}.labels.json` : null;
@@ -249,7 +286,10 @@ export async function buildManifestSkeleton(dir) {
     });
   }
   clips.sort((a, b) => a.clip.localeCompare(b.clip));
-  return { version: 1, clips };
+  const skeleton = { version: 1, clips };
+  // 不写进清单文件（enumerable=false），但 CLI 要把「为什么少列了一条」说清楚。
+  Object.defineProperty(skeleton, 'skipped', { value: skipped, enumerable: false });
+  return skeleton;
 }
 
 function parseArgs(argv) {
@@ -285,7 +325,7 @@ function printReport(manifestPath, validation, coverage) {
   lines.push('');
   lines.push(`整体：人物 ${fmtSet(coverage.totals.subjects)}（${coverage.totals.subjects.length}），机位 ${fmtSet(coverage.totals.cameras)}（${coverage.totals.cameras.length}）`);
   if (coverage.unknownActions.length) {
-    lines.push(`未知动作（未参与统计）：${coverage.unknownActions.join(', ')}`);
+    lines.push(`未知动作（labels 有错，退出码 1）：${coverage.unknownActions.join(', ')}`);
   }
   if (coverage.labelErrors?.length) {
     lines.push('');
@@ -303,7 +343,9 @@ function printReport(manifestPath, validation, coverage) {
     for (const w of validation.warnings) lines.push(`- ${w}`);
   }
   lines.push('');
-  lines.push(coverage.ok ? '结论：达标' : '结论：未达标（见上表 ❌）');
+  if (coverage.ok && !coverage.unknownActions.length) lines.push('结论：达标');
+  else if (coverage.ok) lines.push('结论：文件有错（存在未知动作，退出码 1）');
+  else lines.push('结论：未达标（见上表 ❌）');
   return `${lines.join('\n')}\n`;
 }
 
@@ -321,6 +363,7 @@ async function main() {
     const skeleton = await buildManifestSkeleton(dir);
     await writeFile(outPath, `${JSON.stringify(skeleton, null, 2)}\n`, 'utf8');
     console.log(`已扫描 ${dir}，生成 ${skeleton.clips.length} 条待填条目：${outPath}`);
+    for (const w of skeleton.skipped || []) console.error(`⚠ ${w}`);
     console.log('请填写 camera/subject/lighting/model/fps 后再运行本工具；labels 为 null 的条目先跑 autolabel。');
     return;
   }
@@ -356,8 +399,10 @@ async function main() {
   } else {
     console.log(printReport(manifestPath, validation, coverage));
   }
-  // 1 = 文件有错（清单/labels），2 = 覆盖度未达标。labels 解析失败属前者。
-  if (validation.errors.length || coverage.labelErrors?.length) process.exitCode = 1;
+  // 1 = 文件有错（清单/labels），2 = 覆盖度未达标。labels 解析失败、未知动作名都属前者。
+  if (validation.errors.length || coverage.labelErrors?.length || coverage.unknownActions?.length) {
+    process.exitCode = 1;
+  }
   else if (!coverage.ok) process.exitCode = 2;
 }
 

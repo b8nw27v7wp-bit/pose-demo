@@ -1,6 +1,6 @@
 # 通用人体姿态识别 —— 感知 Demo + 动作识别引擎 落地计划
 
-版本 v1.2 ｜ 2026-11-05 ｜ 状态：P1 已交付；§12.3 的参数层与评估器已落地；§13 的 R0~R7 工具链已落地；**§16–§18 是审核后的两线补全与优化计划（姿态 / 物体·PPE）；§19 是 2026-11-17 的现状快照与 11-09~11-17 落地记录；§20 是 2026-12-01 的评估器代码审查计划**
+版本 v1.2 ｜ 2026-11-05 ｜ 状态：P1 已交付；§12.3 的参数层与评估器已落地；§13 的 R0~R7 工具链已落地；**§16–§18 是审核后的两线补全与优化计划（姿态 / 物体·PPE）；§19 是 2026-11-17 的现状快照与 11-09~11-17 落地记录（§19.13–§19.15 为 12-02/12-03 的主评估器 P1/P2/P3 修复）；§20 是 2026-12-01 的评估器代码审查计划**
 （计划里的 v0.1 为「机场加油车作业合规识别」专用版，已废弃，本文件取代它；
 当前仓库的**初始版**是 `package.json` 0.1.0，只交付浏览器 Demo + 评估/采集工具链）
 
@@ -1663,7 +1663,7 @@ R12-2 的遗留：ROI 预算按「人数」而非推理次数计（2 人各缺�
 | 手臂 | 16 个 `ARM_ACTIONS`：面板 7（operating / oil_sample / **drain_sample** / reach / carry / point / arm_raised）+ 上下文 1（near_equipment）+ 隐藏可标注 3（arms_open / both_up / hand_head）+ 已下线 5（wave / crossed / hips / arm_front / arm_side） |
 | 计数 | 2 个 `REP_ACTIONS`：grasp 在用；clap 已 retired（仅历史数据评估） |
 | 手势 | 8 种 + unknown 弃权（`web/js/handshape.js` 的 `SHAPE_LABELS`） |
-| 回归 | `npm test` **1152 项全绿**（16 个套件，2026-11-17 接手轮实测。**这是 §19 快照的历史值**；合并后实测 1717 项 / 23 个套件（2026-12-02），见 §19.10–§19.12 与 README「验证」） |
+| 回归 | `npm test` **1152 项全绿**（16 个套件，2026-11-17 接手轮实测。**这是 §19 快照的历史值**；合并后实测 1777 项 / 23 个套件（2026-12-03），见 §19.10–§19.16 与 README「验证」） |
 | 页面级 | `headless-check` / `headless-multi`（23 项）/ `headless-pose-switch`（11 项）需要 serve.py；`runs/`、`eval-data/`、`web/models/` 不进 git |
 
 ### 19.2 11-09 ~ 11-17 已落地
@@ -2003,6 +2003,122 @@ hands-only 仍没有真实导出样本。
 旧基线（无 `side` 字段）不能匹配逐侧行、重新标成逐侧后要重跑基线。文档已写明。
 下一步：人工复核 pilot 标注（或补 3~5 段真值标注）；若要真正修背身 facing，
 需要引入外观/人脸证据（纯关键点做不到）。
+
+### 19.13 2026-12-02 主评估器 P1 修复（对照 §21 独立评估器走读）
+
+按 §21 的独立评估器完成度标准审主评估器（`evaluate.mjs` + `eval/*`），先修 4 个会改变
+数字/结论的 P1：
+
+| # | 位置 | 问题 | 处理 |
+|---|---|---|---|
+| 1 | `eval/metrics.evaluateClip` | `head`/`ppe` 辅助段被跳过后，scene / conditions 仍按 `segments[i]` 回取，混排 labels 时后面所有段错位 | 结果与原始 segment 平行保存；新增辅助段混排回归 |
+| 2 | `eval/metrics.conditionTags` | 拆分时漏 import `resolveParams`，`bbox:wide` 永远用写死的 0.9，profile 的 `upperBody.minAspect` 不生效 | 补 import；新增参数生效回归 |
+| 3 | `eval/replay.resolveRange` | `startFrame/endFrame` 越界、时间区间完全落在素材外时被静默夹到首/末帧，标注错误变成模型 FN/反例通过 | 帧号越界、区间完全落在素材/视频外直接报错（退出码 1）；新增 4 条回归 |
+| 4 | `eval/metrics.postureConfusion` | 多人不同 track 在同帧的不同姿态被记成 `AMBIGUOUS`；不存在的 track 会回退主目标预测 | 真值按 `(track, 帧)` 保存、逐 track 计数；无效 track 跳过；新增 2 条回归 |
+
+测试：`eval-test` 455 → **463**，`npm test` 1717 → **1725** 全绿；`npm run eval` 的 pilot
+数字不变（operating 3TP/3FN/3FP、near 3/3/1）。新增回归覆盖：辅助段混排 scene 不错位、
+`minAspect` 来自参数、越界帧号/秒数/ts 报错、多人逐 track 姿态混淆矩阵、无效 track 跳过。
+
+未处理（P2，留后续）：报告把 `side`/`track` 写错统一显示成「未知动作名」（真实 error 只在
+JSON）；crouch 失败证据缺 `knee_above_hip_pick` getter；abstain 因计数失败时
+`wrongFrameRate=0` 且报告无证据；逐侧行会回退旧聚合 baseline、baseline 指标全空时绿灯；
+`normalizeScene` 只替换首个分隔符；主 `loadFrames` 坏 JSONL 不报行号；manifest 把
+`gesture`/`abstain`/retired 记成未知动作且 `unknownActions` 不影响退出码；CLI 字符串参数
+缺值静默忽略、`--every` 非整数会崩；孤儿 labels / 重复帧别名只打控制台；`--fit` 的来源
+分位未渲染；README 还有历史计数。
+
+### 19.14 2026-12-02 主评估器 P2 修复
+
+§19.13 记录的 P2 已逐项处理（不再保留临时审核报告）：
+
+| 类别 | 处理 |
+|---|---|
+| 报告真实性 | unknown 段显示真实 `error`（side/track 不再统一写「未知动作名」）；crouch 失败证据补 `knee_above_hip_pick`；abstain 的计数增量计入 `wrongFrames` 并在报告列 `wrongReps`；`--fit` 渲染来源分位桶 |
+| 场景标签 | `normalizeScene` 替换一个 tag 内的全部空格/连字符，不只第一个 |
+| baseline | 逐侧行不再回退旧聚合 baseline；baseline 行存在但无可比 recall/precision 时判失败（`baseline_no_metrics`）；baseline 有、当前整条消失的动作判 `baseline_missing` |
+| 多人标注 | `--timeline` 逐 track 出表；`--autolabel` 逐 track 生成草稿并写 `track` 字段，不再拼主目标扁平时间线 |
+| 输入 | 主 `loadFrames` 的坏 JSONL 报文件名与行号；孤儿 labels、同 base 重复帧、重复 clip 名写入报告头「扫描告警」 |
+| 清单 | `gesture`/`abstain`/retired 动作不再报未知；未知动作名使退出码为 1 |
+| CLI | 字符串参数缺值直接报错；`--every` 必须是正整数 |
+| 文档 | README 的 `--fit-out` 说明去掉 retired squat/pushup；`docs/eval.md` 同步 abstain 计数、baseline/逐侧、扫描告警与清单退出码 |
+
+测试：`eval-test` 463 → **488**、`manifest-test` 33 → **35**、`npm test` 1725 → **1752** 全绿；
+`npm run eval` pilot 数字不变（operating 3/3/3、near 3/3/1）。新增回归覆盖：未知段真实错误、
+crouch 证据列、abstain 计数失败、baseline 逐侧/无可比指标/整条动作消失、JSONL 行号、
+扫描告警进报告、gesture/abstain/retired 清单口径、CLI 缺值、`--every`、fit 来源分位、
+normalizeScene 多分隔符、多人 `--timeline`/`--autolabel` 逐 track。
+
+P3（本轮留下的 9 条低严重度项）已于 2026-12-03 全部处理，记录并入 §19.15。
+
+### 19.15 2026-12-03 主评估器 P3 处理
+
+§19.14 末尾的 9 条 P3 逐项处理。原则同前：只改口径 / 报告文字 / 输入一致性，
+不动阈值与模型；`npm run eval` 的 pilot 指标不变（operating 3TP/3FN/3FP、nearEquipment 3/3/1）。
+
+| # | 位置 | 问题 / 口径 | 处理 |
+|---|---|---|---|
+| 1 | `eval/metrics.armCooccurrence` | 手臂共现矩阵包含上下文事件 `nearEquipment`，列名暗示一个不存在的手臂状态 | 默认排除（与 `culprits(includeContext=false)`、none/noArm 反例、清单覆盖度同口径）；`{includeContext:true}` 可恢复；报告写明被排除的列。`mergeArms` 同口径 |
+| 2 | `eval/metrics.evaluateClip` / `segmentTrack` / 报告 | 单人整份素材 0 检出时，`label.track` 写错与模型全漏无法区分，静默按 FN | clip 增加 `detectedFrames`；0 检出时给段标 `trackUnverified`，报告逐段明细与扫描告警明确「track 无法校验」。仍按 FN/弃权计——关键点层确实分不出这两种情况 |
+| 3 | `eval/input.loadPairs` / `evaluate.runSingle` / 报告头 | 非递归 `--dir` 的无 labels 帧只打控制台；报告头「素材 N 段」与「共 M 帧」分母不一致 | 无 labels 帧写进「扫描告警」；`evaluatedFrames` 只统计已评估素材，报告头写「N 段标注，共 M 帧；另有 K 帧没有 labels，未参与评估」。compare 报告同口径 |
+| 4 | `postureConfusion` / `armCooccurrence` / 报告 | 多人混淆矩阵写「共 N 帧」，实际按人帧计数 | 结果带 `multi` 标记，报告写「N 人帧（多人素材逐 track 各计一次）」；共现矩阵同样标注 |
+| 5 | `temporalStats` | 多人抖动次数按 track 相加、分母却是视频分钟，2 人素材天然「抖一倍」 | clip 增加 `person_s`（各 track 在场时长之和，按在场帧占比折算）；抖动率分母改「人·分钟」，报告注明。单人素材输出逐字不变 |
+| 6 | `fitThresholds` | `abstain` 段（expect=true）漏过反例过滤，生成 `abstain/…` 分位桶 | 只拟合姿态 / 手臂 flag / 计数动作；abstain、aux、未知动作名都不进分位表 |
+| 7 | `js/hardcase.segmentFor` | 只比较窗口首末 `video_time`，跨循环接缝（中间回绕、末帧追回）会被误标成秒数区间 | 检查整个窗口单调性（与 frame-io 同口径），非单调退回 ts 毫秒 |
+| 8 | `frame-io` / `eval/input` | 两套读取器对「什么算一帧」不一致（input 只认 ts/persons；frame-io 还认 video_time/verdicts/hands，JSONL 行内数组/{frames} 也只在一边支持） | 解析统一到 `frame-io.parseFramesText`（返回 `{frames, meta, kind}`），主评估器只在上面收窄 meta 与报错口径；两边现在对同一文件给出同一帧集 |
+| 9 | `manifest-check.buildManifestSkeleton` | `--init` 会把同 base 的 `a.jsonl` 与 `a.frames.json` 都列进清单，覆盖度把同一份 labels 数两遍 | 按 base 去重（优先 `.jsonl`），被忽略的别名打在 stderr；记录在 `skeleton.skipped`（不写进清单文件） |
+
+测试：`eval-test` 488 → **501**、`manifest-test` 35 → **37**、`hardcase-test` 46 → **47**、
+`npm test` 1752 → **1768** 全绿。新增回归覆盖：共现矩阵上下文列默认排除/可恢复、多人人帧标记、
+0 检出 `trackUnverified` 与报告文案、报告头已评估/无 labels 帧分行、多人抖动人·分钟分母、
+abstain 不进分位桶、hardcase 窗口内回绕、JSONL 混排（行内数组 / `{frames}` / 裸 `video_time`）
+三方读取一致、清单同 base 去重。
+
+文档：`docs/eval.md`（共现口径、人帧、抖动分母、分位过滤、报告头与 0 检出）、
+`docs/data-collection.md`（`--init` 同 base 去重）、README 测试计数。
+
+> 口径说明（#1）：把 `nearEquipment` 留在矩阵里也能做，但「手臂共现」这个名字会让读者
+> 把它当手臂动作；项目其它三处（反例归因、清单覆盖度、none/noArm）都已排除上下文事件，
+> 这里跟齐。需要历史对齐时 `armCooccurrence(tl, {includeContext:true})` 仍可用。
+
+### 19.16 2026-12-03 试点报告问题修复
+
+按「报告问题全修」处理 `npm run eval` 的两类问题：① refuel 演示片的 10 段失败；
+② 报告里的数据口径告警（两套物体模型 labels 哈希不一致）。
+
+**① 检测失败——规则/Profile 能修的部分**
+
+| 失败 | 根因 | 处理 | 结果 |
+|---|---|---|---|
+| operating 6.2–8.8 / 24.4–31.8 FN | 作业信号在 5fps 导出上断续（肘兜底 400–800ms 空洞），1500ms 保持窗把 2.5~7s 的真实作业切碎 | `pilot-panel` 的 `holds.operating` 1500→**1000ms**（maxGap 不变 600ms） | 两段转为 TP；新增 19.2–20.2（0.9s 停顿）FP |
+| near 24.4–31.8 / 47.0–48.8 FN | 伏在面板上作业时人框比高还宽，严格竖直门（h ≥ 0.9w）把真实工人挡掉 | 新增 `nearEquipment.uprightBoxRelaxed`：宽框只要 `uprightness > upperBody.wideMinUpright` 仍算人（与 upper_body 同一套放宽逻辑）；profile 打开 | 两段转为 TP；新增 39.6–46.8 特写 FP |
+| operating 32–37 / 39.6–46.8 / 49–58 FP、near 9.2–12.8 / 39.6–46.8 FP、operating 19.2–20.2 FP、operating 20.4–24.0 FN | 视频在正例段之间插入「只有手/前臂/设备」的特写；MediaPipe Pose 在特写上会拟合出完整骨架（bbox/可见度/置信度/骨长都与真工人重叠），几何门无法区分 | **未修**：关键点层没有「工人躯干/背心是否可见」的证据 | 见下 |
+
+结果（583 帧 / 9 段，含 8 段硬负例）：operating 3/3/3 → **5TP/1FN/4FP（R .833 / P .556）**，
+near 3/3/1 → **5/1/2（R .833 / P .714）**；失败段 10 → **8**，硬负例仍全过。
+代价：operating 抖动 12 → 17 次（保持窗变短），已写入报告可接受范围。
+
+剩余 8 段的证据（截图取自 `runs/inspect/`，不入 git）：33.5s / 40s / 50s 是试管、阀门、
+手指的极近特写，画面里没有工人躯干，但 pose 仍输出 33 点、肩髋可见、bbox 与真工人重叠；
+19.2–20.2s 是两次作业之间的 0.9s 停顿，模型信号仍连续为真。**结论：要再提高需要外观/
+人体检测证据（e.g. person detector / vest 检测），当前纯关键点规则已到边界。** 这条不通过
+调阈值硬凑——那会把这批特写训练进规则里。
+
+**② 报告数据口径**
+
+| 问题 | 处理 |
+|---|---|
+| `objectsInfo` 只按 `labelsHash` 去重：试点导出的同一套 `["panel","valve","gauge"]` 因旧指纹算法出现 `0a52af` / `f90d33` 两个 hash，被误报「数据来自 2 套物体模型，PPE 不能合并」 | 改为优先比较**类别数组本身**（新导出 `objects.labels`、旧导出 `meta.labels` / `params.perception.objects.labels` 三处来源），都没有才退回 hash；报告头直接写类别名 `labels:panel/valve/gauge`。警告消失 |
+| 导出 meta 没有类别名，只有 hash，无法区分「类别不同」与「旧 hash」 | `app.js` 的 `objectMetaSnapshot()` 增写 `labels` 数组 |
+| 整段 0 检出仍无法区分 `label.track` 写错与模型全漏 | 维持 §19.15 的口径（按 FN/弃权 + 明确告警）；这是关键点层的语义边界，不伪造判定 |
+
+测试：`logic-test` 366 → **369**（宽框+直立放行、宽框+躯干水平仍挡住、严格门默认不变）、
+`eval-test` 501 → **507**（类别数组三来源等价、类别不同仍报警、报告头写类别名、pilot 保持窗
+1000/600、near 放宽门配置），`npm test` 1768 → **1777** 全绿；`npm run eval` 不再出现物体模型
+警告，pilot 数字如上。
+
+文档：`docs/signals.md`（`uprightBoxRelaxed`）、`docs/eval.md` / README 的当前口径与剩余边界、
+`web/profiles/pilot-panel.json` 的 note。
 
 ---
 

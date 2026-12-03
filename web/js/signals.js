@@ -1708,11 +1708,16 @@ export class SignalEngine {
       }
       return best;
     })();
+    // 竖直门默认用严格框（横向框=手/设备特写被凑成人）。固定机位里「伏在设备上作业」
+    // 的人框常常比高还宽，但躯干明确朝上：uprightBoxRelaxed 时改用与 upper_body 相同的
+    // 放宽判据（uprightness > wideMinUpright 的宽框仍算人），避免整段 near 消失。
+    const nearUprightOk = !nearCfg.requireUprightBox
+      || (nearCfg.uprightBoxRelaxed ? uprightBox : uprightBoxStrict);
     const nearEquipmentOn = Number.isFinite(nearOverlap)
       && nearOverlap >= nearCfg.minOverlap
       && visShoulder >= nearCfg.minShoulderVis
       && score >= this.minScore
-      && (!nearCfg.requireUprightBox || uprightBoxStrict)
+      && nearUprightOk
       && nearValidity.ok;
 
     // 有效锚点：肩必须在画面里；髋可见时也要求可信。

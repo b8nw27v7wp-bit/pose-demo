@@ -1,7 +1,7 @@
 {
   "name": "pilot-panel",
   "model": "full",
-  "note": "试点档（2026-11-20 定稿）：只承诺「固定机位 + 单人 + panel 设备 ROI」下的 operating / drain_sample / near_equipment。设备类别里只让 panel 作为 operating/near 的证据（模型仍出 panel/valve/gauge，valve/gauge 不参与判定）；operating 失败即不判（必须有 panel 框），near 保留 ROI 兜底。multi 关闭；手势/PPE/头部角度/oil_sample/多人泛化都不在本档验收范围。换机位必须重画 ROI、重新标定并重跑 npm run accuracy；当前 operating 的实拍数字来自 58s 演示片 + 8 段硬负例，n 很小，CI 很宽，不能当泛化准确率。",
+  "note": "试点档（2026-11-20 定稿）：只承诺「固定机位 + 单人 + panel 设备 ROI」下的 operating / drain_sample / near_equipment。设备类别里只让 panel 作为 operating/near 的证据（模型仍出 panel/valve/gauge，valve/gauge 不参与判定）；operating 失败即不判（必须有 panel 框），near 保留 ROI 兜底。multi 关闭；手势/PPE/头部角度/oil_sample/多人泛化都不在本档验收范围。换机位必须重画 ROI、重新标定并重跑 npm run accuracy；当前 operating 的实拍数字来自 58s 演示片 + 8 段硬负例，n 很小，CI 很宽，不能当泛化准确率。2026-12-03 调整：operating 保持窗 1500→1000ms（原值把 2.5~7s 的短时作业切碎）；nearEquipment 打开 uprightBoxRelaxed，伏在面板上作业的宽框（躯干仍直立）不再被严格竖直门挡掉。特写镜头（只有手/前臂、无躯干）仍靠人形门挡住，剩余的误报/漏报属于「关键点看不到工人身体」的感知边界。",
   "params": {
     "perception": {
       "multi": { "enabled": false, "maxPersons": 3 },
@@ -38,13 +38,14 @@
         },
         "nearEquipment": {
           "minOverlap": 0.5,
-          "equipmentFallbackRoi": true
+          "equipmentFallbackRoi": true,
+          "uprightBoxRelaxed": true
         }
       }
     },
     "actions": {
       "holds": {
-        "operating": 1500,
+        "operating": 1000,
         "operatingMaxGap": 600
       }
     }

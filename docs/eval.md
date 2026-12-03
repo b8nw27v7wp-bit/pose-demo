@@ -58,12 +58,15 @@ node web/test/evaluate.mjs --input eval-data/a.jsonl --labels eval-data/a.labels
 `--dir` 与 `--input` 只能二选一（混用会报错，避免「以为评估了单个文件、实际扫了目录」）；
 `--labels` 只能配 `--input`，`--dir` 会自动配对同名 labels。`--autolabel` 与 `--timeline`
 也只能二选一。单文件输入还接受「单条帧记录」（带 `ts` 或 `persons` 的 JSON 对象），
-输出 `setFrame` 时可直接复算。
+输出 `setFrame` 时可直接复算。被跳过的孤儿 labels、同 base 的重复帧别名与重复 clip 名
+会写进报告头的「⚠ 扫描告警」，不只打在控制台。
 
 **读不出来必须报错，不能当成 0 样本**：空文件报「空文件」；JSONL 某一行不是合法 JSON
 报出行号；有 labels 但帧文件是 0 帧（空导出/导出中断）报「0 帧」；目录里没有任何
 可评估的动作段（没 labels，或只有 `head`/`ppe` 辅助段）也会报错——空素材 + 门槛
-不会以 0 段「达标」收场。当前试点口径直接跑：
+不会以 0 段「达标」收场。时间范围同样不能越界：`startFrame`/`endFrame` 超出
+`0~帧数-1`、或整段时间区间完全落在素材/视频之外，都按标注错误报错（退出码 1），
+不会被夹到首/末帧后记成模型漏判。当前试点口径直接跑：
 
 ```bash
 npm run eval
@@ -71,9 +74,13 @@ npm run eval
 #   --profile web/profiles/pilot-panel.json
 ```
 
-> **2026-12-01 当前口径**（本机 `npm run eval` 复跑）：`pilot-panel`（固定机位/单人/panel-only）
-> 在 583 帧、9 段（1 段 58s 正例演示 + 8 段硬负例）上：operating 3TP/3FN/3FP（R .5 / P .5），
-> near_equipment 3/3/1（R .5 / P .75）。n<20，页面只显示「样本不足」；
+> **2026-12-03 当前口径**（本机 `npm run eval` 复跑）：`pilot-panel`（固定机位/单人/panel-only）
+> 在 583 帧、9 段（1 段 58s 正例演示 + 8 段硬负例）上：operating 5TP/1FN/4FP（R .833 / P .556），
+> near_equipment 5/1/2（R .833 / P .714）。本轮把 operating 保持窗 1500→1000ms，并让
+> nearEquipment 对「伏身作业的宽框」放宽竖直门（`uprightBoxRelaxed`）。
+> 仍未通过的 8 段全部落在**特写镜头**（只有手/前臂/设备，没有工人躯干）或短暂停顿：
+> 关键点模型会在特写上「脑补」出完整骨架，几何门分不出它和真工人——要再提高只能引入
+> 外观/人体检测证据（见 PLAN §19.16）。n<20，页面只显示「样本不足」；
 > 这组数字只说明“规则在这批素材上可用”，不是泛化准确率。
 > （2026-11-20 的旧记录是 near_equipment 4/2/3；labels 未变，11-20 审核修复后行为变了，
 > 以本机复跑为准。）
@@ -141,7 +148,7 @@ node web/test/evaluate.mjs --dir eval-data
 4. **帧率敏感性**（`--resample`）：重采样后的帧数与指标变化
 5. **手势（帧级）**：每种手势的 recall / precision、弃权原因（unknown / 侧对 / 未归属 / 未检出）与手-人归属率；标了手势段，或 `none` 段窗口里判出了手势时才出现
 6. **分组统计 · 按场景**：`scene` 标签（back / occluded / upper_body / hands_only …）各一张按动作的汇总表；只在真的标了场景时才出现
-7. **弃权段**：标了 `abstain` 时，报通过率、误断言率与被硬判成的姿态/手臂
+7. **弃权段**：标了 `abstain` 时，报通过率、误断言率与被硬判成的姿态/手臂/计数
 8. **hands-only**：有 `hands_only` 帧时，报手检出、手势 decided / unknown / edge 构成
 9. **条件分桶**：按朝向、腕/髋/踝可见性、腿可用性、尺度来源、外推、宽框分组，回答「准确率在哪一档画面下掉下去」；朝向优先用人工 `scene`，信号与人工矛盾时单列 `facing_conflict`
 10. **姿态混淆矩阵** + **手臂共现矩阵**（真值 `abstain` 单独占一行/列）
@@ -154,6 +161,11 @@ node web/test/evaluate.mjs --dir eval-data
 
 只想看汇总和失败段时，前 13 项就是一轮完整评估的全部输出；后三项按需开启。
 第 6~9 项是 2026-11-27 新增的场景口径；其中按场景与按条件的段数**不可相加**（一个段可命中多个场景/条件）。
+
+报告头的 **段数与帧数同口径**：`素材：N 段标注，共 M 帧`，M 只统计进了 `clips` 的素材；
+`--dir` 里没有同名 labels 的帧不计入 M，另写「另有 K 帧没有 labels，未参与评估」并逐条列进
+「扫描告警」。整段 **0 检出** 的素材会在逐段明细里标出：所有段按 FN / 弃权计，
+`track` 标注**无法校验**——先确认模型是否跑起来、导出是否完整，再谈准确率。
 
 `--json` 报告除原有字段外新增：顶层 `scenes` / `abstain` / `handsOnly` / `conditions`；
 clip 级 `scene`、`handsOnly`；segment 级 `scene`、`conditions`。字段缺失表示该素材没有对应数据
@@ -238,6 +250,8 @@ node web/test/evaluate.mjs --input eval-data/a.jsonl --autolabel --out eval-data
 - **只产出正例**：姿态、手臂 flag、计数周期（计数段带 `count`；起点取本周期最早能观测到的
   起步相位帧——鼓掌/历史标签是 `down`，拿取是 `reach`）。
 - 合并窗口 500 ms、丢弃短于 300 ms 的碎片，把 Hold/streak 造成的 1~2 帧断裂接回去。
+- **多人导出逐 track 生成**：草稿段带 `track` 字段（与 labels 的 `track` 同口径），
+  `--timeline` 也逐 track 各出一张表；不会再把主目标换人前后的两段拼进同一条时间线。
 - **反例必须人工补**：`none` / `!动作` / `noArm`。规则不知道"当时其实在做什么"，
   自动生成反例等于拿自己的判断给自己的准确率打分。
 - 草稿自评应当全通过（同一套规则生成、同一套规则打分）。如果出现失败，说明草稿的时间边界写错了，
@@ -297,6 +311,8 @@ node web/test/evaluate.mjs --input eval-data/a.jsonl --autolabel --out eval-data
 - 汇总表按 `(track, 动作)` 出行，每行带自己的 n；报告里写 `#2 waving` 这种形式；
 - 抖动统计（`activity`）逐 track 各数一遍再相加，姿态混淆矩阵也按段的 `track` 取预测——
   不再用「每帧面积最大的主目标」，否则主目标一换人就会把两个人的状态拼成一条；
+  混淆矩阵按 `(track, 帧)` 计数，不同 track 在同一帧有不同姿态是正常数据，不算标注冲突；
+  段写了不存在的 track 会跳过，不会拿主目标的预测顶替；
 - 手势归属改用「手框中心落在哪个 person bbox 内 + 次近人 margin ≥ 0.15×scale」：
   两人框重叠、手心离两人中心差不多近时判为未归属（弃权），不硬分给某个人。
 
@@ -446,7 +462,8 @@ labels 写 `"side":"L"` 时，评估器读的是**这一侧的 flag**，不是�
 
 - 段通过 = 窗口内**没有任何**硬判；`pass` 按段，`wrongFrameRate` 按帧（出现硬判的帧占比）。
 - 弃权段**不进按动作汇总**（不污染 recall / precision），单独一节报通过率、误断言率，
-  以及「该弃权时被硬判成了什么」（`wrongPosture` / `wrongFlags`）。
+  以及「该弃权时被硬判成了什么」（`wrongPosture` / `wrongFlags` / `wrongReps`）。
+  计数增量同样算硬判，并计入 `wrongFrames`，不会出现「段失败但误断言率 0」。
 - 姿态混淆矩阵里真值 `abstain` 单独一行：预测 `null` / `upper_*` 记为正确弃权（对角线），
   预测 `stand/sit/crouch` 落到对应列——能看出「本该弃权时硬判成了什么」。
 - `abstain` 是「按定义判定」：写 `!abstain` 或 `expect:false` 也仍是弃权段。
@@ -533,15 +550,18 @@ node web/test/manifest-check.mjs --init --dir eval-data   # 扫帧文件生成�
 ```
 
 字段与完成标准见 `docs/data-collection.md` §一/§八。退出码可直接进 CI：
-**1 = 文件有错**（清单校验失败，或 labels 读不出/JSON 语法错误——截断的文件不会按 0 样本
-静默统计），**2 = 覆盖度未达标**（清单没错，只是样本量/人物/机位不够），0 = 达标。
+**1 = 文件有错**（清单校验失败，或 labels 读不出/JSON 语法错误/出现未知动作名——截断或拼错的
+文件不会按 0 样本静默统计），**2 = 覆盖度未达标**（清单没错，只是样本量/人物/机位不够），0 = 达标。
+`gesture` / `abstain` / retired 历史动作不参与覆盖度统计，但不会报成未知动作。
 
 ## 指标口径
 
 - **每个动作单独报** recall / precision，不报总体准确率（会被容易的动作稀释，PLAN §12.4）
 - 计数类报**每 20 次的绝对误差**，不报"准确率"
 - recall 只统计正例段；precision 的 FP 来自反例段（`!动作` / `none` / `noArm`）以及 `none` 窗口内的乱计数
-- 反例段**不参与**阈值分位拟合（它描述的是"不该出现"的状态，不是动作本身的信号分布）
+- 反例段**不参与**阈值分位拟合（它描述的是"不该出现"的状态，不是动作本身的信号分布）；
+  `abstain`、`head`/`ppe` 辅助段与未知动作名同样不参与——它们是评估口径，不是某个动作的信号分布，
+  混进去会生成 `abstain/…` 之类没有对应阈值的分位桶
 - **手势按帧统计**，不混进按段汇总：分母是可用判定帧，`unknown` / 侧对 / 未归属 / 未检出是弃权，单列弃权率
 - **逐侧（`side`）段按 (动作, 侧) 单独统计**：读该侧 flag，不读聚合 flag；不同侧的 TP/FN/FP 不互相抵消
 - **弃权（abstain）不算错，硬判才算错**：弃权段单独报通过率与帧级误断言率，不进动作 recall/precision
@@ -566,6 +586,10 @@ node web/test/manifest-check.mjs --init --dir eval-data   # 扫帧文件生成�
   其余姿态是什么并不知道）。同一帧被两个不同姿态段覆盖 → 标为**冲突**并跳过，这是标注错误，不算模型错。
 - **手臂**是多标签（例如举手可以与操作设备同时成立），做不了混淆矩阵，
   因此给出**共现矩阵**：`matrix[i][j]` = 第 i、j 个动作同时为真的帧数。它回答"哪些动作总是一起报"。
+  上下文事件（`nearEquipment`）**不计入**：它只回答「人在设备旁」，不是手臂动作
+  （与 `none`/`noArm` 反例归因、清单覆盖度同一口径），报告会写明被排除的列。
+- 多人素材的混淆矩阵与共现矩阵按**人帧**计数（同一帧两个人各算一次），报告写「人帧」；
+  单人素材仍写「帧」。分母不是视频帧数，不能拿它去除视频时长。
 - 手势是**帧级指标**，单独成节（见上文「手势（帧级）」），不进入姿态混淆矩阵与手臂共现矩阵。
 
 ### 分组统计
@@ -611,6 +635,8 @@ azimuth_body_* / body_yaw`，放油取样看 `hands_close / elev_* / knee / upri
   只统计**通过**的正例段：漏判没有「首次为真」，反例也没有起点。
 - **抖动**：该动作从 off 变 on 的次数 ÷ 已标注素材总分钟数。
   翻转次数与标注无关，所以没标注的动作也能看出抖不抖；一次误报也会计入翻转。
+  多人素材的翻转次数按 track 相加，分母换成**人·分钟**（各 track 在场时长之和）；
+  否则 2 人素材的抖动率天然是单人的 2 倍——那只是人多了，不是判定更不稳。
 
 注意：
 
@@ -755,11 +781,14 @@ node web/test/evaluate.mjs --dir eval-data --baseline base.json --max-drop 0.05
 - **多人素材按 (track, action) 比对**：baseline、灵敏度扫描、A/B 对比与 LOSO 的每一行都
   带 `track`，同名动作的不同 track 不会互相覆盖；只按动作建键会让后一条 track 盖掉前一条，
   回归检测会假绿（旧报告没有 `track` 字段时仍按动作比对）。
-- 精确键 `(action, track)` 查不到时，若该动作在 baseline 里**只有一行**就回退到它（兼容旧单人
-  报告）；多 track 的基线不做回退，避免把某一条随机对到当前行上。当前报告与 baseline
-  **一条都没匹配上**时，报告列为「baseline 未匹配」并判未达标——不能让格式变化静默全绿。
-  baseline 的 `summary` 为空（或全是无效行）同样判未达标（「baseline 为空」）：
-  没有可比数据不等于「没有下降」。
+- 精确键 `(action, track, side)` 查不到时，若该动作在 baseline 里**只有一行且没有 side**
+  才回退到它（兼容旧单人报告）；逐侧行不拿聚合 baseline 比，反之亦然；多 track 的基线
+  不做回退，避免把某一条随机对到当前行上。当前报告与 baseline **一条都没匹配上**时，
+  报告列为「baseline 未匹配」并判未达标——不能让格式变化静默全绿。
+  baseline 的 `summary` 为空（或全是无效行）同样判未达标（「baseline 为空」）；
+  行匹配上了、但两边都没有可比较的 recall/precision 时判「baseline 无可比指标」；
+  baseline 里有、当前报告里整条消失的动作也判「baseline 有、当前无」（`baseline_missing`）：
+  没有可比数据不等于「没有下降」，动作整条消失更不等于「没有退化」。
 - **跨模型基线**：数据的 `meta.objects.modelHash` 与 baseline 报告里的不同时，默认拒绝比较并报错；
   确认要比较（例如只改了阈值）才加 `--allow-model-change`。旧报告没有 `objects` 段时不做判断。
 - 报告头会打印 `物体模型：backend/model @inputSize sha256:… labels:…`；同一批素材混用两套物体模型

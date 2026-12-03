@@ -223,6 +223,31 @@ function orderedRange(seg, start, end) {
   return [start, end];
 }
 
+/** 素材 ts 的实际覆盖范围；没有有限 ts 时返回 null（无法判断，不拦）。 */
+function mediaSpan(frames) {
+  let lo = Infinity;
+  let hi = -Infinity;
+  for (const f of frames || []) {
+    const t = f && f.ts;
+    if (Number.isFinite(t)) { lo = Math.min(lo, t); hi = Math.max(hi, t); }
+  }
+  return lo <= hi ? [lo, hi] : null;
+}
+
+/**
+ * 一段时间完全落在素材之外，是标注写错（例如把毫秒当秒、抄了别的片子），
+ * 不是模型漏判。以前会静默得到一段永不命中的区间：正例记 FN、反例自动通过。
+ */
+function assertOverlapsMedia(seg, range, frames) {
+  const span = mediaSpan(frames);
+  if (!span) return;
+  if (range[1] < span[0] || range[0] > span[1]) {
+    throw new Error(`label 段时间区间完全落在素材之外（${range[0]}~${range[1]}，`
+      + `素材 ${span[0]}~${span[1]}）：${JSON.stringify(seg)}。`
+      + '这是标注错误，不是模型漏判；请检查 startSec/start 的时间基或帧号。');
+  }
+}
+
 /**
  * labels 段的时间写法，按优先级：
  *   startSec / endSec      —— 视频秒数（对着播放器读数，最直观）
@@ -231,9 +256,15 @@ function orderedRange(seg, start, end) {
  * 返回 [startMs, endMs]，统一换成 ts 基准；起点晚于终点由 orderedRange 报错。
  */
 function resolveRange(seg, frames) {
-  const at = (i) => frames[Math.min(Math.max(i, 0), frames.length - 1)];
+  const negative = (sec) => {
+    if (seg.startSec < 0 || seg.endSec < 0) {
+      throw new Error(`label 段秒数为负（${seg.startSec}~${seg.endSec}）：${JSON.stringify(seg)}。`
+        + '这是标注错误，不是模型漏判。');
+    }
+  };
 
   if (Number.isFinite(seg.startSec) && Number.isFinite(seg.endSec)) {
+    negative(seg);
     // 优先用视频时间；没有 video_time 时退回 ts 相对首帧的偏移
     const hasVideo = frames.some((f) => Number.isFinite(f.video_time));
     if (hasVideo) {
@@ -246,22 +277,51 @@ function resolveRange(seg, frames) {
           + '请改用 start/end（ts 毫秒，与 frames.ts 同基准），或重新录制单次播放的素材。',
         );
       }
-      const t0 = frames[0].ts;
+      const t0 = frames.find((f) => Number.isFinite(f.ts))?.ts;
+      if (!Number.isFinite(t0)) throw new Error('这份导出没有可用的 ts，无法把视频秒数映射到帧');
+      const withVideo = frames.filter((f) => Number.isFinite(f.video_time));
+      const firstVt = withVideo[0].video_time;
+      const lastVt = withVideo[withVideo.length - 1].video_time;
+      // 起点在整段视频之后 = 标错了片子/时间基；终点在视频开始之前同理。
+      // 终点略晚于最后一帧是正常的（视频时长通常大于最后一帧的 video_time），
+      // 仍按现有行为夹到末帧，不报错。
+      if (seg.startSec > lastVt || seg.endSec < firstVt) {
+        throw new Error(`label 段时间区间完全落在视频之外（${seg.startSec}~${seg.endSec}s，`
+          + `视频 ${firstVt}~${lastVt}s）：${JSON.stringify(seg)}。`
+          + '这是标注错误，不是模型漏判。');
+      }
       const toTs = (sec) => {
         const hit = frames.find((f) => Number.isFinite(f.video_time) && f.video_time >= sec);
         return hit ? hit.ts : frames[frames.length - 1].ts;
       };
       return orderedRange(seg, Math.max(toTs(seg.startSec), t0), toTs(seg.endSec));
     }
-    const t0 = frames[0].ts;
-    return orderedRange(seg, t0 + seg.startSec * 1000, t0 + seg.endSec * 1000);
+    const t0 = frames.find((f) => Number.isFinite(f.ts))?.ts;
+    if (!Number.isFinite(t0)) throw new Error('这份导出没有可用的 ts，无法把 startSec/endSec 映射到帧');
+    const range = orderedRange(seg, t0 + seg.startSec * 1000, t0 + seg.endSec * 1000);
+    assertOverlapsMedia(seg, range, frames);
+    return range;
   }
 
-  if (Number.isFinite(seg.start) && Number.isFinite(seg.end)) return orderedRange(seg, seg.start, seg.end);
+  if (Number.isFinite(seg.start) && Number.isFinite(seg.end)) {
+    const range = orderedRange(seg, seg.start, seg.end);
+    assertOverlapsMedia(seg, range, frames);
+    return range;
+  }
 
   if (Number.isFinite(seg.startFrame) && Number.isFinite(seg.endFrame)) {
-    const s = at(seg.startFrame)?.ts;
-    const e = at(seg.endFrame)?.ts;
+    // 帧号是精确下标，越界不是「接近范围」：以前夹到首/末帧，把标注写错的
+    // 一秒变成「评最后一帧」，正例记 FN、反例自动通过。宁可报错。
+    const n = frames.length;
+    for (const key of ['startFrame', 'endFrame']) {
+      const v = seg[key];
+      if (!Number.isInteger(v) || v < 0 || v >= n) {
+        throw new Error(`label 段帧号越界（${key}=${v}，素材共 ${n} 帧，合法 0~${n - 1}）：`
+          + `${JSON.stringify(seg)}。这是标注错误，不是模型漏判。`);
+      }
+    }
+    const s = frames[seg.startFrame]?.ts;
+    const e = frames[seg.endFrame]?.ts;
     if (Number.isFinite(s) && Number.isFinite(e)) return orderedRange(seg, s, e);
   }
 

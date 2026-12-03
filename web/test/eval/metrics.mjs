@@ -5,6 +5,7 @@ import {
   ARM_SIDED_ACTIONS, SIDED_FLAG_IDS,
 } from '../../js/actions.js';
 import { SHAPE_IDS } from '../../js/handshape.js';
+import { resolveParams } from '../../js/params.js';
 import {
   personsFromFrame, primaryPerson, resolveRange, activeRanges, overlaps,
 } from './replay.mjs';
@@ -39,7 +40,7 @@ const AUX_SEGMENT_ACTIONS = new Set(AUX_LABEL_ACTIONS);
 const ABSTAIN = 'abstain';
 // 场景标签：back / occluded / lost_kp / upper_body / hands_only 等。
 // 不做白名单——未来会有新场景；这里只负责归一化，报告按归一化后的字符串分组。
-const SCENE_TAG_RE = /[\s-]+/;
+const SCENE_TAG_RE = /[\s-]+/g;
 
 /**
  * 解析段的语义：
@@ -121,29 +122,46 @@ const DEFINITE_POSTURES = POSTURE_IDS.filter((id) => !id.startsWith('upper_'));
 export function assertionsInRange(tline, range) {
   const postures = new Set();
   const flags = new Set();
+  const reps = {};
+  const prevReps = {};
   let frames = 0;
   let wrongFrames = 0;
   for (const r of tline || []) {
-    if (!r || r.ts < range[0] || r.ts > range[1]) continue;
-    frames++;
+    if (!r) continue;
+    const inRange = r.ts >= range[0] && r.ts <= range[1];
+    if (inRange) frames++;
+    if (r.empty || !r.act) continue;
     let bad = false;
-    if (!r.empty && r.act) {
+    if (inRange) {
       const p = r.act.postureId;
       if (DEFINITE_POSTURES.includes(p)) { postures.add(p); bad = true; }
       for (const f of ARM_ONLY_FLAG_IDS) {
         if (r.act.flags?.[f]) { flags.add(f); bad = true; }
       }
+      // 计数增量也是「硬判」，而且必须按帧计入 wrongFrames——
+      // 以前只按段净增量算 reps、wrongFrames 不含计数，abstain 因乱计数失败时
+      // 报告会显示“误断言率 0”，也看不到是哪个计数动作。
+      for (const id of REP_IDS) {
+        const n = r.act.reps?.[id];
+        const was = prevReps[id] ?? 0;
+        if (Number.isFinite(n) && n > was) {
+          reps[id] = (reps[id] || 0) + (n - was);
+          bad = true;
+        }
+      }
+      if (bad) wrongFrames++;
     }
-    if (bad) wrongFrames++;
+    for (const id of REP_IDS) {
+      const n = r.act.reps?.[id];
+      if (Number.isFinite(n)) prevReps[id] = n;
+    }
   }
-  const reps = repDeltas(tline, range);
-  const repPositive = Object.fromEntries(Object.entries(reps).filter(([, n]) => n > 0));
-  const wrong = postures.size > 0 || flags.size > 0 || Object.keys(repPositive).length > 0;
+  const wrong = postures.size > 0 || flags.size > 0 || Object.keys(reps).length > 0;
   return {
     posture: postures.size ? [...postures][0] : null,
     postures: [...postures],
     flags: [...flags],
-    reps: repPositive,
+    reps,
     wrong,
     frames,
     wrongFrames,
@@ -562,6 +580,8 @@ const SIGNAL_GETTERS = {
   // 蹲下实际用的是单腿竖直延伸（背身远侧腿常被挡）；两侧平均的 leg_vertical 只在 pick 缺失时兜底
   leg_vertical_pick: (s) => s.leg_vertical_pick,
   hip_knee_drop: (s) => s.hip_knee_drop,
+  // 腿证据可信度：>0.3 时 legs_trusted=false、蹲下会弃权。失败区间必须能看见这一列。
+  knee_above_hip_pick: (s) => s.knee_above_hip_pick,
   elev_L: (s) => s.armPose.elev_L,
   elev_R: (s) => s.armPose.elev_R,
   elev_torso_L: (s) => s.armPose.elev_torso_L,
@@ -703,6 +723,9 @@ function segmentTrack(seg, range, frames, tctx, fallbackTimeline) {
     const want = Number(seg.track);
     if (!Number.isFinite(want)) return { error: `非法 track：${seg.track}` };
     const row = fallbackTimeline.find((r) => !r.empty);
+    // 整份素材一帧都没检出：track 无从校验。既可能是 label.track 写错，也可能是模型全漏，
+    // 关键点层分不出来；继续按 FN 计，但把「无法校验」带到结果与报告里，别让它看起来像校验过。
+    if (!row) return { id: null, unverified: true };
     const actual = row?.person?.track_id;
     const actualUid = row?.person?.track_uid;
     // 旧导出没有 person；单人素材只有一个 track，按 0 处理（与 persons[0].track_id 一致）。
@@ -744,6 +767,9 @@ export function evaluateClip(frames, labels, timeline, opts = {}) {
   const clipScene = normalizeScene(labels.scene);
 
   const results = [];
+  // 与 results 平行保存原始 segment：head/ppe 辅助段会被跳过，不能再按 segments[i] 回取，
+  // 否则混排 labels 时后面所有段的 scene / conditions 都会错位。
+  const resultSegments = [];
   // 逐帧手势状态：只在这份素材真的标了手势/none 时才算。多人按 track 各缓存一份。
   const gfByTrack = new Map();
   const gestures = (track = null) => {
@@ -753,13 +779,14 @@ export function evaluateClip(frames, labels, timeline, opts = {}) {
   };
   for (const seg of segments) {
     const { action, expect, side, sideError } = parseSegment(seg);
+    const push = (r) => { results.push(r); resultSegments.push(seg); };
     // head / ppe 段归各自的评估器；主评估器不看，也不把它算成失败。
     if (AUX_SEGMENT_ACTIONS.has(action)) continue;
     const range = resolveRange(seg, frames);
     const ctx = rangeContext(frames, range);
     const sideErr = sideIssue(action, side, sideError);
     if (sideErr) {
-      results.push({
+      push({
         type: 'unknown', action, expect, range, pass: false,
         error: sideErr, fail: ctx,
         ...(side ? { side } : {}),
@@ -769,7 +796,7 @@ export function evaluateClip(frames, labels, timeline, opts = {}) {
     }
     const picked = segmentTrack(seg, range, frames, tctx, timeline);
     if (picked.error) {
-      results.push({
+      push({
         type: 'unknown', action, expect, range, pass: false,
         error: picked.error, fail: ctx,
         ...(side ? { side } : {}),
@@ -778,12 +805,16 @@ export function evaluateClip(frames, labels, timeline, opts = {}) {
       continue;
     }
     const track = picked.id;
-    const trackExtra = { ...(tctx.multi ? { track } : {}), ...(side ? { side } : {}) };
+    const trackExtra = {
+      ...(tctx.multi ? { track } : {}),
+      ...(side ? { side } : {}),
+      ...(picked.unverified ? { trackUnverified: true } : {}),
+    };
     // 该 track 的逐帧时间线（与 frames 逐下标对齐；缺席帧是 empty）。
     const tline = tctx.multi && track != null ? tctx.tracks.get(track) : timeline;
 
     if (action === GESTURE) {
-      results.push({ ...evalGestureSegment(seg, expect, range, frames, gestures(track), ctx), ...trackExtra });
+      push({ ...evalGestureSegment(seg, expect, range, frames, gestures(track), ctx), ...trackExtra });
       continue;
     }
 
@@ -800,10 +831,14 @@ export function evaluateClip(frames, labels, timeline, opts = {}) {
         r.fail = {
           ...ctx,
           signals: sigStats(tline, range, ['uprightness', 'knee']),
-          falseAlarms: [...a.postures, ...a.flags],
+          falseAlarms: [
+            ...a.postures,
+            ...a.flags,
+            ...Object.entries(a.reps).map(([k, n]) => `${k}×${n}`),
+          ],
         };
       }
-      results.push(r);
+      push(r);
       continue;
     }
 
@@ -817,13 +852,13 @@ export function evaluateClip(frames, labels, timeline, opts = {}) {
       const pass = expect ? Math.abs(got - want) <= tol : got <= 0;
       const r = { type: 'rep', action, expect, range, want, got, pass, ...trackExtra };
       if (!pass) r.fail = { ...ctx, signals: sigStats(tline, range, SIGNALS_FOR[action]) };
-      results.push(r);
+      push(r);
       continue;
     }
 
     const series = seriesOf(tline, action, side);
     if (!series) {
-      results.push({
+      push({
         type: 'unknown', action, expect, range, pass: false,
         error: `未知动作名 ${action}`, fail: ctx, ...trackExtra,
       });
@@ -872,14 +907,14 @@ export function evaluateClip(frames, labels, timeline, opts = {}) {
       }
     }
 
-    results.push(r);
+    push(r);
   }
 
   // 场景标签与条件桶：所有段都带，报告按标签分组，也用来回答
   // 「准确率在哪一档可见性/朝向下掉下去」。unknown 段的 range 可能非法，跳过条件计算。
   for (let i = 0; i < results.length; i++) {
     const r = results[i];
-    const seg = segments[i];
+    const seg = resultSegments[i];
     r.scene = mergeSceneLabels(clipScene, seg?.scene);
     if (r.type === 'unknown') continue;
     const tline = tctx.multi && r.track != null ? (tctx.tracks.get(r.track) || timeline) : timeline;
@@ -899,6 +934,18 @@ export function evaluateClip(frames, labels, timeline, opts = {}) {
   }
 
   const handsonly = handsOnlyStats(frames);
+  // 整份素材有没有检出过一个人：0 检出时所有段只能按 FN/弃权计，track 标注也无从校验，
+  // 报告必须显式说清楚，否则「模型全漏」和「label.track 写错」看起来一模一样。
+  const detectedFrames = timeline.reduce((n, r) => n + (r && !r.empty ? 1 : 0), 0);
+  // 人·秒：多人素材的抖动率要以「人·分钟」为分母，否则两个人各抖一次被算成同一段时间里
+  // 抖了两次，跨素材（1 人 / 2 人）比较时直接翻倍。按每个 track 的在场帧占比折算。
+  const person_s = tctx.multi
+    ? +[...tctx.tracks.values()].reduce((s, rows) => {
+      if (!rows.length) return s;
+      const present = rows.reduce((n, r) => n + (r && !r.empty ? 1 : 0), 0);
+      return s + (present / rows.length) * span / 1000;
+    }, 0).toFixed(2)
+    : null;
   return {
     clip: labels.name || labels.clip || null,
     camera: labels.camera ?? null,
@@ -909,6 +956,8 @@ export function evaluateClip(frames, labels, timeline, opts = {}) {
     scene: clipScene,
     frames: frames.length,
     duration_s: +(span / 1000).toFixed(2),
+    detectedFrames,
+    ...(person_s !== null ? { person_s } : {}),
     activity,
     // 只有真的出现 hands_only 帧时才带：没有这条路径的旧素材不产生额外的 0 行。
     ...(handsonly.frames ? { handsOnly: handsonly } : {}),
@@ -1166,7 +1215,7 @@ export function abstainSummary(clips) {
   const out = {
     segments: 0, passed: 0, failed: 0, frames: 0, wrongFrames: 0,
     passRate: null, wrongFrameRate: null,
-    wrongPosture: {}, wrongFlags: {},
+    wrongPosture: {}, wrongFlags: {}, wrongReps: {},
   };
   for (const c of clips || []) {
     for (const s of c.segments || []) {
@@ -1177,6 +1226,9 @@ export function abstainSummary(clips) {
       out.wrongFrames += s.asserted?.wrongFrames || 0;
       for (const p of s.asserted?.postures || []) out.wrongPosture[p] = (out.wrongPosture[p] || 0) + 1;
       for (const f of s.asserted?.flags || []) out.wrongFlags[f] = (out.wrongFlags[f] || 0) + 1;
+      for (const [id, n] of Object.entries(s.asserted?.reps || {})) {
+        out.wrongReps[id] = (out.wrongReps[id] || 0) + n;
+      }
     }
   }
   if (out.segments) out.passRate = +(out.passed / out.segments).toFixed(3);
@@ -1261,64 +1313,84 @@ export function postureConfusion(timeline, labels, frames) {
   const labelsList = [...POSTURE_IDS, 'none', ABSTAIN];
   const idx = new Map(labelsList.map((v, i) => [v, i]));
   const matrix = labelsList.map(() => labelsList.map(() => 0));
-  const truth = new Array(timeline.length).fill(null);
-  // 每帧用哪条时间线做预测：多人时按段的 track 取，单人恒为扁平 timeline。
-  const predRows = new Array(timeline.length).fill(null);
+  // 每帧真值按 track 分开存：多人素材里 track 1 站、track 2 坐可以同时成立，
+  // 不能把它们当成「同一帧被标成两个姿态」的标注冲突。单人用 null 作唯一键。
+  const truthByFrame = new Array(timeline.length).fill(null);
+  const predByFrame = new Array(timeline.length).fill(null);
   const tctx = timelineContext(timeline);
   let negatedSkipped = 0;
 
-  const assign = (range, value, row = timeline) => {
+  const assign = (range, value, row, key) => {
     for (let i = 0; i < timeline.length; i++) {
       const r = row[i];
       if (!r || r.ts < range[0] || r.ts > range[1]) continue;
-      if (truth[i] === null) { truth[i] = value; predRows[i] = row; }
-      else if (truth[i] !== value) truth[i] = AMBIGUOUS;
+      let truth = truthByFrame[i];
+      if (!truth) {
+        truth = new Map();
+        truthByFrame[i] = truth;
+        predByFrame[i] = new Map();
+      }
+      const cur = truth.get(key);
+      if (cur === undefined) { truth.set(key, value); predByFrame[i].set(key, row); }
+      else if (cur !== value) truth.set(key, AMBIGUOUS);
     }
   };
 
   for (const seg of labels.segments || []) {
-    const { action, expect } = parseSegment(seg);
+    const { action, expect, side, sideError } = parseSegment(seg);
     const isPosture = POSTURE_IDS.includes(action);
     const isNone = action === NO_ACTIVITY;
     const isAbstain = action === ABSTAIN;
     if (!isPosture && !isNone && !isAbstain) continue;
+    // side 只对逐侧手臂动作有效；姿态/弃权段写 side 会在 evaluateClip 里报 unknown，
+    // 混淆矩阵不能再把它当真值用。
+    if (sideError || side) continue;
     let range;
     try { range = resolveRange(seg, frames); } catch { continue; }
-    // 多人：段写了 track（uid 优先）就看那个人的预测，否则回退主目标（段起点面积最大者）。
+    // 多人：段写了 track（uid 优先）就看那个人的预测；track 不存在时跳过，
+    // 不要拿主目标的预测顶替——那是把标注错误算成模型对/错。
     let row = timeline;
+    let key = null;
     if (tctx.multi) {
       const picked = segmentTrack(seg, range, frames, tctx, timeline);
-      if (!picked.error && picked.id != null) row = tctx.tracks.get(picked.id) || timeline;
+      if (picked.error) continue;
+      key = picked.id;
+      row = tctx.tracks.get(key) || timeline;
     }
-    if (isNone) { assign(range, 'none', row); continue; }
-    if (isAbstain) { assign(range, ABSTAIN, row); continue; }
-    if (!expect) { negatedSkipped += countTimelineFrames(timeline, range); continue; }
-    assign(range, action, row);
+    if (isNone) { assign(range, 'none', row, key); continue; }
+    if (isAbstain) { assign(range, ABSTAIN, row, key); continue; }
+    if (!expect) { negatedSkipped += countTimelineFrames(row, range); continue; }
+    assign(range, action, row, key);
   }
 
   let counted = 0;
   let emptySkipped = 0;
   let ambiguous = 0;
   for (let i = 0; i < timeline.length; i++) {
-    if (truth[i] === null) continue;
-    if (truth[i] === AMBIGUOUS) { ambiguous++; continue; }
-    const r = (predRows[i] || timeline)[i];
-    if (!r || r.empty || !r.act) { emptySkipped++; continue; }
-    let pred;
-    if (truth[i] === ABSTAIN) {
-      // 弃权行的「正确」= 没有确定姿态（null 或 upper_* 推断都算）。
-      // 确定姿态才是误断言，落在该姿态的列上，便于看出「该弃权时硬判成了什么」。
-      pred = DEFINITE_POSTURES.includes(r.act.postureId) ? r.act.postureId : ABSTAIN;
-    } else {
-      pred = POSTURE_IDS.includes(r.act.postureId) ? r.act.postureId : 'none';
+    const truth = truthByFrame[i];
+    if (!truth) continue;
+    for (const [key, value] of truth) {
+      if (value === AMBIGUOUS) { ambiguous++; continue; }
+      const r = (predByFrame[i]?.get(key) || timeline)[i];
+      if (!r || r.empty || !r.act) { emptySkipped++; continue; }
+      let pred;
+      if (value === ABSTAIN) {
+        // 弃权行的「正确」= 没有确定姿态（null 或 upper_* 推断都算）。
+        // 确定姿态才是误断言，落在该姿态的列上，便于看出「该弃权时硬判成了什么」。
+        pred = DEFINITE_POSTURES.includes(r.act.postureId) ? r.act.postureId : ABSTAIN;
+      } else {
+        pred = POSTURE_IDS.includes(r.act.postureId) ? r.act.postureId : 'none';
+      }
+      matrix[idx.get(value)][idx.get(pred)]++;
+      counted++;
     }
-    matrix[idx.get(truth[i])][idx.get(pred)]++;
-    counted++;
   }
 
   return {
     labels: labelsList, matrix, frames: counted,
     emptySkipped, ambiguous, negatedSkipped,
+    // counted 是「人帧」：多人素材每帧每 track 各算一次，报告不能说「共 N 帧」。
+    multi: tctx.multi,
     labeledFrames: counted + emptySkipped + ambiguous,
   };
 }
@@ -1326,7 +1398,7 @@ export function postureConfusion(timeline, labels, frames) {
 export function mergeConfusions(list) {
   const labelsList = [...POSTURE_IDS, 'none', ABSTAIN];
   const matrix = labelsList.map(() => labelsList.map(() => 0));
-  const out = { labels: labelsList, matrix, frames: 0, emptySkipped: 0, ambiguous: 0, negatedSkipped: 0, labeledFrames: 0 };
+  const out = { labels: labelsList, matrix, frames: 0, emptySkipped: 0, ambiguous: 0, negatedSkipped: 0, labeledFrames: 0, multi: false };
   for (const c of list) {
     for (let i = 0; i < matrix.length; i++) {
       for (let j = 0; j < matrix[i].length; j++) matrix[i][j] += c.matrix[i][j];
@@ -1336,18 +1408,27 @@ export function mergeConfusions(list) {
     out.ambiguous += c.ambiguous;
     out.negatedSkipped += c.negatedSkipped;
     out.labeledFrames += c.labeledFrames;
+    out.multi = out.multi || !!c.multi;
   }
   return out;
 }
 
+/**
+ * 共现矩阵的列：默认不含上下文事件。
+ * nearEquipment 只回答「人在设备旁」，不是手臂动作（与 culprits/none 反例同一口径）；
+ * 把它放进「手臂共现」会让列名暗示一个不存在的手臂状态。需要历史对齐时传 includeContext。
+ */
+const coocLabels = (includeContext) => (includeContext ? [...FLAG_IDS] : [...ARM_ONLY_FLAG_IDS]);
+
 /** 手臂 flag 共现矩阵：matrix[i][j] = 第 i、j 个 flag 同时为真的帧数。 */
-export function armCooccurrence(timeline) {
-  const labels = [...FLAG_IDS];
+export function armCooccurrence(timeline, { includeContext = false } = {}) {
+  const labels = coocLabels(includeContext);
   const matrix = labels.map(() => labels.map(() => 0));
   let frames = 0;
   // 多人时逐 track 统计：扁平 timeline 是「每帧主目标」，会把两个人的手臂旗标
   // 拼到同一帧里，算出根本不存在的同现。
-  const sources = timeline && timeline.tracks instanceof Map ? [...timeline.tracks.values()] : [timeline];
+  const multi = !!(timeline && timeline.tracks instanceof Map);
+  const sources = multi ? [...timeline.tracks.values()] : [timeline];
   for (const tl of sources) {
     for (const r of tl) {
       if (r.empty || !r.act) continue;
@@ -1357,20 +1438,29 @@ export function armCooccurrence(timeline) {
       for (const i of on) for (const j of on) matrix[i][j]++;
     }
   }
-  return { labels, matrix, frames };
+  // frames 是「人帧」：多人素材每个 track 各数一遍，报告要按人帧标注。
+  return {
+    labels, matrix, frames, multi,
+    ...(includeContext ? {} : { excludedContext: [...CONTEXT_FLAG_IDS] }),
+  };
 }
 
-export function mergeArms(list) {
-  const labels = [...FLAG_IDS];
+export function mergeArms(list, { includeContext = false } = {}) {
+  const labels = coocLabels(includeContext);
   const matrix = labels.map(() => labels.map(() => 0));
   let frames = 0;
+  let multi = false;
   for (const a of list) {
     for (let i = 0; i < matrix.length; i++) {
       for (let j = 0; j < matrix[i].length; j++) matrix[i][j] += a.matrix[i][j];
     }
     frames += a.frames;
+    multi = multi || !!a.multi;
   }
-  return { labels, matrix, frames };
+  return {
+    labels, matrix, frames, multi,
+    ...(includeContext ? {} : { excludedContext: [...CONTEXT_FLAG_IDS] }),
+  };
 }
 
 // —— 分组统计 -----------------------------------------------------------
@@ -1431,6 +1521,14 @@ export function groupSummaries(clips, key) {
 export function temporalStats(clips) {
   const totalMs = clips.reduce((s, c) => s + (Number.isFinite(c.duration_s) ? c.duration_s * 1000 : 0), 0);
   const minutes = totalMs / 60000;
+  // 抖动的分母：多人素材用「人·分钟」（各 track 在场时长之和），否则 2 人素材的翻转次数
+  // 直接除以 1 人份的时间轴，跨素材比较会显得「比单人抖一倍」——那只是人多了。
+  // 单人素材没有 person_s，分母与旧口径完全相同，历史数字不变。
+  const personMs = clips.reduce((s, c) => s + (Number.isFinite(c.person_s)
+    ? c.person_s * 1000
+    : (Number.isFinite(c.duration_s) ? c.duration_s * 1000 : 0)), 0);
+  const personMinutes = personMs / 60000;
+  const multiTrack = clips.some((c) => Number.isFinite(c.person_s));
   const runs = new Map();
   const labeled = new Set();
   const latencies = new Map();
@@ -1456,7 +1554,7 @@ export function temporalStats(clips) {
       return {
         action,
         runs: n,
-        perMinute: minutes > 0 ? +(n / minutes).toFixed(2) : null,
+        perMinute: personMinutes > 0 ? +(n / personMinutes).toFixed(2) : null,
       };
     })
     .filter((r) => r.runs > 0 || labeled.has(r.action))
@@ -1478,7 +1576,13 @@ export function temporalStats(clips) {
     };
   }).sort((a, b) => b.n - a.n || a.action.localeCompare(b.action));
 
-  return { minutes: +minutes.toFixed(3), flicker, latency };
+  return {
+    minutes: +minutes.toFixed(3),
+    // 只在多人素材出现时带这两个字段：旧报告/快照逐字不变。
+    ...(multiTrack ? { personMinutes: +personMinutes.toFixed(3), multiTrack: true } : {}),
+    flicker,
+    latency,
+  };
 }
 
 export {

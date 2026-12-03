@@ -258,6 +258,10 @@ export const DEFAULT_PARAMS = {
         // 人体框竖直门：挡掉横向的手臂/设备特写；但也会挡掉「只见手臂」的真作业镜头。
         // refuel 演示片可关掉换取召回，代价是特写误报会变多（见 docs/signals.md）。
         requireUprightBox: true,
+        // 竖直门的判据：false=严格「框高于宽」；true=允许宽框（只要 uprightness 明确朝上，
+        // 与 upper_body 同一套放宽逻辑）。伏在设备上作业时人框常比高还宽，严格门会让
+        // 整段 near 消失；放宽后仍由 minOverlap / 肩可见度 / 有效性门挡特写。
+        uprightBoxRelaxed: false,
         // 没有设备框时是否退回 ROI。null = 跟随 operating.equipmentFallbackRoi（旧行为）；
         // 显式 true/false 可以让 nearEquipment 独立于 operating：operating 需要「手在设备上」
         // 的强证据，可以失败即不判；nearEquipment 只回答「人站在设备区域里」，跟着关会让它

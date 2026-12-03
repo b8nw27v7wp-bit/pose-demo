@@ -7,7 +7,7 @@ import { activeRanges } from './replay.mjs';
 import { rowLabel } from './gates.mjs';
 
 /** 逐帧表：标注时对着视频看，比凭空猜时间点可靠得多 */
-export function toTimeline(frames, timeline, every = 1) {
+function timelineTable(frames, timeline, every) {
   const lines = [];
   // 计数列只列还在用的 REP_ACTIONS（拿取 / 历史鼓掌）；蹲/俯卧撑已下线，别再写进表头。
   lines.push('| 视频秒 | 帧 | 膝角 | 肘角 | 直立 | 腿竖 | 抬臂L/R | 抬臂3D | 姿态 | 计数(掌/拿) | 手臂 | 手L | 手R |');
@@ -43,7 +43,20 @@ export function toTimeline(frames, timeline, every = 1) {
       + ` | ${r.act.reps.clap}/${r.act.reps.grasp} | ${on}`
       + ` | ${handShape(f, 'Left')} | ${handShape(f, 'Right')} |`);
   }
-  return lines.join('\n');
+  return lines;
+}
+
+export function toTimeline(frames, timeline, every = 1) {
+  // 多人导出逐 track 各出一张表：扁平 timeline 是「每帧面积最大的主目标」，
+  // 主目标一换人就会把两个人的行混在一起，标注时看不出该写哪个 track。
+  if (timeline && timeline.tracks instanceof Map) {
+    const lines = [];
+    for (const [track, rows] of timeline.tracks) {
+      lines.push(`## track ${track}`, '', ...timelineTable(frames, rows, every), '');
+    }
+    return lines.join('\n');
+  }
+  return timelineTable(frames, timeline, every).join('\n');
 }
 
 // 自动标注只写还在用的动作：评估仍接受 retired（历史 label），但草稿不该再生产它们。
@@ -75,7 +88,18 @@ function signalLabel(signals) {
 
 function expectationText(s) {
   if (s.type === 'rep') return `期望 ${s.want} 次，实测 ${s.got} 次`;
-  if (s.type === 'unknown') return `未知动作名 ${s.action}`;
+  if (s.type === 'abstain') {
+    const a = s.asserted || {};
+    const parts = [
+      ...(a.postures || []),
+      ...(a.flags || []),
+      ...Object.entries(a.reps || {}).map(([k, n]) => `${k}×${n}`),
+    ];
+    return parts.length ? `应弃权，实测硬判：${parts.join(', ')}` : '应弃权，实测无误判';
+  }
+  // unknown 不一定是“动作名写错”：side 写在不支持的动作上、track 不存在也会走这里。
+  // 以前统一写“未知动作名”，会把真实的标注错误藏掉。
+  if (s.type === 'unknown') return s.error || `未知动作名 ${s.action}`;
   if (s.type === 'gesture') {
     if (s.error) return s.error;
     const hand = s.hand === 'ANY' ? '任意手' : s.hand;
@@ -87,6 +111,10 @@ function expectationText(s) {
 }
 
 function evidenceText(s) {
+  if (s.type === 'abstain') {
+    const parts = s.fail?.falseAlarms || [];
+    return parts.length ? parts.join(', ') : '—';
+  }
   if (s.type === 'gesture' && !s.error) {
     const st = s.stats;
     const parts = [];
@@ -170,9 +198,11 @@ function renderGates(gates, lines) {
       const src = v.kind === 'baseline' ? `baseline ${v.baseline}`
         : v.kind === 'baseline_unmatched' ? 'baseline 未匹配'
           : v.kind === 'baseline_empty' ? 'baseline 为空'
-            : v.kind === 'missing' ? '缺少数据'
-              : v.kind === 'loso' ? '留一人'
-                : v.kind === 'min' ? '绝对门槛' : '上限';
+            : v.kind === 'baseline_no_metrics' ? 'baseline 无可比指标'
+              : v.kind === 'baseline_missing' ? 'baseline 有、当前无'
+                : v.kind === 'missing' ? '缺少数据'
+                  : v.kind === 'loso' ? '留一人'
+                    : v.kind === 'min' ? '绝对门槛' : '上限';
       const side = v.side ? `/${v.side}` : '';
       const name = v.track != null ? `#${v.track} ${v.action}${side}` : `${v.action}${side}`;
       lines.push(`| ${name} | ${v.metric} | ${v.value ?? '—'} | ${v.threshold ?? '—'} | ${src} |`);
@@ -256,6 +286,11 @@ function renderFitProfile(fitProfile, lines) {
   }
   lines.push('| 参数 | 拟合值 |', '|---|---|');
   for (const [k, v] of rows) lines.push(`| \`${k}\` | ${v} |`);
+  const sources = fitProfile.sources || [];
+  if (sources.length) {
+    lines.push('', '| 来源分位桶 | n | P5 | P95 |', '|---|---|---|---|');
+    for (const s of sources) lines.push(`| ${s.key} | ${s.n} | ${s.p5} | ${s.p95} |`);
+  }
   lines.push('',
     '> 只翻译了有信号来源、方向明确的阈值；`onHips` / `head` / `carry` 的距离阈值、',
     '> 有符号方位角与 2D/3D 分支开关仍需人工看分位表决定。写入 profile 前请复核。', '');
@@ -269,7 +304,8 @@ function renderConfusion(conf, lines) {
   if (!p || !p.frames) {
     lines.push('没有可用的姿态标注帧（只标了手臂/计数时不会生成）。', '');
   } else {
-    lines.push(`行 = 标注，列 = 判定，共 ${p.frames} 帧；对角线是判对。`, '');
+    // 多人素材的计数单位是「人帧」：同一帧里两个人各算一次，写「帧」会让人以为分母是视频帧。
+    lines.push(`行 = 标注，列 = 判定，共 ${p.frames} ${p.multi ? '人帧（多人素材逐 track 各计一次）' : '帧'}；对角线是判对。`, '');
     lines.push(`| 标注 \\ 判定 | ${p.labels.join(' | ')} | 合计 | 行召回 |`);
     lines.push(`|---|${p.labels.map(() => '---').join('|')}|---|---|`);
     for (let i = 0; i < p.labels.length; i++) {
@@ -286,8 +322,13 @@ function renderConfusion(conf, lines) {
   const a = conf.arms;
   if (a && a.frames) {
     lines.push('## 手臂共现（帧级）', '');
-    lines.push(`matrix[i][j] = 第 i、j 个动作同时为真的帧数（共 ${a.frames} 帧）。`
+    lines.push(`matrix[i][j] = 第 i、j 个动作同时为真的帧数（共 ${a.frames} ${a.multi ? '人帧' : '帧'}）。`
       + '手臂是多标签、可以同时成立，不能做混淆矩阵。', '');
+    const excluded = a.excludedContext || [];
+    if (excluded.length) {
+      lines.push(`> 上下文事件 ${excluded.join('、')} 不计入：它只回答「人在设备旁」，不是手臂动作`
+        + '（与 none/noArm 反例、清单覆盖度同一口径）。', '');
+    }
     lines.push(`| | ${a.labels.join(' | ')} |`);
     lines.push(`|---|${a.labels.map(() => '---').join('|')}|`);
     for (let i = 0; i < a.labels.length; i++) {
@@ -356,8 +397,10 @@ function renderAbstain(a, lines) {
     + `（误断言率 ${a.wrongFrameRate ?? '—'}）`);
   const wrongPosture = Object.entries(a.wrongPosture || {}).sort((x, y) => y[1] - x[1]);
   const wrongFlags = Object.entries(a.wrongFlags || {}).sort((x, y) => y[1] - x[1]);
+  const wrongReps = Object.entries(a.wrongReps || {}).sort((x, y) => y[1] - x[1]);
   if (wrongPosture.length) lines.push(`- 误断言姿态：${wrongPosture.map(([k, n]) => `${k}×${n}`).join('、')}`);
   if (wrongFlags.length) lines.push(`- 误断言手臂：${wrongFlags.map(([k, n]) => `${k}×${n}`).join('、')}`);
+  if (wrongReps.length) lines.push(`- 误断言计数：${wrongReps.map(([k, n]) => `${k}×${n}`).join('、')}`);
   lines.push('', '> `upper_upright` / `upper_lean` 是上半身推断，弃权段允许出现；'
     + '只有 stand/sit/crouch 和手臂动作才算硬判。', '');
 }
@@ -403,7 +446,8 @@ function renderConditions(cond, lines) {
 function renderTemporal(t, lines) {
   if (!t || (!t.latency.length && !t.flicker.length)) return;
   lines.push('## 事件时延与抖动', '');
-  lines.push(`已标注素材总时长 ${t.minutes} 分钟。`, '');
+  lines.push(`已标注素材总时长 ${t.minutes} 分钟。`
+    + (t.multiTrack ? `多人素材按人·分钟折算计抖动（共 ${t.personMinutes} 人·分钟）。` : ''), '');
 
   lines.push('### 事件时延（标签起点 → 首次判定为真）', '');
   if (!t.latency.length) {
@@ -426,7 +470,8 @@ function renderTemporal(t, lines) {
     for (const r of t.flicker) {
       lines.push(`| ${r.action} | ${r.runs} | ${r.perMinute ?? '—'} |`);
     }
-    lines.push('', '> 翻转 = 该动作从 off 变为 on 的次数（一个连续状态段算一次）。数值越大判定越不稳。', '');
+    lines.push('', '> 翻转 = 该动作从 off 变为 on 的次数（一个连续状态段算一次）。数值越大判定越不稳。'
+      + (t.multiTrack ? '多人素材的「次/分钟」以人·分钟为分母（各 track 在场时长之和），不是视频分钟。' : ''), '');
   }
 }
 
@@ -459,7 +504,12 @@ export function toMarkdown(report) {
   if (report.mode === 'compare') return toCompareMarkdown(report);
   const lines = [];
   lines.push('# 姿态动作评估报告', '');
-  lines.push(`- 素材：${report.clips.length} 段，共 ${report.totalFrames} 帧`);
+  // 段数/帧数必须同口径：clips 只有带 labels 的素材，totalFrames 却包含被跳过的无 labels 帧。
+  // 以前写成「N 段，共 M 帧」，M 里的未评估帧没人认领。
+  const evaluated = Number.isFinite(report.evaluatedFrames) ? report.evaluatedFrames : report.totalFrames;
+  const unlabeled = Math.max(0, (report.totalFrames || 0) - evaluated);
+  lines.push(`- 素材：${report.clips.length} 段标注，共 ${evaluated} 帧`
+    + (unlabeled ? `；另有 ${unlabeled} 帧没有 labels，未参与评估` : ''));
   lines.push(`- profile：${report.profile || '默认阈值'}`);
   if (report.paramsHash) lines.push(`- 参数指纹：${report.paramsHash}`);
   if (report.profileModel) lines.push(`- profile 声明模型：${report.profileModel}`);
@@ -467,6 +517,7 @@ export function toMarkdown(report) {
   if (report.modelWarning) lines.push(`- ⚠ **${report.modelWarning}**`);
   if (report.objects?.length) lines.push(`- 物体模型：${report.objects.map(formatObject).join('、')}`);
   if (report.objectWarning) lines.push(`- ⚠ **${report.objectWarning}**`);
+  for (const w of report.scanWarnings || []) lines.push(`- ⚠ ${w}`);
   lines.push(`- 生成时间：${new Date().toISOString()}`, '');
 
   lines.push('## 按动作汇总', '');
@@ -508,6 +559,12 @@ export function toMarkdown(report) {
     ].filter(Boolean).join(' · ');
     if (meta) lines.push(meta);
     lines.push(`通过 ${c.segments.length - bad.length}/${c.segments.length}`);
+    // 0 检出 = 模型整整一段没输出：所有段按 FN 计，但 track 标注无法校验。
+    // 不写这句，「label.track 写错」和「模型全漏」在报告里长得一模一样。
+    if (c.detectedFrames === 0) {
+      lines.push('', `> ⚠ 整段 0 检出（${c.frames} 帧里一个人都没检出）：段按 FN / 弃权计，`
+        + '`track` 标注无法校验。先确认模型是否真的跑起来、导出是否完整，再谈准确率。');
+    }
     if (bad.length) {
       lines.push('', '| 动作 | 期望/实测 | 区间 | 帧 | 关键信号（min/中位/max） | 实际出现 / 误报来源 |');
       lines.push('|---|---|---|---|---|---|');
@@ -590,7 +647,11 @@ export function toCompareMarkdown(report) {
   if (report.a.models?.length) lines.push(`- 数据模型：${report.a.models.join('、')}`);
   if (report.a.modelWarning) lines.push(`- ⚠ **A：${report.a.modelWarning}**`);
   if (report.b.modelWarning) lines.push(`- ⚠ **B：${report.b.modelWarning}**`);
-  lines.push(`- 素材：${report.totalFrames} 帧 / ${report.clipCount} 段标注`);
+  for (const w of report.scanWarnings || []) lines.push(`- ⚠ ${w}`);
+  const evaluated = Number.isFinite(report.evaluatedFrames) ? report.evaluatedFrames : report.totalFrames;
+  const unlabeled = Math.max(0, (report.totalFrames || 0) - evaluated);
+  lines.push(`- 素材：${report.clipCount} 段标注，共 ${evaluated} 帧`
+    + (unlabeled ? `；另有 ${unlabeled} 帧没有 labels，未参与评估` : ''));
   lines.push(`- 生成时间：${new Date().toISOString()}`, '');
 
   lines.push('## 指标差异（Δ = B − A）', '');
@@ -658,37 +719,54 @@ export function autoLabelClip(frames, timeline, { name = null, mergeMs = 500, mi
     if (!(b > a)) return;
     segments.push({ action, ...timeFields(frames, a, b), ...extra });
   };
-
-  for (const id of POSTURE_IDS) {
-    for (const [a, b] of activeRanges(seriesOf(timeline, id), mergeMs)) {
-      if (b - a >= minMs) add(id, a, b);
-    }
-  }
-  for (const id of LABEL_FLAG_IDS) {
-    for (const [a, b] of activeRanges(seriesOf(timeline, id), mergeMs)) {
-      if (b - a >= minMs) add(id, a, b);
-    }
-  }
-  for (const id of LABEL_REP_IDS) {
-    // 周期起点只能**向前**记：PhaseSequence 计数的同一帧就把 index 归零，所以计数帧上的
-    // `repPhase` 已经属于下一周期（'reach'/'down'），拿 `endPhase`（'grasp'/'up'）往回找
-    // 永远找不到终点，多周期时起点会一路退到素材开头，段互相重叠。
-    // 计数器的相位名不统一：鼓掌是 down→up，拿取是 reach→grasp（PhaseSequence）。
-    const startPhase = id === 'grasp' ? 'reach' : 'down';
-    let prev = null;
-    let cycleStart = null;   // 本周期最早能观测到的一帧
-    for (let i = 0; i < timeline.length; i++) {
-      const r = timeline[i];
-      if (r.empty) { prev = null; cycleStart = null; continue; }
-      const n = r.act.reps[id];
-      const phase = r.act.repPhase?.[id];
-      if (prev === null) cycleStart = r.ts;   // 新一段观测的第一个非空帧
-      else if (phase === startPhase && n === prev && cycleStart === null) cycleStart = r.ts;
-      if (prev !== null && n > prev) {
-        add(id, cycleStart ?? r.ts, r.ts, { count: n - prev });
-        cycleStart = null;   // 下一次计数从计数后的第一个起步相位帧重新算
+  // 多人导出逐 track 生成草稿：扁平 timeline 是「每帧主目标」，主目标一换人
+  // 草稿就会把两个人的动作写进同一条时间线，且没有 track 字段。
+  // 段里写 track_uid（评估器 uid 优先），避免 id/uid 两套空间分叉后指错人。
+  const uidOfTrack = new Map();
+  for (const f of frames || []) {
+    for (const p of (f && Array.isArray(f.persons) ? f.persons : [])) {
+      if (p && p.track_uid != null && !uidOfTrack.has(p.track_id)) {
+        uidOfTrack.set(p.track_id, p.track_uid);
       }
-      prev = n;
+    }
+  }
+  const sources = timeline && timeline.tracks instanceof Map
+    ? [...timeline.tracks.entries()].map(([track, rows]) => ({ track, rows }))
+    : [{ track: null, rows: timeline }];
+
+  for (const { track, rows } of sources) {
+    const trackExtra = track == null ? {} : { track: uidOfTrack.get(track) ?? track };
+    for (const id of POSTURE_IDS) {
+      for (const [a, b] of activeRanges(seriesOf(rows, id), mergeMs)) {
+        if (b - a >= minMs) add(id, a, b, trackExtra);
+      }
+    }
+    for (const id of LABEL_FLAG_IDS) {
+      for (const [a, b] of activeRanges(seriesOf(rows, id), mergeMs)) {
+        if (b - a >= minMs) add(id, a, b, trackExtra);
+      }
+    }
+    for (const id of LABEL_REP_IDS) {
+      // 周期起点只能**向前**记：PhaseSequence 计数的同一帧就把 index 归零，所以计数帧上的
+      // `repPhase` 已经属于下一周期（'reach'/'down'），拿 `endPhase`（'grasp'/'up'）往回找
+      // 永远找不到终点，多周期时起点会一路退到素材开头，段互相重叠。
+      // 计数器的相位名不统一：鼓掌是 down→up，拿取是 reach→grasp（PhaseSequence）。
+      const startPhase = id === 'grasp' ? 'reach' : 'down';
+      let prev = null;
+      let cycleStart = null;   // 本周期最早能观测到的一帧
+      for (let i = 0; i < rows.length; i++) {
+        const r = rows[i];
+        if (r.empty) { prev = null; cycleStart = null; continue; }
+        const n = r.act.reps[id];
+        const phase = r.act.repPhase?.[id];
+        if (prev === null) cycleStart = r.ts;   // 新一段观测的第一个非空帧
+        else if (phase === startPhase && n === prev && cycleStart === null) cycleStart = r.ts;
+        if (prev !== null && n > prev) {
+          add(id, cycleStart ?? r.ts, r.ts, { count: n - prev, ...trackExtra });
+          cycleStart = null;   // 下一次计数从计数后的第一个起步相位帧重新算
+        }
+        prev = n;
+      }
     }
   }
 
@@ -711,21 +789,42 @@ export function autoLabelClip(frames, timeline, { name = null, mergeMs = 500, mi
 
 const shortHash = (h) => String(h).slice(0, 12);
 
-/** 从多份帧文件的 meta 里汇总物体模型；只去重、不推断。 */
+/**
+ * 从多份帧文件的 meta 里汇总物体模型；只去重、不推断。
+ *
+ * 去重键优先用**类别数组本身**，而不是 labelsHash：hash 会随指纹实现/构建版本变化
+ * （试点导出里同一套 ["panel","valve","gauge"] 就出现了两个 hash），只比 hash 会把
+ * 同一套类别误报成「跨模型」。旧导出的类别在 meta 顶层 labels，新导出在 objects.labels。
+ * 两者都没有时才退回 hash（只能假设 hash 相同即同一套）。
+ */
 export function objectsInfo(loaded) {
-  const metas = (loaded || [])
-    .map((i) => i && i.meta && i.meta.objects)
-    .filter((o) => o && typeof o === 'object' && !Array.isArray(o));
+  const entries = (loaded || [])
+    .map((i) => {
+      const o = i && i.meta && i.meta.objects;
+      if (!o || typeof o !== 'object' || Array.isArray(o)) return null;
+      // 三处来源按新→旧：objects.labels（本次起写入）、meta 顶层 labels（部分旧导出）、
+      // params.perception.objects.labels（试点那批导出实际写在这里）。
+      const rawLabels = Array.isArray(o.labels) ? o.labels
+        : Array.isArray(i.meta?.labels) ? i.meta.labels
+          : i.meta?.params?.perception?.objects?.labels;
+      const labels = Array.isArray(rawLabels) ? rawLabels.map(String) : null;
+      return {
+        backend: o.backend ?? null,
+        model: o.model ?? null,
+        inputSize: o.inputSize ?? null,
+        modelHash: o.modelHash ?? null,
+        labelsHash: o.labelsHash ?? null,
+        labels,
+      };
+    })
+    .filter(Boolean);
   const byKey = new Map();
-  for (const o of metas) {
-    const item = {
-      backend: o.backend ?? null,
-      model: o.model ?? null,
-      inputSize: o.inputSize ?? null,
-      modelHash: o.modelHash ?? null,
-      labelsHash: o.labelsHash ?? null,
-    };
-    byKey.set([item.backend, item.model, item.inputSize, item.modelHash, item.labelsHash].join('|'), item);
+  for (const item of entries) {
+    const sig = Array.isArray(item.labels)
+      ? `labels=${JSON.stringify(item.labels)}`
+      : `labelsHash=${item.labelsHash}`;
+    const key = [item.backend, item.model, item.inputSize, item.modelHash, sig].join('|');
+    if (!byKey.has(key)) byKey.set(key, item);
   }
   const models = [...byKey.values()];
   const warning = models.length > 1
@@ -739,7 +838,9 @@ export function formatObject(o) {
   const parts = [`${o.backend ?? '?'}/${o.model ?? '?'}`];
   if (o.inputSize) parts.push(`@${o.inputSize}`);
   if (o.modelHash) parts.push(`sha256:${shortHash(o.modelHash)}`);
-  if (o.labelsHash) parts.push(`labels:${shortHash(o.labelsHash)}`);
+  // 有类别名就写名字（能直接看出两份导出差在哪），没有才退回 hash。
+  if (Array.isArray(o.labels) && o.labels.length) parts.push(`labels:${o.labels.join('/')}`);
+  else if (o.labelsHash) parts.push(`labels:${shortHash(o.labelsHash)}`);
   return parts.join(' ');
 }
 
