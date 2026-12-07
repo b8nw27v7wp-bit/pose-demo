@@ -298,7 +298,7 @@ const PARENT_IDX = Object.fromEntries(
  * 外推时允许「抬到 visMin」的肢体末端：只有上肢。
  *
  * 为什么只放上肢：腕/肘被身体挡住时，用最后骨长 + 父关节位置兜住，可以维持手臂信号的
- * 连续性（动作层本来就用 `extrapolated` 冻结计数）；下肢则相反——遮挡时把膝/踝
+ * 连续性（动作层据此标 `unreliable`）；下肢则相反——遮挡时把膝/踝
  * 「补」出来会让站/坐/蹲凭猜测成立，这是文档里明确禁止的失败模式（腿被桌子挡住被判蹲）。
  * 所以腿仍按原口径给低可见度，保持 fail-closed。
  */
@@ -1111,7 +1111,7 @@ export class SignalEngine {
     const raisedL = armUsableL && P('wrist_L')[1] < P('shoulder_L')[1] - raisedMargin * scale;
     const raisedR = armUsableR && P('wrist_R')[1] < P('shoulder_R')[1] - raisedMargin * scale;
 
-    // （挥手已随动作下线：腕部往返次数/幅度的历史窗口计算已删除）
+    // （挥手已删除：腕部往返次数/幅度的历史窗口计算已移除）
 
     // —— 手臂信号：肩→腕的方向与相对位置，全部尺度归一
     const wristL = P('wrist_L'), wristR = P('wrist_R');
@@ -1489,7 +1489,7 @@ export class SignalEngine {
     const pointDirL = pointDir(elevTorsoL, azimL, azimFrontL, shL, wristL, armStraight('L'));
     const pointDirR = pointDir(elevTorsoR, azimR, azimFrontR, shR, wristR, armStraight('R'));
 
-    // （抱臂 / 叉腰已随动作下线：crossed / on_hips 及其肘外张几何已删除）
+    // （抱臂 / 叉腰已删除：crossed / on_hips 及其肘外张几何都不再计算）
     // 张开双臂：两侧都接近水平且伸得够远。
     // 有 world 且启用 ratios 时，抬臂角也换 3D（elev_torso 与 2D elev 同为 0~180，0=向上）
     const ow = C.arm.openWide;
@@ -1499,7 +1499,7 @@ export class SignalEngine {
       && elevCmpL > ow.minElev && elevCmpL < ow.maxElev
       && elevCmpR > ow.minElev && elevCmpR < ow.maxElev
       && reachL > ow.minReach && reachR > ow.minReach;
-    // （鼓掌已随计数一起下线：胸高度门 chest_height 与 arm.chest 参数一并删除）
+    // （鼓掌已删除：胸高度门 chest_height 与 arm.chest 参数一并移除）
 
     // 下半身是否足以判站/坐：膝角与腿竖直比都要有值（两者都隐含膝/踝可见），
     // 而且腿的几何得可信——背身/下半身被挡时模型会把腿折进躯干，凑出来的膝角与
@@ -1674,7 +1674,7 @@ export class SignalEngine {
       shoulder_y: shoulderMid[1],
       hip_y: hipMid[1],
       ankle_y: ankleMid[1],
-      // 短时遮挡按最后速度外推的点；动作层在这期间冻结计数
+      // 短时遮挡按最后速度外推的点；动作层据此标 unreliable
       extrapolated: extrapolated.slice(),
       extrapolated_any: extrapolated.length > 0,
       // 本帧因角速度过大被剔除的角度名；动作层据此标 unreliable=angle_outlier

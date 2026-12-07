@@ -1659,11 +1659,11 @@ R12-2 的遗留：ROI 预算按「人数」而非推理次数计（2 人各缺�
 
 | 项 | 当前值（来源） |
 |---|---|
-| 姿态 | 4 个：`stand` / `sit` / `upper_upright` / `upper_lean`（`web/js/actions.js` 的 `ACTION_CATALOG`） |
-| 手臂 | 16 个 `ARM_ACTIONS`：面板 7（operating / oil_sample / **drain_sample** / reach / carry / point / arm_raised）+ 上下文 1（near_equipment）+ 隐藏可标注 3（arms_open / both_up / hand_head）+ 已下线 5（wave / crossed / hips / arm_front / arm_side） |
-| 计数 | 2 个 `REP_ACTIONS`：grasp 在用；clap 已 retired（仅历史数据评估） |
+| 姿态 | 5 个：`stand` / `sit` / `crouch` / `upper_upright` / `upper_lean`（`web/js/actions.js` 的 `ACTION_CATALOG`） |
+| 手臂 | 11 个 `ARM_ACTIONS`：面板 7（operating / oil_sample / **drain_sample** / reach / carry / point / arm_raised）+ 上下文 1（near_equipment）+ 隐藏可标注 3（arms_open / both_up / hand_head）；已无 retired 条目（挥手/抱臂/叉腰/前平举/侧平举已整套删除，见 §22.8） |
+| 计数 | 1 个 `REP_ACTIONS`：grasp（clap 已整套删除，见 §22.8） |
 | 手势 | 8 种 + unknown 弃权（`web/js/handshape.js` 的 `SHAPE_LABELS`） |
-| 回归 | `npm test` **1152 项全绿**（16 个套件，2026-11-17 接手轮实测。**这是 §19 快照的历史值**；合并后实测 1777 项 / 23 个套件（2026-12-03），见 §19.10–§19.16 与 README「验证」） |
+| 回归 | `npm test` **1772 项全绿**（23 个套件，2026-12-07 实测；历史上的 1152 项 / 16 套件是 §19 快照值，1777/1779 是 12-03 的值，别再当现状） |
 | 页面级 | `headless-check` / `headless-multi`（23 项）/ `headless-pose-switch`（11 项）需要 serve.py；`runs/`、`eval-data/`、`web/models/` 不进 git |
 
 ### 19.2 11-09 ~ 11-17 已落地
@@ -2430,6 +2430,10 @@ replay 的对照）；UI 视觉与交互；PPE/头部/手部关键点的精度�
 ---
 
 ## 22. 2026-12-03 全景评估（多智能体并行）
+
+> **口径基准日 2026-12-03**：本章表格与数字（含「1779 项测试」「16 个注册动作」）是当天的快照；
+> 之后 2026-12-07 删除了五个已下线动作与鼓掌计数，最新口径见 §22.8（`npm test` 1772、
+> `ARM_ACTIONS` 11、`REP_ACTIONS` 1）。读本章时请按日期理解，不要当现状。
 
 ### 22.1 方法与证据分级
 

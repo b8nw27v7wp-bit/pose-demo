@@ -67,7 +67,7 @@
     "angle_source": { "knee_L": "3d", "knee_R": "3d", "elbow_L": "2d", "...": "..." },
     // 本帧按最后速度外推的点。上肢末端（肘/腕）在外推 + 骨长约束生效（父关节可见、
     // 已有最后骨长）时可见度抬到 visMin，因此可能同时出现在角度/手臂信号里；
-    // 下肢仍保持不可见（fail-closed）。出现这些名字时动作层冻结计数，
+    // 下肢仍保持不可见（fail-closed）。出现这些名字时动作层会标 `unreliable`，
     // unreliable 会带 extrapolated。
     "extrapolated": [],
     "bones_ok": { "foreArm_L": true, "thigh_R": false, "...": true },
@@ -131,16 +131,13 @@
     }
   },
   "actions": {                      // 规则层输出
-    "posture": "stand",             // stand|sit|crouch|upper_upright|upper_lean；腿/髋证据不足时为 null。躺卧已下线
+    "posture": "stand",             // stand|sit|crouch|upper_upright|upper_lean；腿/髋证据不足时为 null。躺卧已删除
     "flags": {
-      "armRaised": false, "bothHandsUp": false, "waving": false, "crossed": false,
-      "onHips": false, "armsOpen": false, "handAtHead": false, "oilSample": false,
-      "drainSample": false,
+      "armRaised": false, "armsOpen": false, "bothHandsUp": false, "handAtHead": false,
+      "oilSample": false, "drainSample": false,
       "reaching": false, "carrying": false, "operating": false, "pointing": false,
-      "armFront": false, "armSide": false,
       // 逐侧粒度：单手动作额外给出是哪只手；聚合 flag 保持旧语义
       "armRaisedL": false, "armRaisedR": false,
-      "wavingL": false, "wavingR": false,
       "reachingL": false, "reachingR": false,
       "pointingL": false, "pointingR": false,
       "handAtHeadL": false, "handAtHeadR": false,

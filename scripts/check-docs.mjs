@@ -207,6 +207,43 @@ function checkNumbers(name, doc, re, expected) {
   }
 }
 
+// 5. 叙述口径：已删除的动作/字段不得被写成「现役」
+//    引擎里这些信号已经不存在，文档再写「仍由信号层输出」「仍留在引擎里」就是硬矛盾。
+{
+  const docs = [
+    'README.md', 'IDEA.md',
+    'docs/signals.md', 'docs/eval.md', 'docs/frame-schema.md',
+    'docs/data-collection.md', 'docs/multi-and-objects.md',
+  ];
+  const tokens = [
+    'arm_front_', 'arm_front ', 'armFront', 'arm_side_', 'armSide',
+    'on_hips', 'onHips', 'chest_height', 'wave_flips', 'wavingL', 'wavingR', 'reps.clap',
+    'crossed', 'clap_', 'reps: { clap',
+  ];
+  const phrases = ['仍留在引擎里', '仍保留在引擎里', '历史数据仍可评估', '历史标签仍可评估', '仍由信号层输出'];
+  const okCtx = /删除|下线|不再|未知|已无|报错|拒绝/;
+  const bad = [];
+  for (const d of docs) {
+    const p = path.join(ROOT, d);
+    if (!existsSync(p)) continue;
+    readFileSync(p, 'utf8').split('\n').forEach((line, i) => {
+      for (const t of tokens) {
+        if (line.includes(t) && !okCtx.test(line)) bad.push(`${d}:${i + 1}「${t}」`);
+      }
+      for (const ph of phrases) {
+        if (line.includes(ph)) bad.push(`${d}:${i + 1}「${ph}」`);
+      }
+    });
+  }
+  add(
+    '文档口径（已删动作不得写成现役）',
+    bad.length ? 'FAIL' : 'OK',
+    '0 处',
+    bad.length ? bad.slice(0, 6).join('；') : '0 处',
+    bad.length ? '这些字段/表述在引擎里已不存在' : '',
+  );
+}
+
 // 输出简表（按东亚宽字符算列宽，终端里中文不会把表挤歪）
 function displayWidth(s) {
   let w = 0;

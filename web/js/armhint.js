@@ -283,7 +283,7 @@ function armNeedsFrom(signalsCfg, holds) {
  * @param {object|null} ctx.nearEquipmentHolds 当前生效的 actions.holds（含 nearEquipment）
  * @param {object|null} ctx.signalsCfg 已 resolve 的 signals 配置（含 arm / legs）。
  *   传入后各动作的 need 按生效阈值生成（举手/手在头部/油样/放油/伸手/持物/指向/
- *   张开双臂/抱臂/叉腰/前平举/侧平举）；没传时回退到 ARM_NOTES 原文。
+ *   张开双臂等）；没传时回退到 ARM_NOTES 原文。
  * @param {object|null} ctx.holds 已 resolve 的 actions.holds（含 arm / handFace /
  *   oilSample / drainSample / reach / carry / point / open
  *   及两个 maxGap）。与 signalsCfg 一起决定 need 里的保持时长。

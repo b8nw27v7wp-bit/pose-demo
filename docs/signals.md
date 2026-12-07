@@ -5,7 +5,7 @@
 在 Demo 和引擎里会给出不同的起止时间。
 
 > **v0.1（初始版）**：包含 3D（`worldLandmarks`）信号、骨骼长度一致性、角速度、
-> 短时遮挡外推、自适应周期，以及「何时用 3D、何时退回 2D」的规则（§一·五）。
+> 短时遮挡外推、拿取阶段机（`PhaseSequence`），以及「何时用 3D、何时退回 2D」的规则（§一·五）。
 > 帧契约是 `v0`（只加可选字段，见 `docs/frame-schema.md`）。
 
 信号 = **时间序列**，不是单帧布尔。所有判定都必须能看到「过去 N 毫秒发生了什么」。
@@ -24,7 +24,7 @@
 | `leg_vertical` | (踝中点 y − 髋中点 y) / `scale` | 无量纲 | 站立≈1.3~1.8，躺平≈0 |
 | `leg_vertical_3d` | (踝−髋) 在重力轴上的投影 / `scale_world` | 无量纲 | 站立≈1.8~2.0，**量纲与 2D 不同** |
 | `knee_vel` / `elbow_vel` | 选中侧角速度（一阶差分） | 度/秒 | 区分「快速往返」与「抖动」 |
-| `extrapolated` | 本帧按最后速度外推的关键点名单 | 名称数组 | 外推期间冻结计数；上肢约束外推点可进入角度/手臂信号（§一·五） |
+| `extrapolated` | 本帧按最后速度外推的关键点名单 | 名称数组 | 标「这一帧不可全信」；上肢约束外推点可进入角度/手臂信号（§一·五） |
 
 **诊断字段**（随信号对象一起给出，不参与阈值）：
 
@@ -116,8 +116,9 @@
 | 原语 | 语义 | 参数 | 实现要求 |
 |---|---|---|---|
 | `state`（`Hold`） | 信号越阈并**保持**一段时间才算成立 | `minMs` | 单帧命中一律不算 |
-| `rep`（`RepCounter`） | 滞回周期计数 | `down`, `up`, `minHalfMs`, `adaptiveMs`, `adaptiveMinRatio` | 下阈/上阈不共用一条线；有历史后按半程中位数判周期（见下） |
 | `sequence`（`PhaseSequence`） | 有序阶段组合 | `phases`, `minPhaseMs`, `maxPhaseMs`, `completeAt` | 见 §二「sequence」；不是简单的 `max_gap` |
+
+> 周期计数原语 `RepCounter` 已随鼓掌计数整套删除；现在唯一的计数是拿取，用 `sequence`。
 
 > **本版没有实现** `in_roi` / `near` / `absence` / `cooldown` 四个原语。
 > Demo 目前用不到它们；实现 Python 引擎或扩展动作时再补，不要假设它们在 `signals.js` 里存在。
@@ -131,7 +132,7 @@
 
 ### `sequence`：有序阶段（拿取的地基）
 
-`Hold` 只知道「持续了多久」，不知道「先后顺序」；`RepCounter` 只知道「上下穿越」，不知道中间要多一步合手。
+`Hold` 只知道「持续了多久」，不知道「先后顺序」；单看某一条连续量也分不出「中间要多一步合手」。
 「拿取东西」恰恰是**有序多阶段**：伸手 → 合手 → （可选）抬起。
 
 `PhaseSequence(phases, {minPhaseMs, maxPhaseMs, completeAt, releaseMs})`：
@@ -166,7 +167,7 @@
 | `extend_L/R` | `reach > 1.25` 且 `elev > 30°` | 伸手、指向、拿取的基础判据 |
 | `azimuth_L/R` | 3D：肩→腕在水平面的方位角，0°=正前（朝镜头），±90°=正侧 | 诊断；旧口径 |
 | `azimuth_body_L/R` | 同上减去 `body.yaw`：0°=**身体**正前，±180°=身体正后；无可信人体朝向时为 `NaN` | 背身/侧身时的「手在身体前方」（取样、前伸、指向） |
-| `point_dir_L/R` | 抬臂角 ∈ (60°,120°) 且（\|相机方位角\| < 35° 或 \|身体方位角\| < 35° 或 \|方位角\| > 55°）且腕接近肩高且手臂基本伸直 | 指向（前/侧平举已下线，这是方位角门唯一的消费者） |
+| `point_dir_L/R` | 抬臂角 ∈ (60°,120°) 且（\|相机方位角\| < 35° 或 \|身体方位角\| < 35° 或 \|方位角\| > 55°）且腕接近肩高且手臂基本伸直 | 指向（前/侧平举已删除，这是方位角门唯一的消费者） |
 
 **方位角必须配「手臂接近水平」**：自然下垂时水平分量≈0，`atan2` 出来的是纯噪声。
 实测（`data/pose-test-vp8.webm` 走路视频）没这道门控时「朝前/侧」的布尔一直是 `true`。
@@ -470,7 +471,7 @@ fail-closed，不要靠放宽 `kneeAboveHipMax` 把这类画面放回来。
 这是刻意的降级：**宁可漏判，不要拿姿态去猜手的开合**。
 
 动作输出同时给**聚合 flag** 和**逐侧 flag**（`reachingL/R`、`pointingL/R`、`armRaisedL/R`、
-`wavingL/R`、`handAtHeadL/R`、`carryingL/R`、`oilSampleL/R`、`drainSampleL/R`、`operatingL/R`）。
+`handAtHeadL/R`、`carryingL/R`、`oilSampleL/R`、`drainSampleL/R`、`operatingL/R`）。
 聚合 flag 保持旧语义；逐侧 flag 供界面说明「是哪只手」。评估器 labels 写 `"side":"L"|"R"`
 即按 `(动作, 侧)` 单独报 recall/precision（见 `docs/eval.md`「逐侧粒度」）；不写时行为不变。
 
@@ -494,17 +495,15 @@ UI 上要显示这一点，否则用户会怀疑「为什么我蹲了他没数�
    都由 `ok2d` 挡住——即使 OneEuro 内部保留了上一帧值，也不会被当成当前角度：
    否则腿被桌子挡住、脚出画时，会拿漂移坐标或陈旧值凑出一个膝角，姿态层据此判成「下蹲」。
    唯一例外是 §一·五 的上肢约束外推：输出可见度被抬到 `visMin` 后才参与角度计算，
-   该帧带 `extrapolated` 且计数冻结。
+   该帧带 `extrapolated`，下游据此标「这一帧别太当真」。
 3. **尺度锚点做 5 帧中值滤波**：单帧关键点跳变会让 `scale` 突变，进而让所有 ratio 类信号跳变。
    3D 的 `scale_world` 同样做中值滤波，但它不替代像素 `scale`。
 4. **2D / 3D 各自一套滤波器**：同一条信号不要在两套实现之间来回喂同一个滤波器，
    否则「3D 丢一帧退回 2D」会变成台阶；3D 侧不保持旧值。
 5. **滞回**：下阈/上阈必须分开（保持窗 300ms / 遮挡容忍 150ms 这类成对参数）。共用一条线会在阈值附近连发。
 6. **最短持续**：`Hold` 默认 300~500ms；姿态还要求连续命中 4~5 帧（`streak`），防止标签闪烁。
-7. **自适应周期**：`RepCounter` 记住最近 `adaptiveWindow`(5) 次半程时长，
-   有历史后门槛 = `max(minHalfMs, 中位数 × adaptiveMinRatio)`；
-   冷启动（无历史）门槛 = `max(minHalfMs, minCycleMs × adaptiveBootstrapRatio)`。
-   纯抖动不会进入历史，所以历史越跑越准；固定 `minCycleMs` 只在关闭 `adaptiveMs` 时使用。
+7. **计数周期**：`RepCounter`（下阈/上阈 + 自适应半程）已随鼓掌计数删除，
+   现在没有周期计数；唯一的计数是拿取，由 `PhaseSequence` 按阶段顺序维护（见 §二）。
 8. **冷却**：同类事件 500ms 内不重复。
 9. **左右侧选择滞回**：膝角/肘角每帧从左右两侧里挑一侧（选可见性高的）。
    上一帧那一侧仍然有效时，另一侧要高出 `sideHysteresis`(0.15) 才换。
@@ -556,7 +555,7 @@ UI 上要显示这一点，否则用户会怀疑「为什么我蹲了他没数�
 而是输出 **`upper_upright` 上半身直立**（`uprightness > 0.75`）或 **`upper_lean` 上半身前倾**
 （`0 < uprightness ≤ 0.75`）；页面标「仅上半身可见 · 推断」。髋也不可见时 `posture` 保持 `null`，
 页面显示「上半身 · 下半身不可见（出画/遮挡），站/坐无法判定」——这是信息不足，不是识别失败。
-手臂动作（操作设备 / 油样取样 / 伸手 / 持物 / 指向 / 举手）和拿取计数照常工作；已下线动作的底层信号仍在，见 §六·五。
+手臂动作（操作设备 / 油样取样 / 伸手 / 持物 / 指向 / 举手）和拿取计数照常工作；已删除动作的底层信号也不再存在（见 §六·五）。
 
 **宽框（2026-11-27 修订）**：以前要求上半身框「高/宽 ≥ 0.9」，否则 `upper_body=false`。
 实测发现这条会误杀真实上半身：手臂张开、背身手肘外张、伏在设备/发动机上作业都会让
@@ -759,7 +758,7 @@ MediaPipe 把背身者的左右肩按「正对镜头」标了，2D 与 3D 一起
 |---|---|---|
 | `armPose.azimuth_L/R` | 相机方位角：肩→腕，0°=朝镜头，±180°=远离镜头 | 诊断/旧口径 |
 | `armPose.azimuth_body_L/R` | **受试者自身**方位角 = `azimuth − body.yaw_smooth`（无平滑值时用 `body.yaw`；归一到 ±180°）；没有可信 yaw 时为 `NaN` | 油样取样「手在身体前方」、背身的前伸/指向 |
-| `armPose.point_dir_L/R` | 方向判据：手臂接近水平 + 腕在肩高附近 + 基本伸直 + 方位角朝前（相机或身体口径）或侧方 | 指向（前/侧平举已下线） |
+| `armPose.point_dir_L/R` | 方向判据：手臂接近水平 + 腕在肩高附近 + 基本伸直 + 方位角朝前（相机或身体口径）或侧方 | 指向（前/侧平举已删除） |
 | `arm.sample_L/R` | 油样取样的瞬时判据；「手在身体前方」**优先用 `azimuth_body`**，无人体朝向时退回相机方位角 | oil_sample |
 
 为什么必须换算：背对相机时「身体前方」在相机坐标里是 ±180°。不换算会把「手在身前」判成
@@ -883,7 +882,7 @@ node web/test/evaluate.mjs --input runs/b787-jar-demo-2026-11-26-r2/b787-jar.fra
 | 值 | 含义 | 对判定的影响 |
 |---|---|---|
 | `low_confidence` | 置信门控失败（§三·五） | 动作层冻结，沿用上一帧结论 |
-| `extrapolated` | 有短时遮挡外推点（§一·五） | 相关计数冻结；上肢外推点可能让手臂 flag 短暂成立 |
+| `extrapolated` | 有短时遮挡外推点（§一·五） | 标「不可全信」；上肢外推点可能让手臂 flag 短暂成立 |
 | `bone_blocked` | 骨骼长度一致性判某肢不可靠 | 相关 3D 信号为 NaN，手臂动作可能不成立 |
 | `angle_outlier` | 本帧角度因角速度过大被剔除（§三 第 10 条）；头部 `head:yaw` / `head:pitch` / `head:roll` 共用同一道门 | 该角度为 NaN/`null`，依赖它的判定本帧不成立；头部帧的 `head.reasons` 会带 `angle_outlier`，但**不**把整帧标成 `unreliable`（头部角度不参与动作判定） |
 
@@ -902,10 +901,10 @@ node web/test/evaluate.mjs --input runs/b787-jar-demo-2026-11-26-r2/b787-jar.fra
 | 膝角 站立 | > 150° | 解剖学伸直约 175~180°，留抖动余量 | `actions.posture.stand.kneeGt` |
 | 膝角 蹲下 | 20°~135° | 深蹲底部约 40~100°，半蹲约 100~135°；3D 优先（背身 2D 会被压扁） | `actions.posture.crouch.knee*` |
 | 膝角 坐 | 55~135° | 坐姿膝屈约 90° | `actions.posture.sit.knee*` |
-| 肘角 俯卧撑底（已下线） | < 90° | 肘屈到底约 60~90° | 信号仍导出，不再驱动判定 |
-| 肘角 伸直（已下线） | > 150° | | 信号仍导出，不再驱动判定 |
+| 肘角 俯卧撑底（已删除） | < 90° | 肘屈到底约 60~90° | 信号仍导出，不再驱动判定 |
+| 肘角 伸直（已删除） | > 150° | | 信号仍导出，不再驱动判定 |
 | `uprightness` 站立 | > 0.8 | cos 值；0.8≈36° 以内 | `actions.posture.stand.uprightnessGt` |
-| `uprightness` 躺卧（已下线） | < 0.45 | 躯干近水平 | 上半身构图里仍用于判「站/坐都不可判」 |
+| `uprightness` 躺卧（已删除） | < 0.45 | 躯干近水平 | 上半身构图里仍用于判「站/坐都不可判」 |
 | `uprightness` 上半身直立 | > 0.75 | 躯干偏离竖直 < ≈41° | `actions.posture.upper.uprightGt` |
 | `uprightness` 上半身前倾 | 0 ~ 0.75 | 前倾；≤0（躯干水平/倒置）不判，可能是躺卧或髋点漂移 | `actions.posture.upper.leanGt` |
 | 上半身框高宽比 | 高/宽 ≥ 0.9，**或** `uprightness > 0.2` | 手臂张开/伏身作业会把真实上半身撑宽；宽框只在躯干接近水平/倒置时才继续当伪人。两条都不过才 `upper_body=false`。`near_equipment` 仍只用严格的高/宽比 | `signals.upperBody.minAspect` / `wideMinUpright` |
@@ -919,7 +918,7 @@ node web/test/evaluate.mjs --input runs/b787-jar-demo-2026-11-26-r2/b787-jar.fra
 | `leg_vertical_pick` 蹲下 | < 0.8 | 深蹲/半蹲时髋明显下沉（0~0.7）；坐椅约 0.9~1.0、站立 1.3+ | 与坐的分界；低凳坐着是已知歧义 |
 | `hip_knee_drop` 蹲下 | > -0.8 | 髋比膝高出太多是单膝跪地/弓步，不是蹲下；3D 优先 | `actions.posture.crouch.hipKneeDropGt` |
 | `knee_above_hip_pick` 腿证据可信 | ≤ 0.3 | 膝在髋上方超过 0.3 个躯干长多半是「腿被折进躯干」的伪骨架（实测伪 0.33~0.58、真蹲 ≤0）；超限时 `legs_trusted=false`，蹲下/站/坐弃权且不画腿 | `signals.legs.kneeAboveHipMax` |
-| `leg_vertical` 躺卧（已下线） | < 0.8 且 `uprightness` < 0.45 | 两个条件必须同时满足 | — |
+| `leg_vertical` 躺卧（已删除） | < 0.8 且 `uprightness` < 0.45 | 两个条件必须同时满足 | — |
 | 骨骼长度偏离 | > 20% 判不可靠 | 模型估计值的正常波动约 5~10%；20% 已明显是漂移 | `signals.world.boneCheck.tolerance` |
 | 骨骼样本数 | ≥ 10 帧才启用 | 太少的中位数本身不可信 | `signals.world.boneCheck.minSamples` |
 | 遮挡外推 | ≤ 300 ms | 超过 0.3 s 的常速度假设不成立 | `signals.occlusion.maxExtrapMs` |
@@ -937,7 +936,7 @@ node web/test/evaluate.mjs --input runs/b787-jar-demo-2026-11-26-r2/b787-jar.fra
 
 ## 五、姿态互斥规则
 
-**当前有蹲下 / 坐 / 站 / 上半身直立 / 上半身前倾五个姿态**（躺卧已下线，见 README 能力清单的说明）。
+**当前有蹲下 / 坐 / 站 / 上半身直立 / 上半身前倾五个姿态**（躺卧已删除，见 README 能力清单的说明）。
 命中时按优先级取一个；上半身姿态只在膝/踝不可用时参与竞争，所以不会盖掉站/坐/蹲：
 
 ```
@@ -1169,7 +1168,7 @@ node web/test/signal-compare.mjs --a front.frames.json --b side.frames.json --ac
   会返回上一帧值，所以 `angles` 的 2D 分支必须由 `ok2d` 显式挡住，否则会把上一帧膝角
   当当前值（腿被桌子挡住仍用站立膝角）。≤300ms 的外推只用于**保持连续性**，不用于计数；
   上肢末端（肘/腕）的约束外推会把可见度抬到 `visMin`，因此在 ≤300ms 的外推窗内手臂信号
-  仍可连续（计数冻结、`unreliable=extrapolated`，可能出现短暂的手臂 flag）；下肢不抬，
+  仍可连续（`unreliable=extrapolated`，可能出现短暂的手臂 flag）；下肢不抬，
   站/坐/蹲不会凭外推点成立。约束只是「别漂太远」，**不是恢复真值**——遮挡超过 300ms
   仍按保持值处理。骨长约束没有实拍标定，`minRatio/maxRatio` 默认 0.6~1.5 是几何量级，
   换机位后应复核外推帧的肘角是否连续、无跳变。

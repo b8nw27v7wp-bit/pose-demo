@@ -2590,7 +2590,7 @@ function finishHardcase() {
   const base = `hardcase-${Date.now()}`;
   downloadJsonl(`${base}.jsonl`, meta, frames);
   downloadJson(`${base}.labels.json`, labels);
-  // 反例读起来别像正例：「期望「!叉腰」」会被误解；动作名按下拉里的中文回显
+  // 反例读起来别像正例：「期望「!举手」」会被误解；动作名按下拉里的中文回显
   const expect = p.action === 'none' ? '不应出现（none）'
     : p.action === 'noArm' ? '不应出现任何手臂动作'
       : p.action.startsWith('!') ? `不应出现「${hardcaseActionName(p.action.slice(1))}」`
@@ -2761,7 +2761,7 @@ function updateModelInfo() {
 
 // —— UI -----------------------------------------------------------------
 
-// 计数只剩「拿取」（鼓掌计数已下线，引擎仍算但界面不再显示）
+// 计数只剩「拿取」（鼓掌计数已整套删除，不再有周期计数）
 function renderReps(reps) {
   $('repGrasp').textContent = reps?.grasp ?? 0;
 }

@@ -308,7 +308,7 @@ node web/test/evaluate.mjs --input eval-data/a.jsonl --autolabel --out eval-data
 - 每个 label 段单独解析 `track`：**uid 优先、再按 `track_id`**（同一份数据里两套 id 空间
   都从 1 起，混写时请统一用 uid）；不给就取段起点面积最大的主目标，写了不存在的 track
   会明确报错（不会静默退回主目标）；
-- 汇总表按 `(track, 动作)` 出行，每行带自己的 n；报告里写 `#2 waving` 这种形式；
+- 汇总表按 `(track, 动作)` 出行，每行带自己的 n；报告里写 `#2 armRaised` 这种形式；
 - 抖动统计（`activity`）逐 track 各数一遍再相加，姿态混淆矩阵也按段的 `track` 取预测——
   不再用「每帧面积最大的主目标」，否则主目标一换人就会把两个人的状态拼成一条；
   混淆矩阵按 `(track, 帧)` 计数，不同 track 在同一帧有不同姿态是正常数据，不算标注冲突；
@@ -317,8 +317,8 @@ node web/test/evaluate.mjs --input eval-data/a.jsonl --autolabel --out eval-data
   两人框重叠、手心离两人中心差不多近时判为未归属（弃权），不硬分给某个人。
 
 ```jsonc
-{ "action": "waving", "track": 2, "startSec": 1.0, "endSec": 3.0 }
-{ "action": "!waving", "track": 3, "startSec": 1.0, "endSec": 3.0 }
+{ "action": "armRaised", "track": 2, "startSec": 1.0, "endSec": 3.0 }
+{ "action": "!armRaised", "track": 3, "startSec": 1.0, "endSec": 3.0 }
 { "action": "gesture", "track": 2, "hand": "L", "shape": "fist", "startSec": 1.0, "endSec": 3.0 }
 ```
 
@@ -334,9 +334,9 @@ node web/test/evaluate.mjs --input eval-data/a.jsonl --autolabel --out eval-data
 
 | 类别 | 取值 |
 |---|---|
-| 姿态 | `stand` / `sit` / `crouch` / `upper_upright` / `upper_lean`（`squat_static` / `lying` 已下线，写了会被当成「未知动作名」判失败段并退出码 2）。`crouch` 需要膝/踝可见的全身机位，背对相机时靠 3D 膝角；腿被设备挡住/膝落到髋上方
+| 姿态 | `stand` / `sit` / `crouch` / `upper_upright` / `upper_lean`（`squat_static` / `lying` 已删除，写了会被当成「未知动作名」判失败段并退出码 2）。`crouch` 需要膝/踝可见的全身机位，背对相机时靠 3D 膝角；腿被设备挡住/膝落到髋上方
 （`legs_trusted=false`）时弃权，不会硬判。坐与蹲只能靠腿竖直比分，标注时要互配反例。后两个只用于上半身构图，标注时按「躯干直立/前倾」标，不要拿它们当站/坐 |
-| 手臂 | `armRaised` / `bothHandsUp` / `waving` / `crossed` / `onHips` / `armsOpen` / `handAtHead` / `oilSample` / `drainSample` / `reaching` / `carrying` / `operating` / `near_equipment` / `pointing` / `armFront` / `armSide`（也接受 id `drain_sample`） |
+| 手臂 | `armRaised` / `armsOpen` / `bothHandsUp` / `handAtHead` / `oilSample` / `drainSample` / `reaching` / `carrying` / `operating` / `near_equipment` / `pointing`（也接受 id `drain_sample`；挥手/抱臂/叉腰/前平举/侧平举已删除，写了会报未知动作） |
 | 上下文 | `near_equipment` 是上下文事件（人在设备旁），**不能**和 `operating` 互相替代 |
 | 计数 | `grasp`（`clap` / `squat` / `pushup` 都已整套删除，不再接受这些标签）|
 | 手势 | `gesture` —— 另给 `hand`（`L` / `R` / `any`）与 `shape`（`fist` / `open` / `victory` / `pointing` / `thumbs_up` / `ok` / `gun` / `rock`） |
@@ -360,7 +360,7 @@ node web/test/evaluate.mjs --input eval-data/a.jsonl --autolabel --out eval-data
 > 不同播放之间的姿势/手部检出差异足以把 5/1/3 变成 3/3/3（见 `docs/equipment-detector.md` §6）。
 
 **逐侧粒度**：导出帧的 `actions.flags` 带 `operatingL/R`、`oilSampleL/R`、`drainSampleL/R`、
-`reachingL/R`、`carryingL/R`、`pointingL/R`、`armRaisedL/R`、`handAtHeadL/R`、`wavingL/R`。
+`reachingL/R`、`carryingL/R`、`pointingL/R`、`armRaisedL/R`、`handAtHeadL/R`。
 labels 写 `"side":"L"` 时，评估器读的是**这一侧的 flag**，不是聚合 flag（另一侧抬着不算这一侧命中）：
 
 ```jsonc
@@ -455,7 +455,7 @@ labels 写 `"side":"L"` 时，评估器读的是**这一侧的 flag**，不是�
 | 窗口内出现 | 算硬判？ |
 |---|---|
 | `stand` / `sit` / `crouch` | 是 |
-| 任意手臂动作 flag（`armRaised` / `waving` / `reaching` / `operating` …，**不含**上下文 `nearEquipment`） | 是 |
+| 任意手臂动作 flag（`armRaised` / `reaching` / `carrying` / `operating` …，**不含**上下文 `nearEquipment`） | 是 |
 | 计数增量（`grasp` 等） | 是 |
 | `upper_upright` / `upper_lean`（上半身推断） | 否 |
 | `posture = null` | 否 |
@@ -552,7 +552,7 @@ node web/test/manifest-check.mjs --init --dir eval-data   # 扫帧文件生成�
 字段与完成标准见 `docs/data-collection.md` §一/§八。退出码可直接进 CI：
 **1 = 文件有错**（清单校验失败，或 labels 读不出/JSON 语法错误/出现未知动作名——截断或拼错的
 文件不会按 0 样本静默统计），**2 = 覆盖度未达标**（清单没错，只是样本量/人物/机位不够），0 = 达标。
-`gesture` / `abstain` / retired 历史动作不参与覆盖度统计，但不会报成未知动作。
+`gesture` / `abstain` 不参与覆盖度统计，但不会报成未知动作；已删除的旧动作（挥手/抱臂/叉腰/前平举/侧平举/鼓掌）会被当成未知动作并让退出码为 1。
 
 ## 指标口径
 
@@ -666,7 +666,7 @@ node web/test/evaluate.mjs --dir eval-data --fit --report eval-data/report.md
   操作设备看 `reach_*` 与设备 ROI/检测框的命中率。
 - 阈值不要贴着分位写，按比例留 10% 余量，否则滤波器稍慢一点就漏。
 - 已删除动作（鼓掌/前平举/侧平举/叉腰/抱臂/挥手）的分位桶不再生成；它们的标签会被当成未知动作。
-- 深蹲/俯卧撑的阈值拟合已随动作下线（`actions.reps.squat|pushup` 不再存在）
+- 深蹲/俯卧撑/鼓掌的阈值拟合已随动作删除（`actions.reps.*` 不再存在）
 - **蹲下（`crouch`）的阈值仍手动定**：`--fit-out` 还没有 `crouch.kneeLt / legVerticalLt` 的映射
   （蹲/坐/跪的分位互相重叠，背身 2D 膝角又会被压扁）；先补全身蹲姿标注，再按
   `crouch` 段的 `knee / leg_vertical_pick / hip_knee_drop` 分位人工写 profile。
@@ -681,7 +681,7 @@ node web/test/evaluate.mjs --dir eval-data --fit --fit-out /tmp/fitness-fit.json
 
 - `--margin R`（默认 `0.1`）是余量比例：角度按分位值 × R 留余量，比例类同理。
 - 只翻译**有信号来源、方向明确**的阈值；`--fit-out` 写出的文件与 profile 同格式，可直接用 `--profile` 加载。
-- 不会自动决定的：`onHips` / `head` / `carry` 的距离阈值、有符号方位角、2D/3D 分支开关。
+- 不会自动决定的：`head` / `carry` 的距离阈值、有符号方位角、2D/3D 分支开关。
   表中未列出的键都不会自动决定，仍要看分位表人工定（报告里会列出建议值与来源分位）。
 - 如果分位表里**没有任何 v1 映射覆盖的动作**（例如当前试点只标了 `operating` /
   `near_equipment`），`--fit-out` 会写出 `params: {}` 并告警「没有可自动转换的阈值」。
@@ -696,7 +696,7 @@ node web/test/evaluate.mjs --dir eval-data --fit --fit-out /tmp/fitness-fit.json
 | `sit.kneeLt` / `sit.legVerticalLt` | 对应 `p95` | P95 + margin |
 | `stand/sit.uprightnessGt`、`stand.legVerticalGt` | 对应 `p5` | P5 − margin |
 | ~~`crouch.*`~~ | — | 暂不自动拟合，见上面「蹲下的阈值仍手动定」 |
-| ~~`reps.squat.*` / `reps.pushup.*` / `gates.*`~~ | — | 动作已下线，不再拟合 |
+| ~~`reps.*` / `gates.*`~~ | — | 周期计数已删除，不再拟合 |
 | `signals.arm.elevTorso.raised` | `armRaised/elev_torso_L/R.p95` | 取两侧**较低** P95 + margin（上限型） |
 | `signals.arm.extend.minReach` | `reaching/reach_L/R.p5` | 取两侧**较高** P5 − margin（下限型） |
 
