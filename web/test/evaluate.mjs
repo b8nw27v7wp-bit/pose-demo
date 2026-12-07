@@ -233,7 +233,13 @@ function zeroDetectionWarnings(clips) {
   return clips
     .filter((c) => c.detectedFrames === 0)
     .map((c) => `素材「${c.clip || '(未命名)'}」：${c.frames} 帧全部 0 检出，`
-      + '所有标注段按 FN / 弃权计；`track` 标注无法校验（需先确认模型是否跑起来、导出是否完整）');
+      + '所有标注段按 FN / 弃权计；`track` 标注无法校验（需先确认模型是否跑起来、导出是否完整）；'
+      + '反例段已标为不可判别（uninformative），不计入 precision');
+}
+
+/** 每个 clip 的标注口径警告（目前是正例/反例时间重叠），并入报告顶部的 scanWarnings。 */
+function clipWarnings(clips) {
+  return clips.flatMap((c) => c.warnings || []);
 }
 
 function modelInfo(loaded, profile) {
@@ -388,7 +394,7 @@ async function runSingle(args, loaded, profile) {
   }
   const { models, warning } = modelInfo(loaded, profile);
   const scanWarnings = loaded.warnings || [];
-  scanWarnings.push(...zeroDetectionWarnings(run.clips));
+  scanWarnings.push(...zeroDetectionWarnings(run.clips), ...clipWarnings(run.clips));
   if (warning && !args.quiet) console.error(`⚠ ${warning}`);
   const objInfo = objectsInfo(loaded);
   if (objInfo.warning && !args.quiet) console.error(`⚠ ${objInfo.warning}`);
@@ -543,7 +549,11 @@ async function runCompare(args, loaded, a, b) {
     },
     totalFrames: runA.totalFrames,
     evaluatedFrames: runA.evaluatedFrames,
-    scanWarnings: [...(loaded.warnings || []), ...zeroDetectionWarnings(runA.clips)],
+    scanWarnings: [
+      ...(loaded.warnings || []),
+      ...zeroDetectionWarnings(runA.clips),
+      ...clipWarnings(runA.clips),
+    ],
     clipCount: runA.clips.length,
     deltas: compareSummaries(summaryA, summaryB),
     changes: compareSegments(runA.clips, runB.clips),

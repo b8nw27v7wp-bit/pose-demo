@@ -8,6 +8,7 @@
 // 提示文案要随判定逻辑一起改——每条 note 的 need/caveat 都对着实际的判据写。
 
 import { ARM_ACTIONS } from './actions.js';
+import { DEFAULT_PARAMS } from './params.js';
 
 /**
  * 每个动作的判定依据、成立条件、已知误判/漏判。
@@ -57,7 +58,8 @@ export const ARM_NOTES = {
   },
   drain_sample: {
     basis: '双手低于肩 + 两腕靠拢 + 屈膝（任一条腿膝角 60–120°）',
-    need: '双侧抬臂角 ≥100°（手在肩下）、两腕距离 ≤1.3 躯干长、任一条腿膝角 60°–120°；'
+    need: '双侧抬臂角 ≥100°（手在肩下）、两腕距离 ≤1.3 躯干长、'
+      + '腿证据可信（膝未折到髋上方 >0.3 躯干长）时任一条腿膝角 60°–120°；'
       + '膝角 110°–120° 时还要上半身前倾；膝完全不可见时需明显前倾，保持 1000ms',
     caveat: '深蹲/跪坐（膝角 <60°）不算——同场景里那是针管取样/清洗；单膝跪地按支撑腿判，'
       + '跪腿本身不算蹲证据；站立微屈膝拎低桶仍可能命中；蹲下系鞋带、低处搬东西也可能命中；'
@@ -164,6 +166,171 @@ function operatingNeed(cfg, holds) {
     + `保持 ${hold}ms（允许 ${gap}ms 内短暂遮挡）`;
 }
 
+// —— 按生效参数生成 need 文案 ——
+// profile 可以覆盖 signals 与 actions.holds，tooltip 不能继续写默认阈值，
+// 否则「判定条件」和真实判定对不上（PLAN §22.4）。默认参数下生成的文案与
+// ARM_NOTES 逐字一致（armhint-test 用 resolveParams({}) 做全表断言）。
+// 原表里没有数字的条件（如「不明显低于肩」「腕在肩高附近」）只在生效值偏离
+// 默认时才补上数字，避免默认 UI 无谓变化。
+const DEF_SIGNALS = DEFAULT_PARAMS.signals;
+const DEF_HOLDS = DEFAULT_PARAMS.actions.holds;
+
+/** 数字格式：整数不带小数点，小数最多 3 位且裁掉末尾 0（0.55 / 1.25 / 60 / 1000）。 */
+function fmtNum(v, fallback) {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return String(fallback);
+  return n.toFixed(3).replace(/0+$/, '').replace(/\.$/, '');
+}
+
+/** 生效值是否偏离默认值。 */
+function changed(v, def) {
+  const n = Number(v);
+  return Number.isFinite(n) && n !== Number(def);
+}
+
+/**
+ * 按生效的 signals / holds 生成各动作的 need。
+ * 没传任何配置时返回 null，调用方回退到 ARM_NOTES 原文。
+ */
+function armNeedsFrom(signalsCfg, holds) {
+  if (!signalsCfg && !holds) return null;
+  const sig = signalsCfg || DEF_SIGNALS;
+  const h = holds || DEF_HOLDS;
+  const arm = sig.arm || DEF_SIGNALS.arm;
+  const legs = sig.legs || DEF_SIGNALS.legs;
+  const D = DEF_SIGNALS.arm;
+  const head = arm.head || D.head;
+  const sampling = arm.sampling || D.sampling;
+  const drain = arm.drain || D.drain;
+  const extend = arm.extend || D.extend;
+  const azim = arm.azimuth || D.azimuth;
+  const carry = arm.carry || D.carry;
+  const openWide = arm.openWide || D.openWide;
+  const crossed = arm.crossed || D.crossed;
+  const onHips = arm.onHips || D.onHips;
+  // wristMaxDrop 是 2026-12-03 新加的 2D 腕高门；旧 profile / 旧 params 没有时按 0.4。
+  const wristMaxDrop = azim.wristMaxDrop ?? 0.4;
+  const hold = (key) => fmtNum(h[key], DEF_HOLDS[key]);
+  const aboveShoulder = changed(head.aboveShoulder, D.head.aboveShoulder)
+    ? `腕低于肩 ≤${fmtNum(head.aboveShoulder, D.head.aboveShoulder)} 躯干长`
+    : null;
+
+  const out = {};
+
+  // 举手：2D 回退路径靠 raisedMargin；3D 路径的 75° 在 caveat 里说明，不在 need。
+  out.arm_raised = changed(arm.raisedMargin, D.raisedMargin)
+    ? `任一侧肩、腕可见（2D 时腕高于肩 >${fmtNum(arm.raisedMargin, D.raisedMargin)} 躯干长），保持 ${hold('arm')}ms`
+    : `任一侧肩、腕可见，保持 ${hold('arm')}ms`;
+
+  // 手在头部：距离 + 腕不低于肩太多。
+  out.hand_head = `腕到鼻尖 <${fmtNum(head.maxDist, D.head.maxDist)} 躯干长`
+    + (aboveShoulder ? `、${aboveShoulder}` : '且不明显低于肩')
+    + `，保持 ${hold('handFace')}ms`;
+
+  // 油样取样：距离 + 腕不低于肩 + 3D 方位角朝前。
+  out.oil_sample = `腕到鼻尖 <${fmtNum(sampling.maxHeadDist, D.sampling.maxHeadDist)} 躯干长`
+    + (aboveShoulder ? `、${aboveShoulder}` : '、不明显低于肩')
+    + `、方位角 ≤${fmtNum(sampling.maxAzimuth, D.sampling.maxAzimuth)}°，保持 ${hold('oilSample')}ms`
+    + (changed(h.oilSampleMaxGap, DEF_HOLDS.oilSampleMaxGap)
+      ? `（允许 ${hold('oilSampleMaxGap')}ms 掉帧）` : '');
+
+  // 放油取样：双手低于肩 + 两腕靠拢 + 腿证据可信 + 膝角区间（含 2026-12-03 的腿证据门）。
+  let drainNeed = `双侧抬臂角 ≥${fmtNum(drain.minElev, D.drain.minElev)}°（手在肩下）、`
+    + `两腕距离 ≤${fmtNum(drain.maxHandsClose, D.drain.maxHandsClose)} 躯干长、`
+    + `腿证据可信（膝未折到髋上方 >${fmtNum(legs.kneeAboveHipMax, DEF_SIGNALS.legs.kneeAboveHipMax)} 躯干长）`
+    + `时任一条腿膝角 ${fmtNum(drain.minKnee, D.drain.minKnee)}°–${fmtNum(drain.maxKnee, D.drain.maxKnee)}°；`
+    + `膝角 ${fmtNum(drain.weakKneeFrom, D.drain.weakKneeFrom)}°–${fmtNum(drain.maxKnee, D.drain.maxKnee)}° 时还要上半身前倾`;
+  if (changed(drain.maxLeanUpright, D.drain.maxLeanUpright)) {
+    drainNeed += `（直立度 ≤${fmtNum(drain.maxLeanUpright, D.drain.maxLeanUpright)}）`;
+  }
+  drainNeed += '；膝完全不可见时需明显前倾';
+  if (changed(drain.maxUpright, D.drain.maxUpright)) {
+    drainNeed += `（直立度 ≤${fmtNum(drain.maxUpright, D.drain.maxUpright)}）`;
+  }
+  drainNeed += `，保持 ${hold('drainSample')}ms`;
+  if (changed(h.drainSampleMaxGap, DEF_HOLDS.drainSampleMaxGap)) {
+    drainNeed += `（允许 ${hold('drainSampleMaxGap')}ms 掉帧）`;
+  }
+  out.drain_sample = drainNeed;
+
+  // 伸手：腕-肩距离 + 抬臂角 + 该侧手型。
+  out.reach = `腕-肩 >${fmtNum(extend.minReach, D.extend.minReach)} 躯干长、`
+    + `抬臂角 >${fmtNum(extend.minElev, D.extend.minElev)}°，且该侧手被判为「张开」(open)，保持 ${hold('reach')}ms`;
+
+  // 持物：手闭合且两臂都没有伸出。
+  out.carry = `任一手被判为握拳/OK、两臂腕-肩都 <${fmtNum(carry.maxReach, D.carry.maxReach)} 躯干长，`
+    + `保持 ${hold('carry')}ms`;
+
+  // 指向：伸出那条臂 + 手型 + 3D 方位角（前/侧）。腕高门来自 wristMaxDrop。
+  const pointExtra = [];
+  if (changed(azim.minElev, D.azimuth.minElev) || changed(azim.maxElev, D.azimuth.maxElev)) {
+    pointExtra.push(`抬臂角 ${fmtNum(azim.minElev, D.azimuth.minElev)}°~${fmtNum(azim.maxElev, D.azimuth.maxElev)}°`);
+  }
+  if (changed(azim.minReach, D.azimuth.minReach)) {
+    pointExtra.push(`腕-肩 >${fmtNum(azim.minReach, D.azimuth.minReach)} 躯干长`);
+  }
+  if (changed(wristMaxDrop, 0.4)) {
+    pointExtra.push(`腕在肩高附近（≤${fmtNum(wristMaxDrop, 0.4)} 躯干长）`);
+  }
+  out.point = `需要 3D world；腕-肩 >${fmtNum(extend.minReach, D.extend.minReach)} 躯干长、`
+    + '手臂接近水平且基本伸直'
+    + (pointExtra.length ? `（${pointExtra.join('、')}）` : '')
+    + `，手型为 pointing/gun，保持 ${hold('point')}ms`;
+
+  // 张开双臂：两侧抬臂角 + 腕-肩距离。
+  out.arms_open = `两侧抬臂角 ${fmtNum(openWide.minElev, D.openWide.minElev)}°~`
+    + `${fmtNum(openWide.maxElev, D.openWide.maxElev)}°、`
+    + `手臂伸到 >${fmtNum(openWide.minReach, D.openWide.minReach)} 躯干长，保持 ${hold('open')}ms`;
+
+  // 抱臂：两腕相对肩中点的纵向范围。
+  out.crossed = `双腕可见、都在肩高 ±${fmtNum(crossed.ySpan, D.crossed.ySpan)} 躯干内，`
+    + `保持 ${hold('crossed')}ms`;
+
+  // 叉腰：腕贴髋 + 肘外张（肘不可见时只看腕）。
+  out.hips = changed(onHips.maxDist, D.onHips.maxDist) || changed(onHips.elbowFlare, D.onHips.elbowFlare)
+    ? `双腕可见、髋可见（腕到髋 <${fmtNum(onHips.maxDist, D.onHips.maxDist)} 躯干长、`
+      + `肘外张 >${fmtNum(onHips.elbowFlare, D.onHips.elbowFlare)}），保持 ${hold('hips')}ms`
+    : `双腕可见、髋可见，保持 ${hold('hips')}ms`;
+
+  // 前/侧平举：3D 方位角 + 抬臂角 + 腕高门 + 手臂伸直度。
+  const frontExtra = [];
+  if (changed(azim.frontMax, D.azimuth.frontMax)) {
+    frontExtra.push(`方位角 ≤${fmtNum(azim.frontMax, D.azimuth.frontMax)}°`);
+  }
+  if (changed(azim.minElev, D.azimuth.minElev) || changed(azim.maxElev, D.azimuth.maxElev)) {
+    frontExtra.push(`抬臂角 ${fmtNum(azim.minElev, D.azimuth.minElev)}°~${fmtNum(azim.maxElev, D.azimuth.maxElev)}°`);
+  }
+  if (changed(azim.minReach, D.azimuth.minReach)) {
+    frontExtra.push(`腕-肩 >${fmtNum(azim.minReach, D.azimuth.minReach)} 躯干长`);
+  }
+  if (changed(wristMaxDrop, 0.4)) {
+    frontExtra.push(`腕低于肩 ≤${fmtNum(wristMaxDrop, 0.4)} 躯干长`);
+  }
+  const frontBase = '需要 3D world 坐标；手臂接近水平、基本伸直、腕在肩高附近';
+  out.arm_front = frontBase
+    + (frontExtra.length ? `（${frontExtra.join('、')}）` : '')
+    + `，保持 ${hold('front')}ms`;
+
+  const sideExtra = [];
+  if (changed(azim.sideMin, D.azimuth.sideMin)) {
+    sideExtra.push(`|方位角| >${fmtNum(azim.sideMin, D.azimuth.sideMin)}°`);
+  }
+  if (changed(azim.minElev, D.azimuth.minElev) || changed(azim.maxElev, D.azimuth.maxElev)) {
+    sideExtra.push(`抬臂角 ${fmtNum(azim.minElev, D.azimuth.minElev)}°~${fmtNum(azim.maxElev, D.azimuth.maxElev)}°`);
+  }
+  if (changed(azim.minReach, D.azimuth.minReach)) {
+    sideExtra.push(`腕-肩 >${fmtNum(azim.minReach, D.azimuth.minReach)} 躯干长`);
+  }
+  if (changed(wristMaxDrop, 0.4)) {
+    sideExtra.push(`腕低于肩 ≤${fmtNum(wristMaxDrop, 0.4)} 躯干长`);
+  }
+  out.arm_side = frontBase
+    + (sideExtra.length ? `（${sideExtra.join('、')}）` : '')
+    + `，保持 ${hold('side')}ms`;
+
+  return out;
+}
+
 /**
  * 生成动作面板的提示。
  *
@@ -187,8 +354,14 @@ function operatingNeed(cfg, holds) {
  * @param {object|null} ctx.operatingHolds 当前生效的 actions.holds（含 operating / operatingMaxGap）
  * @param {object|null} ctx.nearEquipmentCfg 当前生效的 signals.arm.nearEquipment
  * @param {object|null} ctx.nearEquipmentHolds 当前生效的 actions.holds（含 nearEquipment）
+ * @param {object|null} ctx.signalsCfg 已 resolve 的 signals 配置（含 arm / legs）。
+ *   传入后各动作的 need 按生效阈值生成（举手/手在头部/油样/放油/伸手/持物/指向/
+ *   张开双臂/抱臂/叉腰/前平举/侧平举）；没传时回退到 ARM_NOTES 原文。
+ * @param {object|null} ctx.holds 已 resolve 的 actions.holds（含 arm / handFace /
+ *   oilSample / drainSample / reach / carry / point / open / crossed / hips / front / side
+ *   及两个 maxGap）。与 signalsCfg 一起决定 need 里的保持时长。
  * @returns {{
- *   byId: Record<string,{na:boolean, why:string, title:string}>,
+ *   byId: Record<string,{na:boolean, why:string, need:string, title:string}>,
  *   line: string,
  *   hands: {state:'off'|'loading'|'none'|'ok', title:string}
  * }}
@@ -197,6 +370,7 @@ export function explainArmActions({
   sig = null, act = null, hands = null, handOn = false, handReady = false, imageMode = false,
   accuracyById = null, operatingRoi = null, operatingCfg = null, operatingHolds = null,
   nearEquipmentCfg = null, nearEquipmentHolds = null, objectOn = null, objectReady = null,
+  signalsCfg = null, holds = null,
 } = {}) {
   const handCount = Array.isArray(hands) ? hands.length : 0;
   const hasWorld = !!sig?.armPose?.has_world;
@@ -244,19 +418,22 @@ export function explainArmActions({
     return reasons.join('；');
   };
 
+  const dynamicNeeds = armNeedsFrom(signalsCfg, holds);
   const byId = {};
   for (const a of ARM_ACTIONS) {
     const note = a.id === 'operating'
       ? { ...ARM_NOTES.operating, need: operatingNeed(operatingCfg, operatingHolds) }
       : a.id === 'near_equipment'
         ? { ...ARM_NOTES.near_equipment, need: nearEquipmentNeed(nearEquipmentCfg, nearEquipmentHolds) }
-        : ARM_NOTES[a.id];
+        : (dynamicNeeds?.[a.id]
+          ? { ...ARM_NOTES[a.id], need: dynamicNeeds[a.id] }
+          : ARM_NOTES[a.id]);
     const why = naReason(a.id);
     const acc = accuracyById?.[a.id];
     const parts = [`${a.name}（依据：${note.basis}）`, `条件：${note.need}`, `误判/漏判：${note.caveat}`];
     if (acc) parts.push(`准确率：${acc.long || acc.short}`);
     if (why) parts.push(`当前不可用：${why}`);
-    byId[a.id] = { na: !!why, why, title: parts.join(' · ') };
+    byId[a.id] = { na: !!why, why, need: note.need, title: parts.join(' · ') };
   }
 
   // —— 手部状态：元信息里的「未检出」必须解释清楚，否则会被当成「手是空的」

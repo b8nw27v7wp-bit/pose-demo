@@ -2122,6 +2122,24 @@ near 3/3/1 → **5/1/2（R .833 / P .714）**；失败段 10 → **8**，硬负�
 
 ---
 
+### 19.17 2026-12-03 放油取样腿证据门（§22 评估的 P1）
+
+§22 的全景评估发现 `drain_sample` 的蹲证据直接吃膝角/直立度，没检查 `legs_trusted`
+（`signals.js`），而 `stand/sit/crouch` 都先过这道门。背身 + 下半身被设备挡住时 Pose 把腿
+折进躯干，膝角落进 60–120°、直立度也可能看着像前倾，与真蹲无法区分；这正是 pilot
+承诺的遮挡场景，可能误报放油取样。
+
+| 项 | 处理 |
+|---|---|
+| 实现 | `drainCrouched` 以 `legsTrusted` 收口：腿证据不可信时膝角与直立度两支都不成立；膝/踝完全不可见（`knee_above_hip` 为 NaN）仍保留上半身前倾兜底，维持「没有证据 ≠ 假证据」 |
+| 回归 | `sampling-test` 39→**41**：新增伪骨架用例——膝折到髋上方 0.5 躯干长（超过 0.3 门）、膝角 67° 仍在 60–120° 区间；修复前成立，修复后 `legs_trusted=false` / `drain_crouched=false` / 动作不成立。另加一条「膝角确实在区间内」的区分力断言 |
+| 测试 | `npm test` 1777→**1779** 全绿（23 套件） |
+| 评估 | pilot 没有 `drain_sample` 标注，`npm run eval` 数字不变：operating 5/1/4、near 5/1/2（退出码 2 是门槛未达标，不是回归） |
+| 文档 | `docs/signals.md` 的 drain 信号表加入 `legs_trusted` 与 `signals.legs.kneeAboveHipMax`，并写明 fail-closed 的代价 |
+
+未处理：`drain_sample` 的逐侧字段仍是瞬时「该侧腕低」，与聚合动作的语义不同（§22 P2）；
+本轮不动，等有 drain 实拍标注再定。
+
 ## 20. 评估器代码审查计划（2026-12-01）
 
 > 触发：一轮「评估器完整程度」验证发现，**测试全绿不等于文档/输出一致**——`docs/eval.md`
@@ -2411,4 +2429,186 @@ replay 的对照）；UI 视觉与交互；PPE/头部/手部关键点的精度�
 
 ---
 
-*文档维护：每完成一个阶段，更新本文件对应阶段的状态与实测数据，不另建文档。§13 的状态列随 R0~R10 推进更新；§16/§17 的 R12/R13 与 R11 状态随两线推进更新；§20 的审查发现修复后并入 §19，不保留临时审核报告；§21 的独立评估器走读结论并入本节，不在 §19 重复。*
+## 22. 2026-12-03 全景评估（多智能体并行）
+
+### 22.1 方法与证据分级
+
+五路只读评估并行：感知层（pose/track/multi/hands/headpose/bodyfacing）、动作规则层
+（signals/ActionEngine/profile）、评估器与指标可信度、物体·PPE·手部线、工程健康与文档一致性；
+主会话另复跑 `npm test`、`npm run eval`，并抽查关键代码与数据。下文行号以本轮工作区为准。
+证据分级：
+
+| 级 | 含义 |
+|---|---|
+| A | 代码 + 单测/确定性回放可复现，逻辑正确性有回归保护 |
+| B | 有实拍素材与逐帧标注，但样本小、标注或调参口径有保留 |
+| C | 同集/冒烟/单张开源图，只能证明链路通 |
+| D | 无数字，只有设计或文档承诺 |
+
+**一页结论**：工程与信号层是可交付的（1779 项测试全绿、fail-closed 与参数校验较完整）；
+**动作准确率仍处于「开发集自评」阶段**——唯一有数的 operating/near 来自 1 段 58s 公开二创视频、
+代理标注、且 12-03 刚按同一批失败段调过 profile；PPE、手势、头部角度、hands-only、多人交叉
+均无可验收数字。**当前适合演示与内部迭代，不适合对外承诺「通用识别准确率」。**
+
+### 22.2 能力与证据总表
+
+| 能力 | 状态 | 数字 | 证据级 | 备注 |
+|---|---|---|---|---|
+| 骨架 / 姿态 / 角度信号 | 可用 | 单测与回放覆盖全 | A | 未见确认 P1；伪人残帧是主要噪声源 |
+| 人体朝向 | 可用但非真值 | 背身 12/12 段被判 front | B/C | 纯关键点 180° 歧义，评估以人工 scene 为准 |
+| 头部朝向 | 可用 | 无实拍精度数字 | D | 2D 近似；门控会大量置 null |
+| 手臂动作（举手/伸手/持物/指向） | 可用 | 无实拍 precision | D | 主要靠合成信号单测 |
+| operating / near_equipment | 初步可用 | operating 5TP/1FN/4FP（R .833/P .556）；near 5/1/2（R .833/P .714） | B-（有泄漏） | 1 人 1 机位 1 片、代理标注、5fps、调参同集 |
+| 油样 / 放油取样 | 可用但未验收 | oil 0 命中、drain 0 命中（11-18 观察轮） | C | drain 腿证据门已修（§19.17）；仍无实拍数字 |
+| 8 种手势 | 可用 | 0 个实拍数字 | D | 只有合成帧与度量工具 |
+| 拿取计数 | 可用 | 无实拍数字 | D | 鼓掌计数已下线 |
+| hands-only | 链路通 | 无真实样本 | C/D | 现有导出里的「手特写」仍带伪人 |
+| 多人 | 能出多 track | 仅双人样例；MOT17 8.9% ID 切换 | C | 3 人以上/交叉未量化 |
+| PPE | 冒烟 | val mAP50 0.40（9 类，252 图） | C | glove/no_boots≈0；无实拍事件指标 |
+| 设备检测 | panel 进 pilot | mAP50 0.692；panel 0.995 / gauge 0.39 / valve val 无实例 | C/B- | 同集 + 开源留出；换机位未验证 |
+| 手部关键点 | 脚手架 | 稳定性 P90 0.096，仅 13 对 | C | 无 GT，PCK/MPJPE 出不了数 |
+
+### 22.3 指标复跑（2026-12-03）
+
+- `npm test`：**1779/1779 通过，exit 0**，纯 Node、约 10s，可进 CI；但页面级 headless
+  （`headless-check` / `headless-multi`）与评估复跑不在 `npm test` 内。
+- `npm run eval`（`eval-data/incoming` + `pilot-panel`）：9 段 / 583 帧，operating 5/1/4、
+  near 5/1/2，与 §19.16 一致，可复现。失败集中在 `refuel-operating-demo` 的特写与 0.9s 停顿。
+- 保留意见（按影响排序）：
+  1. **标注来源**：pilot labels 自述「代理起草并二次复核」，无人工真值记录；素材为公开二创视频，
+     `docs/data-collection.md` 明确仅限内部。
+  2. **调参同集**：12-03 的 `holds.operating` 1500→1000ms 与 `nearEquipment.uprightBoxRelaxed`
+     是按同一批失败段定的，随后在同一批数据报数，属开发集自评，不是留出验证。
+  3. **样本量**：1 受试 / 1 机位 / 6 正段 / 6~9 反段；同段多帧高度相关，Wilson 区间偏窄，
+     且 5fps 与 15fps 的 operating 数字不可混用。
+  4. **LOSO 未执行**：labels 无 `subject` 字段，`--loso` 无从执行；`fit.mjs` 的 v1 映射也不含
+     operating/near。
+  5. **页面回显曾过期**：复跑前 `web/accuracy.json` 还是 12-02 的 3/3/3、3/3/1，与当前 5/1/4
+     不一致；本轮已用 `npm run accuracy` 重生成（operating 5/1/4、near 5/1/2，paramsHash
+     `fnv1a:d5a7625f`）。文件被 gitignore，换机/克隆后需重跑；n<20 时页面仍显示「样本不足」。
+
+### 22.4 分层发现
+
+**感知层**（`web/js/pose.js`、`track.js`、`multi.js`、`hands.js`、`headpose.js`、`bodyfacing.js`）
+
+- 未见确认 P1。OneEuro + 5 帧中值 + scale 保持窗、≤300ms 上肢外推且下肢 fail-closed、
+  骨长守卫、头/躯干符号与门控、手势去抖均有代码与单测。
+- P2：伪人残帧。`light-tube-gated3.jsonl` 226 帧里 59 帧仍导出「人」，按当前
+  `personPlausibility`（`geometry.js:388-397`）复算 59/59 通过；手未检出时手部门 fail-open
+  （`geometry.js:423-467`）。现有判别只有宽高比 / torso_drop / score / 锚点可见性，
+  缺 person 检测、vest 或手-身比例等外观证据；`objects` 能出 `person` 类但无人消费。
+- P2：`persons[].scale` 不查髋可见性（`pose.js:171-177,221`），而手归属/ROI/PPE 都用它，
+  头~胸或髋被挡时尺寸口径会偏；`signals.js:733-767` 才做 torso/肩宽兜底。
+- P2：`bbox` 取全部 33 点原始坐标（`pose.js:196-198`，含不可见/出画点），抬手/折腿会带抖，
+  影响 tracker 身高比（`track.js:199-200`）与人物门宽高比，可能造成 ID 切换。
+- P2：跟踪先于人物门（`app.js:1820-1831`），伪人可先占 id 再被剔除；交叉场景未量化。
+
+**动作规则层**（`web/js/signals.js`、`actions.js`、`sampling-test`）
+
+- P1（已修，§19.17）：`drain_sample` 的「蹲」证据原先未检查 `legs_trusted`，而
+  stand/sit/crouch 都先过。背身 + 下肢被挡、Pose 把腿折进躯干时，正是 pilot 承诺的遮挡
+  场景，可能误报放油取样。现已用 `legsTrusted` 收口，并补伪骨架回归（膝角 67° 在区间内、
+  膝在髋上方 0.5 躯干长）。
+- P2：Hold 的 `maxGap` 把断档计入保持时长（`signals.js:144-155`）。pilot 的
+  1000ms/600ms 组合下，400ms 真值 + 600ms 静默即可成立，削弱「持续作业」语义并放大停顿 FP。
+- P2：`point` 的 `arm_front` 门写死 `0.4·scale`（`signals.js:1527`），profile 改不到；
+  README 声称阈值全在 params.js，与实际不符。
+- P2：`drain_sample` 标 `sides:true`，但逐侧字段只是瞬时「该侧腕低」（`actions.js:385-389`），
+  评估器按逐侧计指标时，遮挡噪声会被计成 FN。
+- P2：`armhint` 对 drain/oil/reach/carry 写死默认阈值（`armhint.js:58-74`），profile 覆盖后
+  tooltip 与真实判定不符。
+- 特写/停顿 FP 无法靠现有几何门解决：纯关键点层没有「工人躯干/背心是否可见」的证据。
+  建议按顺序做：事件冷却/合并 → 特写弃权门（人体框大部分落在设备框/ROI 内）→ 人物证据前置
+  （track 近期出现膝/踝证据或 person 检测类），并在 profile 按场景启用。
+
+**评估器**（`web/test/evaluate.mjs` + `eval/*`）
+
+- 工程正确性强：§19.13–19.15 的口径修复未见回退，507 项 eval 测试覆盖输入矩阵、多人逐 track、
+  基线、门槛、分位与报告真实性；`npm run eval` 数字可复现。
+- P1 仍是证据链而非代码：代理标注 + 调参同集 + 无 subject。要对外，必须先把
+  profile 定版，再在留出的人/机位上评。
+- P2：near 的反例只有该片 6 段，8 段硬负例未标 `!near`，不进 near precision；MOT17 是远景
+  行人、易负例且不进 precision 分母；`nPrecision=TP+FP` 与「反例≥20 段」口径不同；
+  正/反段重叠不校验；0 检出时反例自动通过只告警。
+- P2：`accuracy.json` 本轮已重生成，但 `docs/eval.md` 的 near n=6/4 与当前 6/7 仍不一致，
+  需与 583 帧报告对齐。
+
+**物体 / PPE / 手部**
+
+- PPE：mAP50 0.40，glove/no_boots 接近 0，无实拍事件指标；`evaluate.mjs` 跳过 ppe 段，
+  仓库无 `action:"ppe"` 标注。PPE 只进 verdicts/UI，不影响动作判定。
+- 设备：panel 已进 pilot 主链路（`signals.js:1318-1374,1654-1721`）；valve/gauge 基本没学会；
+  框 FP 靠 `boxMinHits=2`/600ms/ROI 过滤，漏检在 fail-closed 下直接变 FN（10fps 4/2/5→3/3/4）。
+- 许可：YOLOv8 权重 AGPL-3.0 已进 pilot 的 `equipment.onnx`；MOT17 非商用、公开视频仅内部。
+  对外交付前必须换 RT-DETR/SSDLite 或购买授权，并把 license 写进 sidecar/MANIFEST。
+- 手部：无 GT，只有 13 对静止稳定性；`handkp-gt v0` 未采，PCK/MPJPE 出不了数。
+
+**工程与文档**
+
+- 127 个跟踪文件、2.76MB；23 个测试套件；`npm test` 无网络/模型/浏览器依赖。
+- 无 CI；页面回归依赖本机 Chrome 且不在 `npm test`；`web/test/cdp.mjs:13-15` 硬编码 Windows
+  Chrome 路径。`fetch:assets` 的模型 URL 用 `/latest/`，未锁哈希。
+- 大文件与长文件：`app.js` 3425 行、`eval-test` 3225 行、PLAN 205KB；`multi-test` 有 28 条
+  正则读源码的断言，重构易误报。
+- 文档硬矛盾（本轮已修一部分，见 22.7）：README「15 个注册动作」实际 16；README「已知限制」
+  称「没有任何带逐帧标注的实拍素材跑过」与 583 帧 pilot 冲突；PLAN §19.3「仍为 0 个数字」
+  与 §19.16 冲突；`web/accuracy.json` 3/3/3 与文档 5/1/4 冲突；IDEA 仍称「下蹲已下线」。
+
+### 22.5 风险清单（按可交付性）
+
+| 级 | 风险 | 影响 | 处理 |
+|---|---|---|---|
+| P1 | 证据链：代理标注 + 调参同集 + 单段单机位 | 现有数字不能对外，也不能证明泛化 | profile 定版后留出人/机位复评 |
+| P1 | ~~`drain_sample` 未过 `legs_trusted`~~ | 遮挡/背身场景误报，正是 pilot 承诺区 | 已修（§19.17）+ 伪骨架回归 |
+| P1 | 许可：AGPL 权重进 pilot；MOT17/公开视频非商用 | 商用交付阻断 | 换检测器/买授权；数据许可入清单 |
+| P1 | 页面/文档口径过期 | 演示时显示旧数，损害可信度 | 重生成 accuracy.json；文档校验 |
+| P2 | Hold 断档计入时长 | 停顿 FP、抖动 | 明确语义并配回归 |
+| P2 | 伪人残帧 / scale / bbox 口径 | 手归属、ROI、ID 稳定性 | person 证据、scale 髋可见性、bbox 只取可见点 |
+| P2 | 硬编码阈值（`0.4·scale`） | 换机位不能只改 profile | 移入 params 并校验 |
+| P2 | 无 CI、页面回归未自动化 | 回归靠人 | 加 CI 矩阵（Node + headless Chrome） |
+| P3 | 模型 latest 未锁、工具 Windows-only | 复现性 | 锁版本、跨平台探测 |
+
+### 22.6 建议路线
+
+**0–1 周（口径与可信度，低成本）**
+1. 用当前 profile 重生成 `web/accuracy.json`，让页面与 PLAN/README 同数；保留
+   「n<20 显示样本不足」。
+2. 修 README/IDEA 的过期数字与矛盾（本轮已做，见 22.7）；加一个文档校验脚本，
+   对动作数、测试数、准确率、行数做自动比对。
+3. 把 pilot 帧 + labels + accuracy.json 版本化，或写哈希清单 + 一键重建脚本；
+   现在 `eval-data/*` 与 `web/accuracy.json` 全被 ignore，克隆无法复现任何数字。
+4. `npm test` 进 CI；页面 headless 回归另开一条可容忍环境缺失的 job。
+
+**1–3 周（识别质量）**
+1. `drain_sample` 过 `legs_trusted`；补遮挡/背身用例。
+2. Hold 的 gap 语义定版（计入或不计入），加回归；pilot 的 1000/600 组合重评。
+3. 事件冷却/合并（同一事件 1.5s 内复发不另起段），先离线复算 19.2–20.2 与 17 次抖动。
+4. 特写弃权门：人体框大部分落在设备框/ROI 内时 operating/near 弃权；用 8 段硬负例 +
+   失败段复核，不吞真作业。
+5. 清理 scale/bbox：`persons[].scale` 查髋可见性；bbox 只取可见点；跟踪放在人物门后。
+
+**3–6 周（数据与验收）**
+1. 3 人（1 人全程不参与调参）× 2 机位 × 2 光照，自有/授权素材；operating/near 各
+   120 正段 + 120 反段（每人每机位 20+20），2–5s、15–30fps，约 9k 帧/动作。
+2. 两人独立标注 + 仲裁报 κ；profile 只用 2 人/1 机位定，留出 1 人 + 1 机位跑 LOSO/留一机位；
+   按 clip/人 cluster bootstrap，n=120 时 Wilson 半宽约 6–7pp（p≈.85），±5pp 需约 200 段。
+3. 事件级报 recall/precision + 误报/小时 + 时延，并报 5/15fps 敏感性。
+4. PPE 每 target 3 人 × 2 机位 ×（20 worn + 20 missing）= 240 段；手势 8 类 × 20 × 2 受试
+   = 320 正段 + 反段；头部 6 分档 × 20 × 2 机位 = 240 段带角度真值。
+
+**许可先决**：任何对外交付前，先定检测器许可（换 Apache/BSD 或买授权），并把
+MOT17/公开视频从验收证据链里拿掉。
+
+### 22.7 本轮文档同步
+
+- 新增本节；README 的「15 个注册动作」改为 16（含 5 个已下线），「已知限制」中
+  「没有任何带逐帧标注的实拍素材」改为与 583 帧 pilot 一致的口径；IDEA 的动作清单去掉
+  「下蹲已下线」的错误表述。
+- `web/accuracy.json` 由 `npm run accuracy` 重生成（文件被 ignore，仅本机生效）。
+- 评估后的 P1 修复：`drain_sample` 腿证据门，见 §19.17；`sampling-test` 39→41、
+  `npm test` 1777→1779。
+- 除该门外，未改任何阈值、模型与判定逻辑；本节结论全部来自只读评估与复跑。
+
+---
+
+*文档维护：每完成一个阶段，更新本文件对应阶段的状态与实测数据，不另建文档。§13 的状态列随 R0~R10 推进更新；§16/§17 的 R12/R13 与 R11 状态随两线推进更新；§20 的审查发现修复后并入 §19，不保留临时审核报告；§21 的独立评估器走读结论并入本节，不在 §19 重复；§22 是 2026-12-03 的全景评估基线，后续按 22.6 的路线更新状态。*

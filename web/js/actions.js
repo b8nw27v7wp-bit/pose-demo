@@ -443,7 +443,10 @@ export const ARM_ACTIONS = [
   { id: 'oil_sample', name: '油样取样', flag: 'oilSample', sides: true },
   // 变压器/设备放油取样：半蹲在放油阀旁，双手在阀口与接油盆之间。
   // 与 oil_sample（举瓶到眼前对光看）是两种不同流程，判据见 signals.arm.drain。
-  { id: 'drain_sample', name: '放油取样', flag: 'drainSample', sides: true },
+  // 不标 sides：这是双侧动作，导出里的 drainSampleL/R 只是「该侧腕当时低于肩」的
+  // 诊断量；遮挡时一侧瞬时 false 而动作仍成立，按侧计 recall 会把遮挡噪声记成 FN
+  // （PLAN §22.4 P2）。评估器因此不接受 drain_sample 的 side 标注。
+  { id: 'drain_sample', name: '放油取样', flag: 'drainSample' },
   { id: 'reach', name: '伸手', flag: 'reaching', sides: true },
   { id: 'carry', name: '持物', flag: 'carrying', sides: true },
   { id: 'point', name: '指向', flag: 'pointing', sides: true },

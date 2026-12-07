@@ -370,7 +370,7 @@ near_equipment 3/3/2），证明多边形接线没有改变旧语义；`refuel-s
 
 | 层 | 条件 | 参数 |
 |---|---|---|
-| 信号（瞬时） | 双侧腕可见且**低于肩**（抬臂角 ≥100°，0°=向上/180°=下垂）；两腕距离 ≤1.3 躯干长；**任一条腿**膝角在 **60°–120°**；膝角 110°–120° 时还要上半身前倾（uprightness ≤0.8）；膝不可用时退回明显前倾（≤0.2） | `signals.arm.drain.{minElev,maxHandsClose,minKnee,maxKnee,weakKneeFrom,maxLeanUpright,maxUpright}`，默认 100 / 1.3 / 60 / 120 / 110 / 0.8 / 0.2 |
+| 信号（瞬时） | 双侧腕可见且**低于肩**（抬臂角 ≥100°，0°=向上/180°=下垂）；两腕距离 ≤1.3 躯干长；**腿证据可信**（`legs_trusted`：膝未折到髋上方 >0.3 躯干长）时，**任一条腿**膝角在 **60°–120°**；膝角 110°–120° 时还要上半身前倾（uprightness ≤0.8）；膝不可用时退回明显前倾（≤0.2） | `signals.arm.drain.{minElev,maxHandsClose,minKnee,maxKnee,weakKneeFrom,maxLeanUpright,maxUpright}`，默认 100 / 1.3 / 60 / 120 / 110 / 0.8 / 0.2；`signals.legs.kneeAboveHipMax` 默认 0.3 |
 | 动作（保持窗） | 上面这条持续 1000ms，允许 900ms 内的短暂遮挡 | `actions.holds.{drainSample,drainSampleMaxGap}`，默认 1000 / 900 |
 
 没有加「手在身体前方」的 3D 方位角门：蹲姿+俯拍下双手在体前会被 3D 判成侧向，
@@ -378,6 +378,13 @@ near_equipment 3/3/2），证明多边形接线没有改变旧语义；`refuel-s
 所以 **`minKnee` 是标定出来的场景约束**：同一段素材里，深蹲/跪坐（膝角 27–55°）是
 「针管取样/清洗试管」，半蹲在阀口接油是 74–160°。如果现场确实有人以深跪姿势接油，
 把 `minKnee` 降到 0–40；同场景的针管取样/深蹲也会一起放进来，必须补对应反例。
+
+**腿证据门（2026-12-03）**：背身 + 下半身被设备挡住时，Pose 会把腿折进躯干，膝落到髋上方、
+膝角却可能落在 60°–120°，与真蹲无法从几何上区分。为此 `drain_crouched` 与
+`stand/sit/crouch` 同口径，先过 `legs_trusted`（`signals.legs.kneeAboveHipMax`，默认 0.3）；
+腿不可信时整条判据不成立。膝/踝完全不可见时 `knee_above_hip` 为 NaN，仍按「没有证据 ≠
+假证据」保留上半身前倾兜底。代价是远侧腿被挡、只剩伪骨架时可能漏判——这是有意的
+fail-closed，不要靠放宽 `kneeAboveHipMax` 把这类画面放回来。
 
 膝角**取「任一条 available 腿落在区间内」，不复用 `kneePick`**。后者按髋-膝-踝三点
 可见度选腿：单膝跪地时跪腿约 45–52°、支撑腿约 80–160°，遮挡会让选中的腿来回换，

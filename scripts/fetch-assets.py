@@ -4,11 +4,14 @@
 
     python scripts/fetch-assets.py
 
-幂等：已存在且大小正确的文件会跳过；加 --force 强制重下。
+幂等：已存在且 sha256 一致的文件会跳过；加 --force 强制重下并重新校验。
+模型 URL、版本、sha256 与许可都在同目录的 assets.lock.json 里（不用 /latest/）。
 """
 
 import argparse
+import hashlib
 import io
+import json
 import os
 import sys
 import tarfile
@@ -20,31 +23,9 @@ NPM_TGZ = (
     f"tasks-vision-{TASKS_VISION_VERSION}.tgz"
 )
 
-MODEL_BASE = "https://storage.googleapis.com/mediapipe-models"
-# 每个模型可以给多个源：官方源在国内常被拦（实测连不上 storage.googleapis.com），
-# 所以再挂一个 jsdelivr 的 GitHub 镜像。按顺序试，第一个成功即止。
-MODELS = {
-    "pose_landmarker_full.task": [
-        f"{MODEL_BASE}/pose_landmarker/pose_landmarker_full/float16/latest/pose_landmarker_full.task",
-    ],
-    "pose_landmarker_lite.task": [
-        f"{MODEL_BASE}/pose_landmarker/pose_landmarker_lite/float16/latest/pose_landmarker_lite.task",
-    ],
-    "pose_landmarker_heavy.task": [
-        f"{MODEL_BASE}/pose_landmarker/pose_landmarker_heavy/float16/latest/pose_landmarker_heavy.task",
-    ],
-    "hand_landmarker.task": [
-        f"{MODEL_BASE}/hand_landmarker/hand_landmarker/float16/latest/hand_landmarker.task",
-    ],
-    # 物体检测（PPE / 设备状态判定的底座）。EfficientDet-Lite0，Apache-2.0。
-    # 先用 COCO 80 类验证链路；真实场景要换成自训的 helmet/glove .tflite（同样放进 models/）。
-    # 注意：这个模型在本机 GPU delegate 上会 trap（第一次推理 "divide by zero"），
-    # 默认走 CPU（params.perception.objects.delegate），换自训模型后自行验证。
-    "efficientdet_lite0.tflite": [
-        "https://cdn.jsdelivr.net/gh/schu-lab/Tensorflow-Object-Detection@main/efficientdet_lite0.tflite",
-        f"{MODEL_BASE}/object_detector/efficientdet_lite0/float16/1/efficientdet_lite0.tflite",
-    ],
-}
+# 模型锁定清单：URL（固定 /1/，不用 latest）、sha256、license 都在 assets.lock.json。
+# 用 __file__ 定位；npm 通过 `py -I scripts/fetch-assets.py` 运行时也能读到同目录文件。
+ASSETS_LOCK = os.path.join(os.path.dirname(__file__), "assets.lock.json")
 
 # npm 包里需要挑出来的文件（其余是 .cjs/.map/type 声明，用不到）
 VENDOR_FILES = ["package/vision_bundle.mjs"]
@@ -65,6 +46,40 @@ def write_bytes(path, data):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "wb") as f:
         f.write(data)
+
+
+def sha256_bytes(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def verify_sha256(path, expected, hint):
+    actual = sha256_file(path)
+    if actual != expected:
+        raise RuntimeError(
+            f"sha256 不匹配：{os.path.basename(path)}\n"
+            f"  期望 {expected}\n  实际 {actual}\n{hint}"
+        )
+
+
+def load_assets():
+    with open(ASSETS_LOCK, "r", encoding="utf-8") as f:
+        doc = json.load(f)
+    assets = doc.get("assets")
+    if not isinstance(assets, list) or not assets:
+        raise RuntimeError(f"{ASSETS_LOCK} 里没有 assets 列表")
+    for asset in assets:
+        missing = [k for k in ("file", "url", "sha256") if not asset.get(k)]
+        if missing:
+            raise RuntimeError(f"{ASSETS_LOCK} 条目缺少字段 {missing}：{asset}")
+    return assets
 
 
 def fetch_vendor(dest, force):
@@ -102,25 +117,34 @@ def fetch_vendor(dest, force):
 
 def fetch_models(dest, force):
     models = os.path.join(dest, "models")
-    for name, urls in MODELS.items():
+    for asset in load_assets():
+        name = asset["file"]
+        url = asset["url"]
+        expected = asset["sha256"]
         out = os.path.join(models, name)
-        if not force and os.path.isfile(out) and os.path.getsize(out) > 1_000_000:
-            log(f"[skip] models/{name} 已存在（{os.path.getsize(out) / 1024 / 1024:.1f} MB）")
+
+        if not force and os.path.isfile(out):
+            size = os.path.getsize(out) / 1024 / 1024
+            log(f"[check] models/{name} 已存在（{size:.1f} MB），校验 sha256 …")
+            verify_sha256(
+                out, expected,
+                "  本地文件损坏或来源已变；确认后加 --force 重新下载。",
+            )
+            log(f"[skip] models/{name} sha256 一致")
             continue
+
         log(f"下载 {name} …")
-        last_err = None
-        for url in urls:
-            try:
-                data = download(url)
-            except Exception as e:      # 单个源失败就换下一个
-                last_err = e
-                log(f"  [源失败] {url} — {e}")
-                continue
-            write_bytes(out, data)
-            log(f"  → models/{name}  {len(data) / 1024 / 1024:.1f} MB  ({url.split('/')[2]})")
-            break
-        else:
-            raise RuntimeError(f"{name} 全部镜像都失败：{last_err}")
+        data = download(url)
+        actual = sha256_bytes(data)
+        if actual != expected:
+            raise RuntimeError(
+                f"{name} 下载内容 sha256 不匹配：\n"
+                f"  期望 {expected}\n  实际 {actual}\n"
+                "  确认 URL/网络代理后加 --force 重试。"
+            )
+        write_bytes(out, data)
+        log(f"  → models/{name}  {len(data) / 1024 / 1024:.1f} MB  "
+            f"sha256 一致  license={asset.get('license', '?')}")
 
 
 def main():

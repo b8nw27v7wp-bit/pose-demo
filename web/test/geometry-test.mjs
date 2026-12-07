@@ -8,6 +8,8 @@ import {
   maxZoneOverlap, resolveRegions, personBoxValidity, headPointsFromRaw,
   personPlausibility, personDisplayable, personCoveredByHand,
 } from '../js/geometry.js';
+import { IDX, MP_INDEX } from '../js/kpt.js';
+import { PERSON_DEFAULTS, visibleBBox, personScale } from '../js/person-scale.js';
 
 let pass = 0;
 let fail = 0;
@@ -266,6 +268,43 @@ console.log('\n[10] 人物有效性门（personGate）');
   check('真人手框小 → 不 covered', !notCovered.covered, JSON.stringify(notCovered));
   check('没有手数据 fail-open', !personCoveredByHand(fake, [], handCfg).covered
     && !personCoveredByHand(fake, null, handCfg).covered);
+}
+
+console.log('\n[检测层] 尺度锚点与 bbox（2026-12-03）');
+{
+  // kp 用 KPT/IDX 顺序；raw 是 MediaPipe 33 点顺序（personScale 读 MP_INDEX）。
+  const mk = ({ hipVis = 0.9, footAt = null } = {}) => {
+    const kp = Array.from({ length: 33 }, () => [500, 500, 0.9]);
+    const setKp = (name, x, y, v = 1) => { kp[IDX[name]] = [x, y, v]; };
+    setKp('shoulder_L', 300, 300); setKp('shoulder_R', 400, 300);
+    setKp('hip_L', 300, 500, hipVis); setKp('hip_R', 400, 500, hipVis);
+    const raw = Array.from({ length: 33 }, () => ({ x: 0.5, y: 0.5, visibility: 0.9 }));
+    const setRaw = (mpIdx, x, y, v) => { raw[mpIdx] = { x: x / 1000, y: y / 1000, visibility: v }; };
+    setRaw(MP_INDEX.shoulder_L, 300, 300, 1); setRaw(MP_INDEX.shoulder_R, 400, 300, 1);
+    setRaw(MP_INDEX.hip_L, 300, 500, hipVis); setRaw(MP_INDEX.hip_R, 400, 500, hipVis);
+    if (footAt) setRaw(32, footAt[0], footAt[1], footAt[2]);
+    return { kp, raw };
+  };
+
+  const visible = mk();
+  const s1 = personScale(visible.kp, visible.raw);
+  check('髋可见 → 尺用躯干长（200px）且标 torso',
+    near(s1.scale, 200) && s1.source === 'torso', JSON.stringify(s1));
+
+  const hidden = mk({ hipVis: 0 });
+  const s2 = personScale(hidden.kp, hidden.raw);
+  check('髋不可见 → 退回肩宽 × shoulderToTorso（100×1.4=140）且标 shoulder',
+    near(s2.scale, 100 * PERSON_DEFAULTS.shoulderToTorso) && s2.source === 'shoulder',
+    JSON.stringify(s2));
+
+  const box = visibleBBox(mk({ footAt: [990, 990, 0.05] }).raw, 1000, 1000, 0.3);
+  check('bbox 排除低可见度的出画点（不取 990）',
+    near(box[0], 300) && near(box[1], 300) && near(box[2], 500) && near(box[3], 500),
+    JSON.stringify(box));
+
+  const allHidden = Array.from({ length: 33 }, () => ({ x: 0.5, y: 0.5, visibility: 0 }));
+  check('全部低可见度时 bbox 仍有值（退回全量，不返回空框）',
+    visibleBBox(allHidden, 1000, 1000, 0.3).every((v) => Number.isFinite(v)));
 }
 
 console.log(`\n结果：${pass} 通过，${fail} 失败`);

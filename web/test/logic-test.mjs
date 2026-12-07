@@ -67,14 +67,27 @@ console.log('\n[3] Hold');
   check('条件断开即失活', h.update(false, 600) === false);
   check('重新计时', h.update(true, 700) === false && h.update(true, 800) === false);
 
-  // maxGapMs：短暂掉帧不重置计时（默认 0 = 与旧行为完全一致）
+  // maxGapMs：短暂掉帧不重置计时（默认 0 = 与旧行为完全一致）。
+  // 但断档**不计入**保持时长（PLAN §22.4 P2）：400ms 真值 + 断档不能凑够 minMs。
   const hg = new Hold(400, 250);
   hg.update(true, 0);
   hg.update(true, 200);
-  check('gap 内掉帧不重置（掉帧时仍未满 400ms）', hg.update(false, 300) === false);
-  check('gap 结束后继续累计，400ms 成立', hg.update(true, 400) === true);
-  check('已成立后 gap 内掉帧仍保持 active', hg.update(false, 500) === true);
+  check('gap 内掉帧不重置，但断档不计时（400ms 时只累计 300ms）',
+    hg.update(false, 300) === false);
+  check('断档 100ms 后继续累计：500ms 时才满 400ms', hg.update(true, 400) === false
+    && hg.update(true, 500) === true);
+  check('已成立后 gap 内掉帧仍保持 active', hg.update(false, 600) === true);
   check('超过 maxGapMs 才重置', hg.update(false, 800) === false && hg.update(true, 900) === false);
+
+  // 回归：1000ms 保持 + 900ms 容忍下，400ms 真值 + 600ms 静默不能成立。
+  const hgSlow = new Hold(1000, 900);
+  for (let ts = 0; ts <= 400; ts += 100) hgSlow.update(true, ts);
+  for (let ts = 500; ts <= 1000; ts += 100) hgSlow.update(false, ts);
+  check('400ms 真值 + 600ms 静默：仍不成立（断档不计入 1000ms）',
+    hgSlow.update(true, 1100) === false && hgSlow.update(true, 1400) === false
+    && hgSlow.update(true, 1500) === false);
+  check('补齐真实作业时长后才成立（1600ms 处有效 1000ms）',
+    hgSlow.update(true, 1600) === true);
 
   // 两次「真」之间没有 false 帧（人短暂丢失 / 引擎没被调用）时，maxGap 也要生效
   const hgGap = new Hold(400, 250);
@@ -1269,6 +1282,20 @@ console.log('\n[24] 平举方位');
   }, 1000);
   check('3D 说水平但 2D 腕在髋旁 → 不算前平举', hang2.armPose.arm_front_L === false,
     `elev_torso=${hang2.armPose.elev_torso_L?.toFixed(0)} wristY=${hang2.kp[5][1]}`);
+
+  // 腕低于肩 0.5 躯干长的门限必须走 profile（以前写死 0.4）：默认挡掉，放宽到 0.6 才放行。
+  const kpLow = kp.map((p, i) => (i === 5 ? [80, 160, 1] : i === 6 ? [120, 160, 1] : p));
+  const lowPerson = {
+    kp: kpLow, kp_world: mkWorld([-0.16, -0.48, -0.5], [0.16, -0.8, -0.5]),
+    kp_raw: [], bbox: [0, 0, 1, 1], scale: 120, score: 0.92,
+  };
+  const lowDefault = new SignalEngine().update(lowPerson, 1000);
+  check('腕低于肩 0.5 躯干长 → 默认 wristMaxDrop=0.4 挡掉', lowDefault.armPose.arm_front_L === false);
+  const lowRelaxed = new SignalEngine({
+    signals: { arm: { azimuth: { wristMaxDrop: 0.6 } } },
+  }).update(lowPerson, 1000);
+  check('profile 把 wristMaxDrop 放宽到 0.6 → 同一帧成立（阈值不再写死）',
+    lowRelaxed.armPose.arm_front_L === true);
 }
 
 // —— 22. R3：3D 信号（角度 / 直立度 / 腿竖直 / 比值）与 2D 退回 ——
@@ -1653,8 +1680,12 @@ console.log('\n[29] 操作设备');
   for (let i = 0; i <= 4; i++) gapRes = aeGap.update(opSig(true), 1000 + i * 100);
   gapRes = aeGap.update(opSig(false), 1500);
   check('100ms 掉帧时仍未满 800ms', gapRes.flags.operating === false);
+  // 断档 100ms 不计入保持时长（PLAN §22.4 P2）：1000–1400 真值 + 1500 断档 +
+  // 1600–1800 真值只有 700ms 有效时长，要到 1900 才满 800ms。
   for (let i = 6; i <= 8; i++) gapRes = aeGap.update(opSig(true), 1000 + i * 100);
-  check('掉帧后继续累计 → 800ms 成立', gapRes.flags.operating === true,
+  check('断档内继续累计但断档不计时：1800ms 时仍未成立', gapRes.flags.operating === false);
+  gapRes = aeGap.update(opSig(true), 1900);
+  check('补齐断档后 → 有效 800ms，operating 成立', gapRes.flags.operating === true,
     `operating=${gapRes.flags.operating}`);
 
   // 超过 300ms 的间隔仍算中断：重新计满 800ms 才成立
@@ -2115,6 +2146,11 @@ console.log('\n[34] 遮挡恢复与上半身尺度');
   check('wideMinUpright > 1 → 报错', throws({ signals: { upperBody: { wideMinUpright: 1.2 } } }));
   check('wideMinUpright < 0 → 报错', throws({ signals: { upperBody: { wideMinUpright: -0.1 } } }));
   check('upperBody.minAspect <= 0 → 报错', throws({ signals: { upperBody: { minAspect: 0 } } }));
+  check('azimuth.wristMaxDrop 为负 → 报错',
+    throws({ signals: { arm: { azimuth: { wristMaxDrop: -0.1 } } } }));
+  check('azimuth.wristMaxDrop 写成字符串 → 报错',
+    throws({ signals: { arm: { azimuth: { wristMaxDrop: '0.4' } } } }));
+  check('azimuth 被写成 null → 报错', throws({ signals: { arm: { azimuth: null } } }));
   check('合法的新参数 → 通过', !throws({
     signals: {
       scaleHoldMs: 500,

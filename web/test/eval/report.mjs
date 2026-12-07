@@ -533,6 +533,8 @@ export function toMarkdown(report) {
   }
   lines.push('',
     '> recall 只统计正例段；precision 的 FP 来自反例段（`!动作` / `none` / `noArm`）以及 `none` 窗口内的乱计数。',
+    '> `nPrecision = TP + FP` 是「被打分的判定次数/事件数」，不是一个反例段算一次：'
+    + '一个反例段可以贡献多个 FP，所以不能拿 `nPrecision` 与「反例 ≥20 段」的采集口径直接比较。',
     '> 区间是 Wilson 95%，段之间并不独立，所以是近似——但 n=3 时它不会让你以为 100% 是真的。', '');
 
   renderGates(report.gates, lines);
@@ -563,7 +565,8 @@ export function toMarkdown(report) {
     // 不写这句，「label.track 写错」和「模型全漏」在报告里长得一模一样。
     if (c.detectedFrames === 0) {
       lines.push('', `> ⚠ 整段 0 检出（${c.frames} 帧里一个人都没检出）：段按 FN / 弃权计，`
-        + '`track` 标注无法校验。先确认模型是否真的跑起来、导出是否完整，再谈准确率。');
+        + '`track` 标注无法校验。先确认模型是否真的跑起来、导出是否完整，再谈准确率。'
+        + '反例段已标为不可判别（uninformative），不计入 precision。');
     }
     if (bad.length) {
       lines.push('', '| 动作 | 期望/实测 | 区间 | 帧 | 关键信号（min/中位/max） | 实际出现 / 误报来源 |');

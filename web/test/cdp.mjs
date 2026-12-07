@@ -3,26 +3,68 @@
 // headless-check.mjs 里原本内联了这一套；多人/物体检测的端到端检查（headless-multi.mjs）
 // 需要同一套能力，所以抽到这里。headless-check 暂不改造，避免动到已经稳定的回归脚本。
 
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { mkdtemp, rm } from 'node:fs/promises';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 
-const CHROME_CANDIDATES = [
+const WINDOWS_CHROME_CANDIDATES = [
   'C:/Program Files/Google/Chrome/Application/chrome.exe',
   'C:/Program Files (x86)/Google/Chrome/Application/chrome.exe',
   'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
+];
+
+const MAC_CHROME_CANDIDATES = [
+  '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+  '/Applications/Chromium.app/Contents/MacOS/Chromium',
+];
+
+const LINUX_CHROME_COMMANDS = [
+  'google-chrome',
+  'chromium',
+  'chromium-browser',
+  'microsoft-edge',
 ];
 
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 export async function findChrome() {
   const { access } = await import('node:fs/promises');
-  for (const p of CHROME_CANDIDATES) {
-    try { await access(p); return p; } catch { /* next */ }
+  const probed = [];
+  const tryPath = async (p, label) => {
+    probed.push(`${label}: ${p}`);
+    try { await access(p); return p; } catch { return null; }
+  };
+
+  // 显式指定的优先；找不到时仍继续探测默认位置，错误里会列出这条。
+  if (process.env.CHROME_PATH) {
+    const hit = await tryPath(process.env.CHROME_PATH, 'CHROME_PATH');
+    if (hit) return hit;
   }
-  throw new Error('找不到 Chrome/Edge');
+
+  const pathCandidates = process.platform === 'win32'
+    ? WINDOWS_CHROME_CANDIDATES
+    : process.platform === 'darwin' ? MAC_CHROME_CANDIDATES : [];
+  for (const p of pathCandidates) {
+    const hit = await tryPath(p, '默认路径');
+    if (hit) return hit;
+  }
+
+  if (process.platform === 'linux') {
+    for (const cmd of LINUX_CHROME_COMMANDS) {
+      const r = spawnSync('which', [cmd], { encoding: 'utf8' });
+      const found = r.status === 0 ? (r.stdout || '').trim().split(/\r?\n/)[0] : '';
+      if (!found) { probed.push(`PATH: ${cmd}（未找到）`); continue; }
+      const hit = await tryPath(found, `PATH: ${cmd}`);
+      if (hit) return hit;
+    }
+  }
+
+  throw new Error(
+    '找不到 Chrome/Edge。已探测：\n  - ' + probed.join('\n  - ')
+    + '\n可用 CHROME_PATH=/path/to/chrome（Windows 例：CHROME_PATH="C:/Program Files/Google/Chrome/Application/chrome.exe"）指定浏览器。',
+  );
 }
 
 export async function freePort() {

@@ -149,14 +149,16 @@ console.log('\n[7] 不变量：oil_sample 成立时 hand_head 必然成立');
 
 console.log('\n[8] 掉帧容忍：500ms 内的断续不重置计时，超时则重新计时');
 {
-  // 1s 保持窗 + 500ms 容忍：1000/1100 命中、1200 断一帧、1300 恢复 → 仍应在 2000 成立
+  // 1s 保持窗 + 500ms 容忍：1000/1100 命中、1200 断一帧、1300 恢复。
+  // 断档不计入时长（PLAN §22.4 P2），所以要到 2100 才累计满 1000ms。
   const { feed } = makeEngines();
   const hit = mkPerson(AT_EYE);
   const miss = mkPerson();   // 手放下来
   feed(hit, 1000); feed(hit, 1100); feed(miss, 1200);
   let a = null;
   for (let ts = 1300; ts <= 2000; ts += 100) a = feed(hit, ts);
-  check('断 100ms 后继续累计 → 成立', a.flags.oilSample === true);
+  check('断 100ms 后继续累计：2000ms 时有效时长仍不足 1s → 不成立', a.flags.oilSample === false);
+  check('补齐断档后才成立（2100ms 处有效 1000ms）', feed(hit, 2100).flags.oilSample === true);
 
   // 中断 800ms（> maxGap 500）后再命中：必须重新计时
   const e2 = makeEngines();
@@ -195,6 +197,13 @@ const DRAIN_STAND = {
   9: [100, 300, 1], 10: [140, 300, 1],
   11: [100, 380, 1], 12: [140, 380, 1],      // 膝伸直（180°）
 };
+// 伪骨架：膝折到髋上方 0.5 躯干长（超过 kneeAboveHipMax=0.3），但膝角约 67°，
+// 正好落在放油取样的 60~120° 区间。背身 + 下肢被挡时 Pose 会输出这种骨架。
+const DRAIN_PSEUDO = {
+  ...DRAIN,
+  9: [100, 150, 1], 10: [140, 150, 1],
+  11: [170, 180, 1], 12: [210, 180, 1],
+};
 
 console.log('\n[10] 放油取样：蹲姿 + 双手低于肩并靠拢，保持 1s → drain_sample 成立');
 {
@@ -225,6 +234,25 @@ console.log('\n[12] 放油取样边界：手分开 / 手抬高 / 不屈膝 → �
   check('双手分开 1.6 躯干长 → 不成立', run(DRAIN_FAR).flags.drainSample === false);
   check('双手抬到肩上方 → 不成立', run(DRAIN_HIGH).flags.drainSample === false);
   check('膝伸直（站姿）→ 不成立', run(DRAIN_STAND).flags.drainSample === false);
+  const pseudoEngines = makeEngines();
+  let pseudoSig = null;
+  let pseudoOut = null;
+  for (let ts = 1000; ts <= 2500; ts += 100) {
+    pseudoSig = pseudoEngines.se.update(mkPerson(DRAIN_PSEUDO), ts, [], null, null);
+    pseudoOut = pseudoEngines.ae.update(pseudoSig, ts, null);
+  }
+  check('伪骨架的膝角确实落在 60~120°（用例有区分力）',
+    pseudoSig.angles.knee_L >= 60 && pseudoSig.angles.knee_L <= 120,
+    String(pseudoSig.angles.knee_L));
+  check('伪骨架（膝折到髋上方）→ legs_trusted=false，crouched=false，不成立',
+    pseudoSig.legs_trusted === false
+    && pseudoSig.arm.drain_crouched === false
+    && pseudoOut.flags.drainSample === false,
+    JSON.stringify({
+      legs_trusted: pseudoSig.legs_trusted,
+      crouched: pseudoSig.arm.drain_crouched,
+      drain: pseudoOut.flags.drainSample,
+    }));
   check('举瓶到眼前（油样取样姿势）→ 不会命中放油取样',
     (() => {
       const { feed } = makeEngines();

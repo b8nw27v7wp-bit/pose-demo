@@ -3,14 +3,15 @@
 // 本文件不含任何语义判定，只输出坐标、置信度、尺度锚点。
 
 import { FilesetResolver, PoseLandmarker } from '../vendor/vision_bundle.mjs';
-import { KPT, MP_INDEX, POSE_CONNECTIONS, IDX } from './kpt.js';
+import { KPT, MP_INDEX, POSE_CONNECTIONS } from './kpt.js';
 import { headPointsFromRaw } from './geometry.js';
+import { PERSON_DEFAULTS, visibleBBox, personScale } from './person-scale.js';
 import { tileRects, mergeTiledPoses } from './tiles.js';
 import { EstimatorSlot, isSuperseded } from './slot.js';
 
 // 关键点格式定义在 kpt.js（纯数据，可被 Node 单测导入），这里只做转出
 export { KPT, MP_INDEX, POSE_CONNECTIONS };
-export { isSuperseded };
+export { isSuperseded, PERSON_DEFAULTS };
 
 let vision = null;
 let visionPromise = null;
@@ -167,22 +168,18 @@ export function detectMultiTiled(source, w, h, { tiles = 2, overlap = 0.2, maxPo
 let tiledCanvas = null;
 
 
-/** 尺度锚点：肩中点与髋中点的像素距离（躯干长）。全部距离类信号都除以它。 */
-function torsoScalePx(kp) {
-  const ls = kp[IDX.shoulder_L], rs = kp[IDX.shoulder_R];
-  const lh = kp[IDX.hip_L], rh = kp[IDX.hip_R];
-  const sx = (ls[0] + rs[0]) / 2, sy = (ls[1] + rs[1]) / 2;
-  const hx = (lh[0] + rh[0]) / 2, hy = (lh[1] + rh[1]) / 2;
-  return Math.hypot(sx - hx, sy - hy);
-}
 
 /**
  * MediaPipe 结果 → 统一 person 对象数组
+ * @param {object} opts 可选的尺度/bbox 门限（app 传已 resolve 的 signals 参数）：
+ *   { minHipVis, minShoulderVis, shoulderToTorso, bboxMinVis }
  * @returns {Array<{track_id:number,bbox:number[],kp_format:string,kp:number[][],
- *                  kp_raw:object[],kp_world:number[][],scale:number,score:number}>}
+ *                  kp_raw:object[],kp_world:number[][],scale:number,scale_source:string,
+ *                  score:number}>}
  */
-export function toPersons(result, w, h) {
+export function toPersons(result, w, h, opts = {}) {
   if (!result || !result.landmarks) return [];
+  const cfg = { ...PERSON_DEFAULTS, ...opts };
   const out = [];
   for (let i = 0; i < result.landmarks.length; i++) {
     const raw = result.landmarks[i];
@@ -193,9 +190,7 @@ export function toPersons(result, w, h) {
       return [p.x * w, p.y * h, p.visibility ?? 0];
     });
 
-    const xs = raw.map((p) => p.x * w);
-    const ys = raw.map((p) => p.y * h);
-    const bbox = [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
+    const bbox = visibleBBox(raw, w, h, cfg.bboxMinVis);
 
     const world = result.worldLandmarks && result.worldLandmarks[i]
       ? result.worldLandmarks[i].map((p) => [p.x, p.y, p.z])
@@ -207,6 +202,7 @@ export function toPersons(result, w, h) {
     const inFrame = raw.filter((p) => p.x >= -0.02 && p.x <= 1.02 && p.y >= -0.02 && p.y <= 1.02);
     const meanVis = (pts) => pts.reduce((s, p) => s + (p.visibility ?? 0), 0) / pts.length;
     const vis = meanVis(inFrame.length >= 5 ? inFrame : raw);
+    const { scale, source } = personScale(kp, raw, cfg);
 
     out.push({
       track_id: i,
@@ -218,7 +214,10 @@ export function toPersons(result, w, h) {
       kp_head: headPointsFromRaw(raw, w, h),
       kp_raw: raw,
       kp_world: world,
-      scale: torsoScalePx(kp),
+      scale,
+      // 本帧尺度锚点：torso / shoulder / torso_unverified / degenerate。
+      // 手归属、ROI、PPE 手框都消费 scale；排障先看它。
+      scale_source: source,
       score: vis,
       // 帧尺寸：信号层把归一化 ROI（如「操作设备」的设备区域）换算成像素要用。
       // tracker.update 会 ...det 透传，单人/多人路径都保留。

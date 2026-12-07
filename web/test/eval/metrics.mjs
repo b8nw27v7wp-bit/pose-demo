@@ -760,6 +760,48 @@ function segmentTrack(seg, range, frames, tctx, fallbackTimeline) {
   return { id };
 }
 
+/** 段区间 → 「1.00–3.00s」；基准取素材首帧 ts，便于和标注时的秒数对照。 */
+function rangeSecondsText(range, baseTs) {
+  return `${((range[0] - baseTs) / 1000).toFixed(2)}–${((range[1] - baseTs) / 1000).toFixed(2)}s`;
+}
+
+/**
+ * 正例 / 反例时间重叠校验。
+ *
+ * recall 要求窗口里「出现」、precision 要求窗口里「不出现」；同一动作（多人再分 track、
+ * 逐侧再分 side）在同一时间窗里两者都成立时，recall 与 precision 的分母互相矛盾。
+ * 这里只产出警告，不改变任何指标计算——标注问题不能悄悄改数，但必须在报告顶部可见。
+ */
+function overlapWarnings(results, clipName, baseTs, multi) {
+  const groups = new Map();
+  for (const r of results) {
+    if (r.type !== 'state') continue;
+    const key = [r.action, multi ? (r.track ?? '') : '', r.side ?? ''].join('\u0000');
+    if (!groups.has(key)) {
+      groups.set(key, { action: r.action, track: r.track, side: r.side, pos: [], neg: [] });
+    }
+    const g = groups.get(key);
+    (r.expect ? g.pos : g.neg).push(r.range);
+  }
+  const out = [];
+  for (const g of groups.values()) {
+    for (const p of g.pos) {
+      for (const n of g.neg) {
+        // 端点相接不算重叠：正例 1–3s、反例 3–4s 是合法的相邻标注。
+        if (!(p[0] < n[1] && n[0] < p[1])) continue;
+        const where = [
+          multi && g.track != null ? `track ${g.track}` : null,
+          g.side ? `side ${g.side}` : null,
+        ].filter(Boolean).join('、');
+        out.push(`素材「${clipName}」：动作 ${g.action}${where ? `（${where}）` : ''} 的正例段 `
+          + `${rangeSecondsText(p, baseTs)} 与反例段 ${rangeSecondsText(n, baseTs)} 重叠，`
+          + 'recall/precision 口径不成立');
+      }
+    }
+  }
+  return out;
+}
+
 export function evaluateClip(frames, labels, timeline, opts = {}) {
   const segments = labels.segments || [];
   const span = frames.length ? frames[frames.length - 1].ts - frames[0].ts : 0;
@@ -937,6 +979,20 @@ export function evaluateClip(frames, labels, timeline, opts = {}) {
   // 整份素材有没有检出过一个人：0 检出时所有段只能按 FN/弃权计，track 标注也无从校验，
   // 报告必须显式说清楚，否则「模型全漏」和「label.track 写错」看起来一模一样。
   const detectedFrames = timeline.reduce((n, r) => n + (r && !r.empty ? 1 : 0), 0);
+  const clipName = labels.name || labels.clip || '(未命名)';
+  // 正例/反例时间重叠：同一动作在同一窗口里既要求出现、又要求不出现，口径不成立。
+  // 指标照原样算（不偷偷改数），但把标注问题作为警告带到报告顶部。
+  const warnings = overlapWarnings(results, clipName, frames[0]?.ts ?? 0, tctx.multi);
+  // 整段 0 检出时，反例段「通过」只是因为什么都没检出，不能当 precision 的证据。
+  // 只标 state 反例段；正例照常记 FN（模型全漏就是全漏，不因标注而豁免）。
+  if (frames.length > 0 && detectedFrames === 0) {
+    for (const r of results) {
+      if (r.type === 'state' && !r.expect) {
+        r.uninformative = true;
+        r.note = '整段 0 检出：反例通过不代表判别正确，不计入 precision';
+      }
+    }
+  }
   // 人·秒：多人素材的抖动率要以「人·分钟」为分母，否则两个人各抖一次被算成同一段时间里
   // 抖了两次，跨素材（1 人 / 2 人）比较时直接翻倍。按每个 track 的在场帧占比折算。
   const person_s = tctx.multi
@@ -965,6 +1021,8 @@ export function evaluateClip(frames, labels, timeline, opts = {}) {
     // 多人多 track 时归属统计取**主目标口径**（每段自己的 gf 只服务于该段的指标）。
     ...(gfByTrack.size ? { gestureAttr: gestures(null).stats } : {}),
     ...(tctx.multi ? { tracks: [...tctx.tracks.keys()] } : {}),
+    // 仅在发现正例/反例时间重叠时出现；旧数据没有这个键，报告输出逐字不变。
+    ...(warnings.length ? { warnings } : {}),
     segments: results,
   };
 }
@@ -1112,6 +1170,9 @@ export function summarize(clipResults) {
   for (const c of clipResults) {
     for (const s of c.segments) {
       if (s.type === 'unknown') continue;   // 标错动作名不算漏判，单独由报告列出
+      // 整段 0 检出的反例段：通过只因为什么都没检出，不是 precision 的证据。
+      // 当前它本来就不会产生 FP，这里显式跳过是为了防止将来改归因逻辑时被算成有效负例。
+      if (s.uninformative) continue;
       if (s.type === 'gesture') continue;   // 手势是帧级指标，单独汇总（gestureSummary）
       if (s.type === 'abstain') continue;   // 弃权是「该不该硬判」，单独汇总（abstainSummary）
       if (s.type === 'rep') {

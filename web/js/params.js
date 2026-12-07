@@ -173,7 +173,10 @@ export const DEFAULT_PARAMS = {
       // 必须配合「手臂接近水平」才有效：手自然下垂时水平分量接近 0，方位角是噪声
       // minReach：平举时手臂必须基本伸直（3D 腕-肩距离 / 躯干长）。弯着胳膊横在胸前
       // （走路/抱臂）会被 3D 方位角算成水平，但 reach 只有 0.5~0.8，用这道门挡掉。
-      azimuth: { frontMax: 35, sideMin: 55, minElev: 60, maxElev: 120, minReach: 0.85 },
+      // wristMaxDrop：腕最多低于肩多少躯干长（2D 物理门）。以前写死 0.4，
+      // README 又说阈值都在 params.js；换机位/俯拍需要用 profile 调时改不到，
+      // 指向（point）与前后平举会跟着漂（PLAN §22.4 P2）。
+      azimuth: { frontMax: 35, sideMin: 55, minElev: 60, maxElev: 120, minReach: 0.85, wristMaxDrop: 0.4 },
       // 持物：手闭合且臂未伸出
       carry: { maxReach: 1.2 },
       // 操作设备（阀门/仪表）：手在设备区域内、肩以下、不是自然下垂。
@@ -963,6 +966,18 @@ function validateArmStructure(arm = null) {
     throw new Error(
       `参数组合非法：signals.arm.operating.equipmentLabels=${JSON.stringify(labels)} `
       + '必须是数组（设备类别名列表；没配就写 []）。',
+    );
+  }
+  // 前后平举/指向的 2D 腕高门：写错（负数/字符串）会让 arm_front 恒 false 或恒 true，
+  // 动作静默失效；必须在加载 profile 时拦住。
+  const wristDrop = arm.azimuth?.wristMaxDrop;
+  if (!isPlain(arm.azimuth)) {
+    throw new Error(`参数组合非法：signals.arm.azimuth=${JSON.stringify(arm.azimuth)} 必须是对象。`);
+  }
+  if (typeof wristDrop !== 'number' || !Number.isFinite(wristDrop) || wristDrop < 0 || wristDrop > 3) {
+    throw new Error(
+      `参数组合非法：signals.arm.azimuth.wristMaxDrop=${JSON.stringify(wristDrop)} 必须在 0–3 之间`
+      + '（单位：躯干长；0.4 ≈ 腕在肩下 0.4 个躯干长）。',
     );
   }
 }

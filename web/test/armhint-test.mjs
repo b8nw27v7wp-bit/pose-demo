@@ -7,6 +7,7 @@
 
 import { ARM_ACTIONS } from '../js/actions.js';
 import { explainArmActions, ARM_NOTES, DEFAULT_HINT } from '../js/armhint.js';
+import { resolveParams } from '../js/params.js';
 
 let pass = 0;
 let fail = 0;
@@ -253,6 +254,120 @@ const noAcc = explainArmActions(allReady({
   accuracyById: { arm_raised: { short: '未评估', long: '未评估：没有该动作的标注数据（n=0）' } },
 }));
 check('未评估也明说', noAcc.line.startsWith('举手：准确率 未评估'), noAcc.line);
+
+// —— 6. tooltip 跟随 profile 覆盖后的生效参数 ——
+// 不同阈值要真的进文案，旧默认值不能残留；否则用户按 profile 调完，
+// 面板还写着默认 1000ms/1.25，提示与判定再次脱节（PLAN §22.4）。
+console.log('\n[6] 提示跟随生效参数');
+const tunedParams = resolveParams({
+  signals: {
+    legs: { kneeAboveHipMax: 0.25 },
+    arm: {
+      raisedMargin: 0.2,
+      head: { maxDist: 0.45, aboveShoulder: 0.35 },
+      sampling: { maxHeadDist: 0.42, maxAzimuth: 70 },
+      drain: { minKnee: 40, maxKnee: 110, maxHandsClose: 0.8 },
+      extend: { minReach: 1.1 },
+      carry: { maxReach: 1.0 },
+      azimuth: { frontMax: 25, sideMin: 65, minElev: 50, maxElev: 135, minReach: 0.7, wristMaxDrop: 0.3 },
+      openWide: { minElev: 45, maxElev: 135, minReach: 0.75 },
+      crossed: { ySpan: 0.9 },
+      onHips: { maxDist: 0.5, elbowFlare: 0.3 },
+    },
+  },
+  actions: {
+    holds: {
+      arm: 500, handFace: 500, oilSample: 700, oilSampleMaxGap: 300,
+      drainSample: 800, drainSampleMaxGap: 600,
+      reach: 200, carry: 400, point: 300, open: 450, crossed: 350,
+      hips: 450, front: 350, side: 350,
+    },
+  },
+});
+const tunedHints = explainArmActions({
+  signalsCfg: tunedParams.signals, holds: tunedParams.actions.holds, operatingRoi: true,
+});
+const needOf = (id) => tunedHints.byId[id].need;
+
+check('放油取样用生效的膝角/腕距/腿证据门',
+  needOf('drain_sample').includes('40°–110°')
+  && needOf('drain_sample').includes('≤0.8 躯干长')
+  && needOf('drain_sample').includes('>0.25 躯干长')
+  && !needOf('drain_sample').includes('60°–120°')
+  && !needOf('drain_sample').includes('≤1.3 躯干长'),
+  needOf('drain_sample'));
+check('放油取样用生效的保持窗/掉帧窗',
+  needOf('drain_sample').includes('800ms') && needOf('drain_sample').includes('600ms'),
+  needOf('drain_sample'));
+
+check('油样取样用生效的 700ms/0.42/70°',
+  needOf('oil_sample').includes('700ms')
+  && needOf('oil_sample').includes('<0.42 躯干长')
+  && needOf('oil_sample').includes('≤70°')
+  && !needOf('oil_sample').includes('1000ms'),
+  needOf('oil_sample'));
+
+check('手在头部用生效的 500ms/0.45/腕高门',
+  needOf('hand_head').includes('500ms')
+  && needOf('hand_head').includes('<0.45 躯干长')
+  && needOf('hand_head').includes('≤0.35 躯干长')
+  && !needOf('hand_head').includes('350ms'),
+  needOf('hand_head'));
+
+check('伸手用生效的 1.1/200ms',
+  needOf('reach').includes('>1.1 躯干长')
+  && needOf('reach').includes('保持 200ms')
+  && !needOf('reach').includes('1.25'),
+  needOf('reach'));
+
+check('持物用生效的 1.0/400ms',
+  needOf('carry').includes('<1 躯干长')
+  && needOf('carry').includes('保持 400ms')
+  && !needOf('carry').includes('1.2'),
+  needOf('carry'));
+
+check('指向用生效的腕高门（0.3 躯干长）',
+  needOf('point').includes('腕在肩高附近（≤0.3 躯干长）')
+  && !needOf('point').includes('≤0.4 躯干长'),
+  needOf('point'));
+
+check('张开双臂/抱臂/叉腰用生效阈值',
+  needOf('arms_open').includes('45°~135°')
+  && needOf('arms_open').includes('>0.75 躯干长')
+  && needOf('crossed').includes('±0.9 躯干')
+  && needOf('hips').includes('<0.5 躯干长')
+  && needOf('hips').includes('>0.3'),
+  `${needOf('arms_open')} | ${needOf('crossed')} | ${needOf('hips')}`);
+
+check('前/侧平举用生效的方位角与腕高门',
+  needOf('arm_front').includes('方位角 ≤25°')
+  && needOf('arm_side').includes('|方位角| >65°')
+  && needOf('arm_front').includes('腕低于肩 ≤0.3 躯干长')
+  && !needOf('arm_front').includes('≤0.4 躯干长'),
+  `${needOf('arm_front')} | ${needOf('arm_side')}`);
+
+check('举手用生效的 raisedMargin/保持窗',
+  needOf('arm_raised').includes('>0.2 躯干长') && needOf('arm_raised').includes('保持 500ms'),
+  needOf('arm_raised'));
+
+// —— 7. 默认参数必须与 ARM_NOTES 逐字一致（避免 UI 无谓变化）——
+console.log('\n[7] 默认文案与 ARM_NOTES 逐字一致');
+const defaultParams = resolveParams({});
+const defaultHints = explainArmActions({
+  signalsCfg: defaultParams.signals, holds: defaultParams.actions.holds, operatingRoi: true,
+});
+for (const a of ARM_ACTIONS) {
+  check(`默认文案 ${a.id} === ARM_NOTES`,
+    defaultHints.byId[a.id].need === ARM_NOTES[a.id].need,
+    defaultHints.byId[a.id].need === ARM_NOTES[a.id].need ? '' : defaultHints.byId[a.id].need);
+}
+const noCfg = explainArmActions(allReady());
+check('未传 signalsCfg/holds → 回退 ARM_NOTES 原文',
+  ARM_ACTIONS.every((a) => noCfg.byId[a.id].need === ARM_NOTES[a.id].need));
+check('放油取样默认文案含腿证据门（2026-12-03 §19.17）',
+  defaultHints.byId.drain_sample.need.includes('膝未折到髋上方 >0.3 躯干长')
+  && defaultHints.byId.drain_sample.need.includes('膝完全不可见时需明显前倾'),
+  defaultHints.byId.drain_sample.need);
 
 console.log(`\n结果：${pass} 通过，${fail} 失败`);
 if (fail) process.exit(1);

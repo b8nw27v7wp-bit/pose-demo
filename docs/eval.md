@@ -106,7 +106,7 @@ node web/test/evaluate.mjs --dir eval-data
   没有检出任何手、或给了 GT 却一只都没匹配时退出码 1（不输出全 0 报告）；有 GT 时报告标题
   与口径改为「含 GT」。独立工具，不并入 `evaluate.mjs` 主报告。
 - **验收数字**：每个方向 n≥20 才报百分比；同时报 Wilson 95%CI、事件时延/抖动、误报/小时。
-  当前 `web/accuracy.json` 只有 operating/near 两项有数据（n=6/6、6/4），**样本不足**。
+  当前 `web/accuracy.json` 只有 operating/near 两项有数据（n=6/6、6/7，2026-12-03 复跑），**样本不足**。
 - **跨机位**：labels 写 `camera`（clip 级或段级），报告按机位分组并给跨组退化；
   PPE 用 `ppe-eval.mjs` 的 `target×camera` 分组。换机位必须重画 ROI、重标、重跑。
 - **A/B 与帧率**：一律用 `scripts/deterministic-replay.mjs` 固定 fps 导出后再比；
@@ -291,7 +291,7 @@ node web/test/evaluate.mjs --input eval-data/a.jsonl --autolabel --out eval-data
 | `tol` | 仅计数类：允许误差，正例默认 1；反例默认 0 |
 | `camera` / `subject` / `lighting` / `note` | 可选。报告逐段回显；`camera`/`subject` 是后续分组统计与留一人验证的键 |
 | `track` | 可选。多人素材指定这段属于哪个 track（**优先 `track_uid`**，跨 id 稳定；找不到再按 `track_id`）。手势段同样支持。缺省时取段起点处**面积最大的主目标** |
-| `side` | 可选。`L` / `R` / `any`（也接受 `left` / `right`；`any` 或不写 = 聚合口径）。只看该侧 flag，汇总表按 `(动作, 侧)` 单独出行（`armRaised/L`）。只对注册表里 `sides: true` 的动作有效：`operating` / `oil_sample` / `drain_sample` / `reach` / `carry` / `point` / `arm_raised` / `hand_head` / `wave`。写在姿态、`both_up`、`grab` 等没有逐侧输出的段上会明确报错，不会静默按聚合算。手势段用 `hand`，不要用 `side` |
+| `side` | 可选。`L` / `R` / `any`（也接受 `left` / `right`；`any` 或不写 = 聚合口径）。只看该侧 flag，汇总表按 `(动作, 侧)` 单独出行（`armRaised/L`）。只对注册表里 `sides: true` 的动作有效：`operating` / `oil_sample` / `reach` / `carry` / `point` / `arm_raised` / `hand_head` / `wave`。`drain_sample` 不在其中：它的 `drainSampleL/R` 只是「该侧腕当时低于肩」的**诊断量**，不是逐侧动作判定，评估器不再接受 `drain_sample` 的 `side` 标注（action 注册表已去掉它的 `sides` 标记）。写在姿态、`both_up`、`grab` 等没有逐侧输出的段上会明确报错，不会静默按聚合算。手势段用 `hand`，不要用 `side` |
 | `scene` | 可选。场景标签，字符串或数组（`"back"` / `["back","occluded"]`）。可写在素材级或段级；段级 = 素材级 ∪ 段级（只能补充，不能删素材级标签）。归一化：小写、空格/连字符 → 下划线（`upper-body` → `upper_body`）。见下文「场景标签」 |
 
 三种时间写法按 `startSec` → `start` → `startFrame` 的优先级取。**起点必须不晚于终点**：
@@ -559,6 +559,13 @@ node web/test/manifest-check.mjs --init --dir eval-data   # 扫帧文件生成�
 - **每个动作单独报** recall / precision，不报总体准确率（会被容易的动作稀释，PLAN §12.4）
 - 计数类报**每 20 次的绝对误差**，不报"准确率"
 - recall 只统计正例段；precision 的 FP 来自反例段（`!动作` / `none` / `noArm`）以及 `none` 窗口内的乱计数
+- **`nPrecision = TP + FP` 是「被打分的判定次数/事件数」，不是一个反例段算一次**：一个反例段
+  可以贡献多个 FP（判出多个动作、计数反例多计多次），所以不能拿 `nPrecision` 与「反例 ≥20 段」
+  的采集口径直接比较；报百分比时同时看段数、事件数和 n
+- **正例段与反例段时间重叠时 recall/precision 口径不成立**：同一动作（多人再分 `track`、
+  逐侧再分 `side`）在同一窗口既要求出现又要求不出现，评估器不改变指标计算，但会在报告顶部告警
+- **0 检出素材里的反例段标记为「不可判别」**：整段一个人都没检出时，反例段「通过」只是因为
+  什么都没检出，`uninformative` 段不计入 precision；同素材的正例段照常记 FN
 - 反例段**不参与**阈值分位拟合（它描述的是"不该出现"的状态，不是动作本身的信号分布）；
   `abstain`、`head`/`ppe` 辅助段与未知动作名同样不参与——它们是评估口径，不是某个动作的信号分布，
   混进去会生成 `abstain/…` 之类没有对应阈值的分位桶
@@ -577,6 +584,7 @@ node web/test/manifest-check.mjs --init --dir eval-data   # 扫帧文件生成�
 - 段与段之间**并不独立**（同一段视频里高度相关），所以这是近似。
   但它能阻止"3 段素材 → 100%"这种自我欺骗：3 段里全对，区间大约是 `[0.44–1.00]`。
 - `n` 是 recall 的 TP+FN、precision 的 TP+FP。**先看 n，再看比例。**
+  precision 的 n 是判定次数/事件数，不是反例段数（见「指标口径」里的 `nPrecision` 说明）。
 
 ### 混淆矩阵与手臂共现
 

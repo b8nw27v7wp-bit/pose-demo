@@ -132,6 +132,15 @@ let operatingCfg = resolveParams(activeParams).signals.arm.operating;
 let operatingHolds = resolveParams(activeParams).actions.holds;
 let nearEquipmentCfg = resolveParams(activeParams).signals.arm.nearEquipment;
 let nearEquipmentHolds = resolveParams(activeParams).actions.holds;
+// armhint 的 tooltip 要跟 profile 走的完整 signals/actions.holds（drain/oil/reach/carry 等）
+let signalsCfg = resolveParams(activeParams).signals;
+let holdsCfg = resolveParams(activeParams).actions.holds;
+// 检测层尺度/bbox 门限：与 signals.js 同一套可见度口径（见 pose.js personScale）
+let scaleCfg = {
+  minHipVis: signalsCfg.minTorsoVis,
+  minShoulderVis: signalsCfg.minTorsoVis,
+  shoulderToTorso: signalsCfg.shoulderToTorso,
+};
 let operatingRoi = hasRegionConfig(operatingCfg);
 let objectCfg = resolveParams(activeParams).perception.objects;
 let lastObjectTs = 0;   // 物体检测的最小间隔门控（见 params.objects.intervalMs）
@@ -200,6 +209,13 @@ function applyParams(params, name = 'default') {
   operatingHolds = resolved.actions.holds;
   nearEquipmentCfg = resolved.signals.arm.nearEquipment;
   nearEquipmentHolds = resolved.actions.holds;
+  signalsCfg = resolved.signals;
+  holdsCfg = resolved.actions.holds;
+  scaleCfg = {
+    minHipVis: signalsCfg.minTorsoVis,
+    minShoulderVis: signalsCfg.minTorsoVis,
+    shoulderToTorso: signalsCfg.shoulderToTorso,
+  };
   operatingRoi = hasRegionConfig(operatingCfg);
   objectCfg = resolved.perception.objects;
   // 换参数/模型后允许补救路径重新尝试建 IMAGE 估计器
@@ -728,7 +744,8 @@ function fallbackPersons(v, w, h) {
   }
   try {
     const minScore = Number(singleCfg.fallbackMinScore) || 0.45;
-    return toPersons(detectMultiImage(v), w, h).filter((p) => (p.score ?? 0) >= minScore);
+    return toPersons(detectMultiImage(v), w, h, scaleCfg)
+      .filter((p) => (p.score ?? 0) >= minScore);
   } catch {
     return [];
   }
@@ -1421,7 +1438,7 @@ async function analyzeStill(img) {
       })
       : detectMultiImage(img))
     : detectVideo(img, ts);
-  let persons = toPersons(multiRes, w, h)
+  let persons = toPersons(multiRes, w, h, scaleCfg)
     .map((p, i) => ({ ...p, track_id: i, track_age_ms: 0 }));
   persons = gatePersonsByPose(persons, w, h);
   let target = null;
@@ -1807,7 +1824,7 @@ async function loop() {
   }
 
   // 感知：姿态（1 人或多人的稳定 id）+ 物体（可选）
-  let personsRaw = toPersons(res, w, h);
+  let personsRaw = toPersons(res, w, h, scaleCfg);
   // 单人道整帧漏检（半身/贴边/小目标）时用 IMAGE 模式补检一次。
   // 只补救「一个都没检出」的帧；正常帧仍走 VIDEO 模式，模型内跟踪更稳。
   if (!multi && personsRaw.length === 0 && singleCfg.fallback) {
@@ -1818,6 +1835,10 @@ async function loop() {
   }
   let persons;
   if (multi) {
+    // 人物门放在 tracker.update **之前**：否则设备/取样管凑出来的「伪人」会先占一个
+    // track id，下一帧被剔除后这个 id 作废，真实目标重新分配 id，Hold/计数被打断；
+    // 交叉场景下还可能与另一个真人换 id（PLAN §22.4 P2）。门本身是逐帧几何，不需要轨迹。
+    personsRaw = gatePersonsByPose(personsRaw, w, h);
     // 外观描述子要在 tracker.update 之前算（拿到本帧 bbox 才能裁图）
     if (tracker.appearance) {
       for (const p of personsRaw) p.desc = appearanceDescriptor(v, p);
@@ -1826,9 +1847,9 @@ async function loop() {
   } else {
     // 单人道保持旧语义：不做跟踪，track_id 用帧内序号，只判面积最大的那个人
     persons = personsRaw.map((p, i) => ({ ...p, track_id: i, track_age_ms: 0 }));
+    // 姿态几何先在「判谁」之前剔除：瘦长条/躯干比框还长的「人」不该参与主目标选择
+    persons = gatePersonsByPose(persons, w, h);
   }
-  // 姿态几何先在「判谁」之前剔除：瘦长条/躯干比框还长的「人」不该参与主目标选择
-  persons = gatePersonsByPose(persons, w, h);
 
   // 判谁：单人道只判主目标（其余人只画骨架），多人道所有人都判
   let judged = persons;
@@ -2930,6 +2951,8 @@ function updateUI() {
     operatingHolds,
     nearEquipmentCfg,
     nearEquipmentHolds,
+    signalsCfg,
+    holds: holdsCfg,
     objectOn,
     objectReady,
   });

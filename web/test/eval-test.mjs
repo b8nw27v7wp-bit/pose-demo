@@ -3221,5 +3221,79 @@ console.log('\n[34] A/B：场景 / 条件 / 弃权 / hands-only');
     }).includes('## 弃权段 A/B'));
 }
 
+console.log('\n[35] 口径：正反例重叠 / 0 检出反例 / precision 分母');
+{
+  // 正例与反例在同一动作、同一时间窗里重叠：recall 要求出现、precision 要求不出现，
+  // 口径本身矛盾。指标照算，但 clip 上必须带可定位的警告。
+  const recs = [];
+  for (let i = 0; i < 60; i++) recs.push(frame(i * 100, STAND));
+  const tl = replay(recs);
+  const overlap = evaluateClip(recs, {
+    name: 'refuel',
+    segments: [
+      { action: 'stand', start: 1000, end: 3000 },
+      { action: '!stand', start: 2000, end: 4000 },
+    ],
+  }, tl);
+  check('正/反例段重叠 → clip.warnings 有内容',
+    Array.isArray(overlap.warnings) && overlap.warnings.length === 1,
+    JSON.stringify(overlap.warnings));
+  check('重叠警告可定位：素材 / 动作 / 两段时间',
+    overlap.warnings[0]?.includes('素材「refuel」')
+      && overlap.warnings[0]?.includes('动作 stand')
+      && overlap.warnings[0]?.includes('正例段 1.00–3.00s')
+      && overlap.warnings[0]?.includes('反例段 2.00–4.00s'),
+    overlap.warnings[0]);
+  check('重叠不改变指标计算', overlap.segments.length === 2
+    && summarize([overlap]).find((r) => r.action === 'stand')?.tp === 1);
+
+  const apart = evaluateClip(recs, {
+    name: 'refuel',
+    segments: [
+      { action: 'stand', start: 1000, end: 2000 },
+      { action: '!stand', start: 3000, end: 4000 },
+    ],
+  }, tl);
+  check('正/反例段不重叠 → 不产生警告',
+    !apart.warnings || apart.warnings.length === 0, JSON.stringify(apart.warnings));
+
+  // 整段 0 检出：反例「通过」只因为什么都没检出，不能当有效负例。
+  const emptyRecs = Array.from({ length: 10 }, (_, i) => ({
+    ts: i * 100, person_count: 0, persons: [], signals: null, actions: null,
+  }));
+  const emptyTl = replay(emptyRecs);
+  const negOnly = evaluateClip(emptyRecs, {
+    name: 'blank',
+    segments: [{ action: '!stand', start: 0, end: 900 }],
+  }, emptyTl);
+  check('0 检出 + 反例段 → uninformative 且带说明',
+    negOnly.segments[0].uninformative === true && typeof negOnly.segments[0].note === 'string',
+    JSON.stringify(negOnly.segments[0]));
+  check('uninformative 反例不计入 precision 分母', summarize([negOnly]).length === 0,
+    JSON.stringify(summarize([negOnly])));
+
+  const posOnly = evaluateClip(emptyRecs, {
+    name: 'blank',
+    segments: [{ action: 'stand', start: 0, end: 900 }],
+  }, emptyTl);
+  check('0 检出 + 正例段不标 uninformative（照常记 FN）',
+    !posOnly.segments[0].uninformative && posOnly.segments[0].pass === false
+      && summarize([posOnly]).find((r) => r.action === 'stand')?.fn === 1,
+    JSON.stringify(posOnly.segments[0]));
+
+  // 报告必须写明 nPrecision 的口径，否则「反例 ≥20 段」会被误当成 precision 的 n。
+  const md = toMarkdown({
+    mode: 'single', clips: [], totalFrames: 0, evaluatedFrames: 0,
+    summary: [{
+      action: 'operating', tp: 1, fn: 0, fp: 0, nRecall: 1, nPrecision: 1,
+      recall: 1, recallCI: [0.2, 1], precision: 1, precisionCI: [0.2, 1], countErr: null,
+    }],
+  });
+  check('报告写明 precision 分母口径',
+    md.includes('是「被打分的判定次数/事件数」，不是一个反例段算一次')
+      && md.includes('不能拿 `nPrecision` 与「反例 ≥20 段」的采集口径直接比较'),
+    md.split('\n').find((l) => l.includes('nPrecision')) || '');
+}
+
 console.log(`\n结果：${pass} 通过，${fail} 失败`);
 process.exit(fail ? 1 : 0);

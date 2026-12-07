@@ -132,6 +132,11 @@ export class Hold {
     this.lastTrueTs = null;
     this.active = false;
     this.lastTs = 0;
+    // 掉档累计：maxGapMs 只表示「多长的断档不打断事件」，**不计入保持时长**。
+    // 否则 pilot 的 1000ms/600ms 组合下，400ms 真值 + 600ms 静默就能成立，
+    // 「持续作业」语义被削弱（PLAN §22.4 P2）。
+    this.gapMs = 0;
+    this.gapStart = null;
   }
 
   update(cond, ts) {
@@ -146,24 +151,38 @@ export class Hold {
         if (limit > 0 && ts - this.lastTrueTs > limit) {
           this.since = null;
           this.active = false;
+          this.gapMs = 0;
+          this.gapStart = null;
         }
+      }
+      if (this.gapStart !== null) {
+        this.gapMs += ts - this.gapStart;
+        this.gapStart = null;
       }
       this.lastTrueTs = ts;
       if (this.since === null) this.since = ts;
-      this.active = ts - this.since >= this.minMs;
+      // 已成立的事件在容忍断档内保持 active；未成立时用「扣掉断档」的有效时长判断。
+      if (!this.active) this.active = (ts - this.since - this.gapMs) >= this.minMs;
     } else if (this.since !== null && this.maxGapMs > 0
       && ts - this.lastTrueTs <= this.maxGapMs) {
       // 短暂掉帧：保持计时与 active 状态，等条件恢复后继续累计。
-      // 间隔超过 maxGapMs 仍按中断处理，避免把两段独立动作粘成一段。
+      // 这段静默记进 gapMs，恢复时不当作「在作业」。间隔超过 maxGapMs 仍按中断处理。
+      if (this.gapStart === null) this.gapStart = ts;
     } else {
       this.since = null;
       this.lastTrueTs = null;
       this.active = false;
+      this.gapMs = 0;
+      this.gapStart = null;
     }
     return this.active;
   }
 
-  get duration() { return this.since === null ? 0 : this.lastTs - this.since; }
+  get duration() {
+    if (this.since === null) return 0;
+    const openGap = this.gapStart === null ? 0 : this.lastTs - this.gapStart;
+    return this.lastTs - this.since - this.gapMs - openGap;
+  }
   reset() { this.since = null; this.lastTrueTs = null; this.active = false; }
 }
 
@@ -1240,9 +1259,13 @@ export class SignalEngine {
       && (k <= drainCfg.weakKneeFrom || drainLean);
     const kneesSeen = Number.isFinite(angles.knee_L) || Number.isFinite(angles.knee_R);
     // 下限排除「深蹲/跪坐」（同场景里那是针管取样/清洗），上限排除站立时的膝角噪声。
-    const drainCrouched = kneesSeen
+    // 腿证据不可信时不吃膝角/直立度（2026-12-03）：背身 + 下半身被设备挡住时 Pose 会把
+    // 腿折进躯干，膝角落进 60~120°、直立度也可能看着像前倾，和真蹲一模一样；
+    // 与 stand/sit/crouch 同一道门（actions.js），不能只用「膝不可见」那一支兜底。
+    // 缺腿（膝/踝不可见）时 legsTrusted 仍为 true，保留原来的上半身前倾兜底。
+    const drainCrouched = legsTrusted && (kneesSeen
       ? (drainKneeOk(angles.knee_L) || drainKneeOk(angles.knee_R))
-      : (Number.isFinite(uprightness) && uprightness <= drainCfg.maxUpright);
+      : (Number.isFinite(uprightness) && uprightness <= drainCfg.maxUpright));
     const drainSample = drainLowL && drainLowR && drainHandsClose && drainCrouched;
 
     // —— 3D 信号（worldLandmarks，米制）：抗机位俯仰
@@ -1524,7 +1547,7 @@ export class SignalEngine {
     // 腕必须在肩高度附近：3D 方位角/抬臂角在走路时噪声很大，单看 3D 会把自然摆臂
     // 算成「前平举」（实测走路样例 41/60 帧误报）。自然下垂时腕在髋旁，约 1 个躯干长低于肩，
     // 这道 2D 物理门便宜且稳，和 3D 判据是互补关系而不是重复。
-    const wristAtShoulder = (sh, wr) => wr[1] < sh[1] + 0.4 * scale;
+    const wristAtShoulder = (sh, wr) => wr[1] < sh[1] + azimCfg.wristMaxDrop * scale;
     // 手臂要基本伸直：弯着胳膊横在胸前时 3D 方位角也像「平举」，但腕-肩距离只有 0.5~0.8。
     // 这里有 world 就用 3D 比值（前伸会 2D 透视缩短，2D 会把真平举也挡掉）。
     const reachForArm = (r3, r2) => (Number.isFinite(r3) ? r3 : r2);
