@@ -77,7 +77,7 @@
     "azimuth_L": -12.0, "azimuth_R": 90.0,
     "azimuth_body_L": -12.0, "azimuth_body_R": 90.0,
     "azimuth_body_source": "3d",       // 3d|2d|null
-    "arm_front_body_L": true, "arm_front_body_R": false, // 前平举/指向用身体口径；无朝向时等于相机口径
+    "point_dir_L": true, "point_dir_R": false, // 指向的方向判据：水平 + 腕在肩高 + 伸直 + 朝前(身体或相机口径)/侧
     // 人体朝向：只看肩线/躯干（不看脸）。facing 去抖后状态，facing_raw 本帧原始分类；
     // yaw：0=正对镜头，±180=背对，正=面向画面右。旧导出没有这个字段。
     "body": {
@@ -152,7 +152,7 @@
       "operatingL": false, "operatingR": false,
       "nearEquipment": false
     },
-    "reps": { "clap": 0, "grasp": 0 },   // 深蹲/俯卧撑计数已下线
+    "reps": { "grasp": 0 },             // 鼓掌/深蹲/俯卧撑计数已整套删除
     // 判定不可靠的原因（不是动作）：低置信 / 外推 / 骨骼异常 / 角度坏点
     // （side_switched 随深蹲/俯卧撑计数一起下线，不再产出）
     // 含义与对判定的影响见 docs/signals.md §三·九
@@ -187,7 +187,7 @@
       "body_yaw": 176.3,            // 可选：0=正对镜头，±180=背对
       "frozen": false,
       "flags": { "armRaised": false, "...": false },
-      "reps": { "clap": 0, "grasp": 0 },   // 深蹲/俯卧撑计数已下线
+      "reps": { "grasp": 0 },             // 鼓掌/深蹲/俯卧撑计数已整套删除
       // 该 track 被归属到的手（与帧级 hands 同结构；没有就是空数组）。
       // 几何（kp/scale）只在 persons[] 里存一份，这里不重复。
       "hands": [ { "handedness": "Left", "shape": "fist", "...": "..." } ],

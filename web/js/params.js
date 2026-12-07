@@ -42,7 +42,7 @@ export const DEFAULT_PARAMS = {
       angles: true,           // knee_L/R、elbow_L/R、hip_L/R 有 world 时用 3D 夹角
       uprightness: true,      // 躯干向量与重力轴的点积（抗相机倾斜）
       legVertical: false,     // 3D 腿竖直比（量纲与 2D 不同，R4 再开）
-      ratios: false,          // reach / hands_close / head / onHips 的距离比值改用世界距离
+      ratios: false,          // reach / hands_close / head 的距离比值改用世界距离
       // 骨骼长度一致性：每条肢体在 world 下的长度做个体中位数，当前帧偏离 > tolerance 判不可靠。
       // 比 visibility 更能抓住「手在背后、腕点漂到别处」。
       boneCheck: { enabled: true, windowFrames: 60, minSamples: 10, tolerance: 0.2 },
@@ -127,19 +127,11 @@ export const DEFAULT_PARAMS = {
       yaw2dEnter: 0.3, yaw2dExit: 0.18,
       pitch2dEnter: 0.25, pitch2dExit: 0.12,
     },
-    wave: {
-      windowMs: 800,      // 挥手判定回看窗口
-      deadzone: 0.10,     // 相邻帧水平位移小于此值（单位 scale）不计翻转
-      minFlips: 3,        // 窗口内最少方向翻转次数
-      minAmp: 0.25,       // 窗口内最小水平幅度（单位 scale）
-    },
+    // 注：挥手/抱臂/叉腰/前平举/侧平举/鼓掌的阈值已随动作下线删除，
+    // 不要再往这里加回——注册表里已经没有对应动作，加了也没人读。
     arm: {
       raisedMargin: 0.15,             // 腕高于肩多少 scale 算举手
-      crossed: { ySpan: 1.1 },        // 两腕都在肩中点 ±ySpan·scale 内
-      // 叉腰：腕贴髋 + 肘外张。少了肘外张这道门，手自然下垂也会命中（腕本来就在髋旁边）
-      onHips: { maxDist: 0.65, elbowFlare: 0.22 },
       openWide: { minElev: 55, maxElev: 125, minReach: 0.9 },
-      chest: { above: -0.2, below: 0.3 }, // 胸前高度区间（相对肩中点 / 髋中点，单位 scale）
       // 腕到鼻尖 / scale，小于此值算「手在头部附近」。
       // aboveShoulder：腕最多低于肩多少 scale；走路时手臂前摆会经过脸前，只判距离会误报。
       head: { maxDist: 0.55, aboveShoulder: 0.5 },
@@ -507,7 +499,7 @@ export const DEFAULT_PARAMS = {
       // 拿取可凭空 +1；500ms 覆盖 5fps 素材（200ms/帧），又小于「遮挡—回来」的常见间隔。
       // 不改变「cond=false 立即重置」的旧语义（maxGapMs 仍为 0）。
       maxCallGap: 500,
-      arm: 300, wave: 150, crossed: 400, hips: 400, open: 400,
+      arm: 300, open: 400,
       handFace: 350, bothHandsUp: 350,
       reach: 250, carry: 300, point: 250,
       // 操作设备是「持续在做」的事件：800ms 才成立，单帧伸手不计。
@@ -530,16 +522,6 @@ export const DEFAULT_PARAMS = {
       // 900ms 仍小于「取样—起身—再蹲下」的间隔，不会把两次动作粘成一次。
       drainSample: 1000,
       drainSampleMaxGap: 900,
-      // 前/侧平举原本是瞬时布尔：走路摆臂会被 3D 方位角的噪声凑成「前平举」，
-      // 实测 45 帧里断续命中 41 帧、最长一段仅 250ms。加保持窗把瞬时误报滤掉。
-      front: 300, side: 300,
-    },
-    // adaptiveMs：有历史后，用「半程时长中位数 × adaptiveMinRatio」替代固定 minCycleMs。
-    // 挥手/快速鼓掌不再被固定周期判成抖动，慢动作也不会因此漏计（见 docs/signals.md §二）。
-    // 没有历史时门槛放宽到 minCycleMs × adaptiveBootstrapRatio，否则真实的快节奏
-    // （鼓掌半程约 200ms）第一次就被拒，永远攒不出历史。
-    reps: {
-      clap: { down: 0.45, up: 1.0, minCycleMs: 400, minHalfMs: 100, adaptiveMs: true, adaptiveWindow: 5, adaptiveMinRatio: 0.5, adaptiveBootstrapRatio: 0.5 },
     },
   },
 };

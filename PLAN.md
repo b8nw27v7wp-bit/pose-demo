@@ -2609,6 +2609,28 @@ MOT17/公开视频从验收证据链里拿掉。
   `npm test` 1777→1779。
 - 除该门外，未改任何阈值、模型与判定逻辑；本节结论全部来自只读评估与复跑。
 
+### 22.8 退役动作清理（2026-12-07）
+
+按「初始版本残留」把已下线动作整套删掉，而不是继续用 `retired` 标记半留半留：
+
+| 删除对象 | 范围 |
+|---|---|
+| 挥手 `wave` | 信号（`wave.*`、`_oscillation`、腕部历史窗）、`actions.holds.wave`、注册表条目、armhint 文案、测试 |
+| 抱臂 `crossed` | 信号（两腕顺序翻转）、`arm.crossed.ySpan`、`holds.crossed`、条目、文案、测试 |
+| 叉腰 `on_hips` | 信号（腕-髋距离 + 肘外张几何）、`arm.onHips.*`、`holds.hips`、条目、文案、测试 |
+| 前/侧平举 `arm_front` / `arm_side` | 四个布尔信号、`holds.front/side`、条目、文案；方位角门的唯一消费者「指向」改吃新的 `point_dir_L/R`（水平 + 腕高 + 伸直 + 朝前/侧，背身用身体口径） |
+| 鼓掌 `clap` 计数 | `RepCounter` 类、`actions.reps.clap`、`gates`/`countBlocked`/`repPhase.clap` 导出、胸高度门 `chest_height`、`arm.chest`、条目、文案、测试 |
+| 深蹲/俯卧撑计数 | 参数早已删除；本轮把注释、拟合映射、文档里的残留一并清掉 |
+
+- 注册表不再有 `retired` 条目：`ARM_ACTIONS` 11 条、`REP_ACTIONS` 1 条（拿取）。旧导出里
+  这些标签会被评估器报「未知动作」，这是有意为之——引擎已经不产出对应 flag，静默算 0 更糟。
+- 兼容面：`hands_close` 仍在（`drain_sample` 用）；`azimuth_*` 仍在（指向/取样用）；
+  `point_dir_L/R` 是新增字段，旧导出没有时按 `false` 处理。
+- 测试：`npm test` 1828→**1772**（logic 377→335、armhint 77→72、eval 507→507 持平但内容换成拿取口径、
+  bodyfacing 76→75）；`node scripts/check-docs.mjs` 7/7 通过。
+- 文档：README 能力清单/测试数字、`docs/signals.md`（§三·六/三·七/三·八/四/六/六·五）、
+  `docs/eval.md`（labels 示例/计数口径/拟合映射）、`docs/frame-schema.md` 同步。
+
 ---
 
 *文档维护：每完成一个阶段，更新本文件对应阶段的状态与实测数据，不另建文档。§13 的状态列随 R0~R10 推进更新；§16/§17 的 R12/R13 与 R11 状态随两线推进更新；§20 的审查发现修复后并入 §19，不保留临时审核报告；§21 的独立评估器走读结论并入本节，不在 §19 重复；§22 是 2026-12-03 的全景评估基线，后续按 22.6 的路线更新状态。*

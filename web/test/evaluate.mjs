@@ -155,7 +155,7 @@ const USAGE = `用法:
   --autolabel       按当前规则生成 labels 草稿（只含正例，反例仍需人工补）
   --out             配合 --autolabel，写入文件；不给则打印到 stdout
   --compare A B     同一批素材跑两套 profile，输出指标差与判定变化的段
-  --sweep <key>     数值参数 ±10%/±20% 的灵敏度扫描，如 actions.reps.clap.down
+  --sweep <key>     数值参数 ±10%/±20% 的灵敏度扫描，如 actions.holds.point
   --sweep-actions   只列出这几个动作的扫描结果（默认只列发生变化的）
   --min-recall R    每个有数据的动作 recall 下限（0~1），未达标退出码 2
   --min-precision P 同上，precision 下限
@@ -178,7 +178,7 @@ const USAGE = `用法:
   --fit-out <文件>  配合 --fit，把分位转换成 profile 覆盖项并写入文件
   --resample <fps>  把素材按目标帧率重采样后再评估，报告帧率敏感性（15 fps 验收用）
 
-labels 文件格式见 docs/eval.md。反例写法：{\"action\":\"onHips\",\"expect\":false} 或 \"!onHips\"；
+labels 文件格式见 docs/eval.md。反例写法：{\"action\":\"carry\",\"expect\":false} 或 \"!carry\"；
 \"none\" = 姿态和手臂都不许出现；\"noArm\" = 姿态不限，但不许有手臂动作；
 \"abstain\" = 信息不足：不许出现确定姿态（站/坐/蹲）和手臂动作，upper_* 与 null 允许。
 手势段：{\"action\":\"gesture\",\"hand\":\"L\",\"shape\":\"fist\",\"startSec\":1,\"endSec\":3}；

@@ -2590,7 +2590,7 @@ function finishHardcase() {
   const base = `hardcase-${Date.now()}`;
   downloadJsonl(`${base}.jsonl`, meta, frames);
   downloadJson(`${base}.labels.json`, labels);
-  // 反例读起来别像正例：「期望「!onHips」」会被误解；动作名按下拉里的中文回显
+  // 反例读起来别像正例：「期望「!叉腰」」会被误解；动作名按下拉里的中文回显
   const expect = p.action === 'none' ? '不应出现（none）'
     : p.action === 'noArm' ? '不应出现任何手臂动作'
       : p.action.startsWith('!') ? `不应出现「${hardcaseActionName(p.action.slice(1))}」`

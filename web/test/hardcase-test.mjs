@@ -71,13 +71,13 @@ console.log('\n[1] extractWindow');
 console.log('\n[2] video_time 时间基');
 {
   const frames = Array.from({ length: 11 }, (_, i) => frameAt(i * 1000, i));
-  const r = buildHardcase(frames, 5000, { action: 'clap', now: 123 });
+  const r = buildHardcase(frames, 5000, { action: 'grasp', now: 123 });
   check('帧数正确', r.frames.length === 6 && r.meta.frame_count === 6);
   check('label 起点/终点取实际帧的秒数', r.labels.segments[0].startSec === 2
     && r.labels.segments[0].endSec === 7,
   JSON.stringify(r.labels.segments[0]));
-  check('label 动作原样保留', r.labels.segments[0].action === 'clap');
-  check('meta 带 hardcase 记录', r.meta.hardcase.action === 'clap'
+  check('label 动作原样保留', r.labels.segments[0].action === 'grasp');
+  check('meta 带 hardcase 记录', r.meta.hardcase.action === 'grasp'
     && r.meta.hardcase.before_ms === 3000 && r.meta.hardcase.after_ms === 2000);
   check('name 可追溯到点击', r.labels.name === 'hardcase-123');
 }
@@ -97,7 +97,7 @@ console.log('\n[3] ts 时间基');
 console.log('\n[4] 校验');
 {
   const frames = [frameAt(0, 0), frameAt(1000, 1)];
-  const det = { posture: 'stand', reps: { clap: 0, grasp: 0 } };
+  const det = { posture: 'stand', reps: { grasp: 0 } };
   const r = buildHardcase(frames, 500, { action: 'stand', detected: det });
   check('detected 进 meta', r.meta.hardcase.detected.posture === 'stand');
   check('detected 进 note', r.labels.note.includes('stand'));
@@ -106,29 +106,29 @@ console.log('\n[4] 校验');
   })());
 
   // P1-4：反例语法与 evaluate.mjs 的 parseSegment 对齐。
-  check('!onHips 合法', isValidHardcaseAction('!onHips'));
+  check('!动作 合法', isValidHardcaseAction('!carrying'));
   check('!姿态 也合法', isValidHardcaseAction('!stand'));
-  check('!计数 也合法', isValidHardcaseAction('!clap'));
+  check('!计数 也合法', isValidHardcaseAction('!grasp'));
   check('noArm 合法', isValidHardcaseAction('noArm'));
   check('!nope 非法', !isValidHardcaseAction('!nope'));
   check('!none 非法', !isValidHardcaseAction('!none'));
   check('!noArm 非法', !isValidHardcaseAction('!noArm'));
-  check('!!onHips 非法', !isValidHardcaseAction('!!onHips'));
+  check('!!动作 非法', !isValidHardcaseAction('!!carrying'));
   check('空串非法', !isValidHardcaseAction(''));
   check('非字符串非法', !isValidHardcaseAction(null) && !isValidHardcaseAction(undefined));
-  const empty = buildHardcase(frames, 100000, { action: 'clap' });
+  const empty = buildHardcase(frames, 100000, { action: 'grasp' });
   check('空窗口 → 0 帧、无 label 段', empty.frames.length === 0 && empty.labels.segments.length === 0);
-  check('segmentFor 空数组返回 null', segmentFor([], 'clap') === null);
+  check('segmentFor 空数组返回 null', segmentFor([], 'grasp') === null);
 
   // 视频循环：video_time 回绕（2.9 → 0.1）时不能用秒数标
   const looped = [frameAt(0, 2.9), frameAt(33, 3.0), frameAt(66, 0.1)];
-  const seg = segmentFor(looped, 'clap');
+  const seg = segmentFor(looped, 'grasp');
   check('video_time 回绕 → 退回 ts 毫秒', seg.start === 0 && seg.end === 66 && seg.startSec === undefined,
     JSON.stringify(seg));
   // 只比首末两帧会漏掉「中间绕过一圈、末帧又追回来」的窗口（3s 窗口跨过循环接缝时常见）：
   // 首末 2.80 → 2.85 在递增，但中间已经回绕到 0.10，秒数会把两段不同画面标成一段。
   const midWrap = [frameAt(0, 2.8), frameAt(33, 2.9), frameAt(66, 0.1), frameAt(99, 2.85)];
-  const midSeg = segmentFor(midWrap, 'clap');
+  const midSeg = segmentFor(midWrap, 'grasp');
   check('窗口内（非首末）回绕 → 也退回 ts 毫秒',
     midSeg.start === 0 && midSeg.end === 99 && midSeg.startSec === undefined,
     JSON.stringify(midSeg));
@@ -138,11 +138,11 @@ console.log('\n[4] 校验');
 console.log('\n[5] 反例导出');
 {
   const frames = Array.from({ length: 11 }, (_, i) => frameAt(i * 1000, i));
-  const r = buildHardcase(frames, 5000, { action: '!onHips', now: 7 });
-  check('!onHips 进 segment 且原样保留',
-    r.labels.segments[0]?.action === '!onHips',
+  const r = buildHardcase(frames, 5000, { action: '!carrying', now: 7 });
+  check('反例动作进 segment 且原样保留',
+    r.labels.segments[0]?.action === '!carrying',
     JSON.stringify(r.labels.segments[0]));
-  check('!onHips 进 meta', r.meta.hardcase.action === '!onHips');
+  check('反例动作进 meta', r.meta.hardcase.action === '!carrying');
   check('反例仍按正常窗口导出帧', r.frames.length === 6 && r.meta.frame_count === 6);
 
   const n = buildHardcase(frames, 5000, { action: 'noArm' });
@@ -161,14 +161,14 @@ console.log('\n[6] 尾部锚点');
   // 点击时刻远在最后一帧之后（page 端的 hardcaseAnchorTs 会把锚点换成 last.ts，
   // 原始点击时刻通过 anchoredFrom 传进来）。不写清楚会被读成「点击那一刻的 3 秒」。
   const tail = buildHardcase(frames, 10000, {
-    action: '!onHips', anchoredFrom: 13000, ended: true,
+    action: '!carrying', anchoredFrom: 13000, ended: true,
   });
   check('视频已结束时尾部锚点写进 note',
     /视频已结束/.test(tail.labels.note) && /实际点击 13000ms/.test(tail.labels.note),
     tail.labels.note);
   // 暂停 / 后台标签页停推理也会锚到尾部，但媒体没有播完，不能写「视频已结束」
   const paused = buildHardcase(frames, 10000, {
-    action: '!onHips', anchoredFrom: 13000, ended: false,
+    action: '!carrying', anchoredFrom: 13000, ended: false,
   });
   check('只是停止出帧时不写「视频已结束」',
     !/视频已结束/.test(paused.labels.note) && /实际点击 13000ms/.test(paused.labels.note),
@@ -176,7 +176,7 @@ console.log('\n[6] 尾部锚点');
   check('暂停时仍说明窗口锚到最后记录帧', /窗口锚到最后记录帧/.test(paused.labels.note),
     paused.labels.note);
   check('尾部锚点仍导出窗口内的帧', tail.frames.length > 0, `frames=${tail.frames.length}`);
-  const plain = buildHardcase(frames, 5000, { action: 'clap' });
+  const plain = buildHardcase(frames, 5000, { action: 'grasp' });
   check('普通点击不写尾部提示', !/视频已结束/.test(plain.labels.note), plain.labels.note);
 }
 

@@ -68,20 +68,25 @@ function squatKp(t) {
   ];
 }
 
-/** 腕位（index 5/6，胸前 y=200）：open=0 两手合 0.33·scale，open=1 张开 1.33·scale */
-function clapKp(open) {
-  const dx = 20 + 60 * open;
-  return STAND.map((p, i) => (i === 5 || i === 6)
-    ? [100 + (i === 5 ? -dx : dx), 200, 1]
-    : p);
-}
+/** 双臂前伸的骨架：腕-肩 ≈1.7 躯干长（伸手/拿取要求 >1.25），抬臂角≈90° */
+const REACH_KP = STAND.map((p, i) => (i === 5 ? [-70, 100, 1] : i === 6 ? [270, 100, 1] : [...p]));
 
-function frame(ts, kp, score = 0.92) {
+const HANDS_OPEN = { L: 'open', R: 'open' };
+const HANDS_FIST = { L: 'fist', R: 'fist' };
+
+function frame(ts, kp, score = 0.92, hands = null) {
   const xs = kp.map((p) => p[0]);
   const ys = kp.map((p) => p[1]);
   return {
     ts: Math.round(ts),
     person_count: 1,
+    // 整帧手部结果（导出格式）：拿取等依赖手型的动作从这里读。
+    hands: hands
+      ? [
+        { handedness: 'Left', shape: hands.L ?? null, kp: [] },
+        { handedness: 'Right', shape: hands.R ?? null, kp: [] },
+      ]
+      : undefined,
     persons: [{
       track_id: 0,
       bbox: [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)],
@@ -103,20 +108,16 @@ const RAISED = STAND.map((p) => [...p]);
 RAISED[5] = [80, 60, 1];
 RAISED[6] = [120, 60, 1];
 
-/** 站 1s → 张开两手 1s（渐变，穿过 down/up 两个阈值）→ 放下 1s；应计 1 次鼓掌 */
-function clapClip(n = 8) {
+/** 站 1s → 伸手张开 600ms → 合手 600ms → 站 1s；应计 1 次拿取 */
+function graspClip(n = 6) {
   const recs = [];
   let t = 0;
   for (let i = 0; i < 10; i++) recs.push(frame(t += 100, STAND));
-  for (let i = 1; i <= n; i++) recs.push(frame(t += 100, clapKp(i / n)));
+  for (let i = 0; i < n; i++) recs.push(frame(t += 100, REACH_KP, 0.92, HANDS_OPEN));
+  for (let i = 0; i < n; i++) recs.push(frame(t += 100, REACH_KP, 0.92, HANDS_FIST));
   for (let i = 0; i < 10; i++) recs.push(frame(t += 100, STAND));
   return { recs, end: t };
 }
-
-/** 叉腰的合成骨架：腕贴髋 + 肘明显外张（只判腕距会把自然下垂也算成叉腰） */
-const ONHIPS = STAND.map((p) => [...p]);
-ONHIPS[3] = [30, 150, 1];
-ONHIPS[4] = [170, 150, 1];
 
 // —— 1. 静态姿态：标对了要给分，标错了要扣分 -----------------------------
 console.log('\n[1] 静态姿态评估');
@@ -143,56 +144,48 @@ console.log('\n[1] 静态姿态评估');
   check('站着却标"无动作" → 不通过（抓错）', noneWrong.segments[0].pass === false);
 }
 
-// —— 2. 重复计数：一次鼓掌必须计 1 ---------------------------------------
-console.log('\n[2] 鼓掌计数评估');
+// —— 2. 重复计数：一次拿取必须计 1 ---------------------------------------
+console.log('\n[2] 拿取计数评估');
 {
-  // 站 1s（合手）→ 张开两手 1s → 放下 1s，应计 1 次
-  const recs = [];
-  let t = 0;
-  for (let i = 0; i < 10; i++) recs.push(frame(t += 100, STAND));
-  for (let i = 1; i <= 8; i++) recs.push(frame(t += 100, clapKp(i / 8)));
-  for (let i = 0; i < 10; i++) recs.push(frame(t += 100, STAND));
+  // 站 1s → 伸手张开 600ms → 合手 600ms → 站 1s，应计 1 次
+  const { recs, end } = graspClip();
 
   const tl = replay(recs);
-  const sq = tl[tl.length - 1].act.reps.clap;
-  check('复算出 1 次鼓掌', sq === 1, `clap=${sq}`);
+  const sq = tl[tl.length - 1].act.reps.grasp;
+  check('复算出 1 次拿取', sq === 1, `grasp=${sq}`);
 
-  const ok = evaluateClip(recs, { segments: [{ action: 'clap', start: 0, end: t, count: 1 }] }, tl);
+  const ok = evaluateClip(recs, { segments: [{ action: 'grasp', start: 0, end, count: 1 }] }, tl);
   check('标 1 次 → 通过', ok.segments[0].pass === true, `got=${ok.segments[0].got}`);
 
-  const bad = evaluateClip(recs, { segments: [{ action: 'clap', start: 0, end: t, count: 3 }] }, tl);
+  const bad = evaluateClip(recs, { segments: [{ action: 'grasp', start: 0, end, count: 3 }] }, tl);
   check('标 3 次 → 不通过', bad.segments[0].pass === false, `got=${bad.segments[0].got}`);
 
   // 反例只要求「窗口内没有新增」：计数器在窗口内被重置（主目标丢失/换 track）时
   // last-base 可能为负；负增量不是误报，不能判失败。
-  const emptyAct = () => ({ reps: { clap: 0 }, repPhase: {}, flags: {}, postureId: null });
+  const emptyAct = () => ({ reps: { grasp: 0 }, repPhase: {}, flags: {}, postureId: null });
   const resetTl = [
-    { ts: -100, empty: false, act: { ...emptyAct(), reps: { clap: 2 } } },   // 窗口前基数
+    { ts: -100, empty: false, act: { ...emptyAct(), reps: { grasp: 2 } } },  // 窗口前基数
     { ts: 0, empty: false, act: emptyAct() },                                // 计数器被重置
     { ts: 100, empty: false, act: emptyAct() },
     { ts: 300, empty: false, act: emptyAct() },
   ];
   const resetFrames = [frame(0, STAND), frame(100, STAND), frame(300, STAND)];
   const negReset = evaluateClip(resetFrames, {
-    segments: [{ action: '!clap', start: 0, end: 300 }],
+    segments: [{ action: '!grasp', start: 0, end: 300 }],
   }, resetTl);
   check('计数器重置（got<0）不算反例误报',
     negReset.segments[0].pass === true && negReset.segments[0].got < 0,
     `got=${negReset.segments[0].got} pass=${negReset.segments[0].pass}`);
 
-  // 门控：手抬到胸前才算鼓掌。两腕垂在髋高度时开合不该计数。
-  const lowRecs = [];
-  t = 0;
-  for (let i = 0; i < 10; i++) lowRecs.push(frame(t += 100, STAND));
-  for (let i = 1; i <= 8; i++) {
-    const dx = 20 + 60 * (i / 8);
-    const low = STAND.map((p, k) => ((k === 5 || k === 6) ? [100 + (k === 5 ? -dx : dx), 380, 1] : p));
-    lowRecs.push(frame(t += 100, low));
-  }
-  for (let i = 0; i < 10; i++) lowRecs.push(frame(t += 100, STAND));
-  const lowTl = replay(lowRecs);
-  check('两腕在髋高度开合不计鼓掌', lowTl[lowTl.length - 1].act.reps.clap === 0,
-    `clap=${lowTl[lowTl.length - 1].act.reps.clap}`);
+  // 门控：没有「伸手」直接合手不算拿取（相位机要求先 reach 后 grasp）。
+  const fistOnly = [];
+  let t2 = 0;
+  for (let i = 0; i < 10; i++) fistOnly.push(frame(t2 += 100, STAND));
+  for (let i = 0; i < 6; i++) fistOnly.push(frame(t2 += 100, REACH_KP, 0.92, HANDS_FIST));
+  for (let i = 0; i < 10; i++) fistOnly.push(frame(t2 += 100, STAND));
+  const fistTl = replay(fistOnly);
+  check('没有先伸手 → 不计拿取', fistTl[fistTl.length - 1].act.reps.grasp === 0,
+    `grasp=${fistTl[fistTl.length - 1].act.reps.grasp}`);
 }
 
 // —— 3. 汇总指标：命中与漏判要能区分 -------------------------------------
@@ -280,9 +273,10 @@ console.log('\n[7] 时间线输出');
   }
   const text = toTimeline(recs, replay(recs), 10);
   check('时间线含表头', text.includes('视频秒') && text.includes('姿态'));
-  // 表头只列还在用的计数动作；蹲/俯卧撑已下线，不能再出现在标注表里。
+  // 表头只列还在用的计数动作；鼓掌/蹲/俯卧撑已下线，不能再出现在标注表里。
   check('时间线计数列只列在用动作',
-    text.split('\n')[0].includes('计数(掌/拿)') && !/蹲|俯/.test(text.split('\n')[0]),
+    text.split('\n')[0].includes('计数(拿)') && !/掌/.test(text.split('\n')[0])
+    && !/蹲|俯/.test(text.split('\n')[0]),
     text.split('\n')[0]);
   check('时间线行数受 --every 控制', text.split('\n').length === 5, `lines=${text.split('\n').length}`);
   check('时间线含判定结果', /stand|—/.test(text));
@@ -562,10 +556,10 @@ console.log('\n[10] 参数指纹');
 console.log('\n[11] 负例语法');
 {
   check('!动作 解析为反例', (() => {
-    const p = parseSegment({ action: '!onHips' });
-    return p.action === 'onHips' && p.expect === false;
+    const p = parseSegment({ action: '!carrying' });
+    return p.action === 'carrying' && p.expect === false;
   })());
-  check('expect:false 等价', parseSegment({ action: 'onHips', expect: false }).expect === false);
+  check('expect:false 等价', parseSegment({ action: 'carry', expect: false }).expect === false);
   check('noArm 即使写 expect:true 也按反例', parseSegment({ action: 'noArm', expect: true }).expect === false);
   check('默认是正例', parseSegment({ action: 'stand' }).expect === true);
 
@@ -573,8 +567,8 @@ console.log('\n[11] 负例语法');
   for (let i = 0; i < 60; i++) recs.push(frame(i * 100, STAND));
   const tl = replay(recs);
 
-  const negHips = evaluateClip(recs, { segments: [{ action: '!onHips', start: 0, end: 6000 }] }, tl);
-  check('站着没叉腰 → 反例通过', negHips.segments[0].pass === true, `pass=${negHips.segments[0].pass}`);
+  const negCarry = evaluateClip(recs, { segments: [{ action: '!carrying', start: 0, end: 6000 }] }, tl);
+  check('站着没持物 → 反例通过', negCarry.segments[0].pass === true, `pass=${negCarry.segments[0].pass}`);
 
   const negStand = evaluateClip(recs, { segments: [{ action: '!stand', start: 1000, end: 5000 }] }, tl);
   check('站着却标 !stand → 不通过', negStand.segments[0].pass === false);
@@ -618,38 +612,35 @@ console.log('\n[11] 负例语法');
   }
 
   // 单动作反例只把目标动作记成 FP，不牵连同时成立的 stand
-  const hips = recs.map((f) => ({ ...f, persons: [{ ...f.persons[0], kp: ONHIPS }] }));
-  const tlHips = replay(hips);
-  check('叉腰的合成帧确实判出 onHips', tlHips[tlHips.length - 1].act.flags.onHips === true);
-  const negHipsBad = evaluateClip(hips, { segments: [{ action: '!onHips', start: 0, end: 6000 }] }, tlHips);
-  check('叉腰时标 !onHips → 不通过', negHipsBad.segments[0].pass === false);
-  check('单动作反例只记 onHips 一个误报',
-    JSON.stringify(negHipsBad.segments[0].fail.falseAlarms) === '["onHips"]',
-    `alarms=${JSON.stringify(negHipsBad.segments[0].fail.falseAlarms)}`);
+  const negRaisedBad = evaluateClip(raised, { segments: [{ action: '!arm_raised', start: 0, end: 6000 }] }, tlRaised);
+  check('举着手标 !arm_raised → 不通过', negRaisedBad.segments[0].pass === false);
+  check('单动作反例只记 armRaised 一个误报',
+    JSON.stringify(negRaisedBad.segments[0].fail.falseAlarms) === '["armRaised"]',
+    `alarms=${JSON.stringify(negRaisedBad.segments[0].fail.falseAlarms)}`);
   check('不把 stand 的 precision 一起拉低',
-    summarize([negHipsBad]).every((r) => r.action !== 'stand'));
+    summarize([negRaisedBad]).every((r) => r.action !== 'stand'));
 }
 
 // —— 12. 计数误报：反例段与 none 窗口都要归因 ——
 console.log('\n[12] 计数误报归因');
 {
-  const { recs, end } = clapClip();
+  const { recs, end } = graspClip();
   const tl = replay(recs);
 
-  const neg = evaluateClip(recs, { segments: [{ action: '!clap', start: 0, end }] }, tl);
-  check('!clap 在真有一次鼓掌时失败', neg.segments[0].pass === false && neg.segments[0].got === 1,
+  const neg = evaluateClip(recs, { segments: [{ action: '!grasp', start: 0, end }] }, tl);
+  check('!grasp 在真有一次拿取时失败', neg.segments[0].pass === false && neg.segments[0].got === 1,
     `got=${neg.segments[0].got}`);
-  const row = summarize([neg]).find((r) => r.action === 'clap');
-  check('反例计数的增量记为 clap 的 FP', row?.fp === 1, `fp=${row?.fp}`);
+  const row = summarize([neg]).find((r) => r.action === 'grasp');
+  check('反例计数的增量记为 grasp 的 FP', row?.fp === 1, `fp=${row?.fp}`);
 
   const noneClip = evaluateClip(recs, { segments: [{ action: 'none', start: 0, end }] }, tl);
-  check('none 段记录窗口内的计数误报', noneClip.segments[0].repFalseAlarms?.clap === 1,
+  check('none 段记录窗口内的计数误报', noneClip.segments[0].repFalseAlarms?.grasp === 1,
     `repFP=${JSON.stringify(noneClip.segments[0].repFalseAlarms)}`);
-  const row2 = summarize([noneClip]).find((r) => r.action === 'clap');
-  check('汇总把 none 窗口的乱计数记到 clap 的 FP', row2?.fp === 1, `fp=${row2?.fp}`);
+  const row2 = summarize([noneClip]).find((r) => r.action === 'grasp');
+  check('汇总把 none 窗口的乱计数记到 grasp 的 FP', row2?.fp === 1, `fp=${row2?.fp}`);
 
-  // 手臂反例不替计数背锅：!onHips 窗口里发生鼓掌，不应算 clap 的 FP
-  const armNeg = evaluateClip(recs, { segments: [{ action: '!onHips', start: 0, end }] }, tl);
+  // 手臂反例不替计数背锅：!carry 窗口里发生拿取，不应算 grasp 的 FP
+  const armNeg = evaluateClip(recs, { segments: [{ action: '!carry', start: 0, end }] }, tl);
   check('手臂反例不算计数的 FP', !armNeg.segments[0].repFalseAlarms,
     `repFP=${JSON.stringify(armNeg.segments[0].repFalseAlarms)}`);
 }
@@ -684,7 +675,7 @@ console.log('\n[13] 失败区间');
     ts,
     empty: false,
     sig: { armPose: { elev_L: 150, elev_R: 148, hands_close: 0.4 }, knee_pick: 70, uprightness: 0.5 },
-    act: { postureId: null, flags: { drainSample: true }, reps: { grasp: 0, clap: 0 } },
+    act: { postureId: null, flags: { drainSample: true }, reps: { grasp: 0 } },
   });
   const ds = evaluateClip([{ ts: 0 }, { ts: 500 }], {
     segments: [{ action: '!drainSample', start: 0, end: 500 }],
@@ -732,13 +723,15 @@ console.log('\n[13] 失败区间');
 // —— 14. 自动标注草稿 ——
 console.log('\n[14] 自动标注');
 {
-  const { recs } = clapClip();
+  const { recs } = graspClip();
   const tl = replay(recs);
   const draft = autoLabelClip(recs, tl, { name: 'auto' });
 
   check('草稿有名字与说明', draft.name === 'auto' && draft.note.includes('反例'));
   check('草稿含姿态段', draft.segments.some((s) => s.action === 'stand'));
-  check('鼓掌计数已下线：草稿不再写 clap 段', !draft.segments.some((s) => s.action === 'clap'),
+  check('已下线的鼓掌不再出现在草稿里', !draft.segments.some((s) => s.action === 'clap'),
+    `seg=${JSON.stringify(draft.segments.map((s) => s.action))}`);
+  check('草稿能为拿取产出计数段', draft.segments.some((s) => s.action === 'grasp'),
     `seg=${JSON.stringify(draft.segments.map((s) => s.action))}`);
   check('草稿只写正例（无反例段）', draft.segments.every((s) => !String(s.action).startsWith('!')
     && s.action !== 'none' && s.action !== 'noArm'));
@@ -868,25 +861,21 @@ console.log('\n[11] 负例语法');
   }, tlSquat);
   check('!stand 在非站立段 → 通过', negPass.segments[0].pass === true);
 
-  // 计数反例：!clap 期望 0 次
+  // 计数反例：!grasp 期望 0 次
   const negRepOk = evaluateClip(standRecs, {
-    segments: [{ action: '!clap', start: 0, end: 3000 }],
+    segments: [{ action: '!grasp', start: 0, end: 3000 }],
   }, tlStand);
-  check('!clap 0 次 → 通过', negRepOk.segments[0].pass === true);
+  check('!grasp 0 次 → 通过', negRepOk.segments[0].pass === true);
 
-  const repRecs = [];
-  let t = 0;
-  for (let i = 0; i < 10; i++) repRecs.push(frame(t += 100, STAND));
-  for (let i = 1; i <= 8; i++) repRecs.push(frame(t += 100, clapKp(i / 8)));
-  for (let i = 0; i < 10; i++) repRecs.push(frame(t += 100, STAND));
+  const { recs: repRecs, end: t } = graspClip();
   const tlRep = replay(repRecs);
   const negRepBad = evaluateClip(repRecs, {
-    segments: [{ action: '!clap', start: 0, end: t }],
+    segments: [{ action: '!grasp', start: 0, end: t }],
   }, tlRep);
-  check('!clap 出现 1 次 → 不通过', negRepBad.segments[0].pass === false
+  check('!grasp 出现 1 次 → 不通过', negRepBad.segments[0].pass === false
     && negRepBad.segments[0].want === 0 && negRepBad.segments[0].got === 1,
   JSON.stringify(negRepBad.segments[0]));
-  const sumRep = summarize([negRepBad]).find((r) => r.action === 'clap');
+  const sumRep = summarize([negRepBad]).find((r) => r.action === 'grasp');
   check('计数反例失败记 FP', sumRep.fp === 1 && sumRep.fn === 0, JSON.stringify(sumRep));
 }
 
@@ -1292,12 +1281,12 @@ console.log('\n[23] 时延与抖动');
     hdrMd.includes('0 段标注，共 60 帧') && hdrMd.includes('另有 40 帧没有 labels'),
     hdrMd.split('\n').find((l) => l.includes('素材')) || '');
 
-  const { recs: sqRecs } = clapClip();
+  const { recs: sqRecs } = graspClip();
   const sqClip = evaluateClip(sqRecs, { segments: [] }, replay(sqRecs));
-  // 鼓掌不改变姿态：站姿应是一整段（深蹲下线后不再有「蹲下把 stand 切开」的语义）
-  check('鼓掌全程保持站立 → stand 只有一段', sqClip.activity.stand === 1,
+  // 拿取不改变姿态：站姿应是一整段（深蹲下线后不再有「蹲下把 stand 切开」的语义）
+  check('拿取全程保持站立 → stand 只有一段', sqClip.activity.stand === 1,
     `runs=${sqClip.activity.stand}`);
-  check('鼓掌过程不再产生已下线的姿态档', !('squat_static' in sqClip.activity),
+  check('拿取过程不再产生已下线的姿态档', !('squat_static' in sqClip.activity),
     `keys=${Object.keys(sqClip.activity)}`);
 
   const raisedRecs = [];
@@ -1383,24 +1372,24 @@ console.log('\n[25] 计数误差口径（每 20 次）');
 {
   const repClip = (...pairs) => ({
     segments: pairs.map(([want, got]) => ({
-      type: 'rep', action: 'clap', expect: true, want, got, pass: Math.abs(got - want) <= 1,
+      type: 'rep', action: 'grasp', expect: true, want, got, pass: Math.abs(got - want) <= 1,
     })),
   });
 
-  const doubled = summarize([repClip([10, 20])]).find((r) => r.action === 'clap');
+  const doubled = summarize([repClip([10, 20])]).find((r) => r.action === 'grasp');
   check('want 10 / got 20（多算一倍）→ 每 20 次误差 20', doubled.countErr === 20,
     `countErr=${doubled.countErr}`);
   check('多算一倍在 maxCountErr=1 时门槛失败',
     !evaluateGates([doubled], { maxCountErr: 1 }).passed);
 
-  const missed = summarize([repClip([3, 0])]).find((r) => r.action === 'clap');
+  const missed = summarize([repClip([3, 0])]).find((r) => r.action === 'grasp');
   check('want 3 / got 0（完全漏数）→ 每 20 次误差 20', missed.countErr === 20,
     `countErr=${missed.countErr}`);
   check('完全漏数在 maxCountErr=1 时门槛失败',
     !evaluateGates([missed], { maxCountErr: 1 }).passed);
 
   // 两段各 10 次，只错 1 次：|0| + |1| = 1，1/20 * 20 = 1
-  const oneOff = summarize([repClip([10, 10], [10, 11])]).find((r) => r.action === 'clap');
+  const oneOff = summarize([repClip([10, 10], [10, 11])]).find((r) => r.action === 'grasp');
   check('20 次里错 1 次 → 每 20 次误差 1', oneOff.countErr === 1, `countErr=${oneOff.countErr}`);
   check('20 次里错 1 次在 maxCountErr=1 时通过',
     evaluateGates([oneOff], { maxCountErr: 1 }).passed);
@@ -1637,7 +1626,6 @@ console.log('\n[28] R4 拟合工具');
     'sit/uprightness': { n: 30, p5: 0.6, p50: 0.7, p95: 0.8 },
     'stand/leg_vertical': { n: 50, p5: 0.95, p50: 1.0, p95: 1.1 },
     'sit/leg_vertical': { n: 30, p5: 0.4, p50: 0.6, p95: 0.8 },
-    'clap_baseline/hands_close': { n: 20, p5: 0.3, p50: 0.45, p95: 0.6 },
     'armRaised/elev_torso_L': { n: 30, p5: 20, p50: 30, p95: 40 },
     // 单臂动作：另一侧是「放下/未伸出」的高位/低位，拟合必须排除它
     'armRaised/elev_torso_R': { n: 30, p5: 150, p50: 160, p95: 170 },
@@ -1654,8 +1642,6 @@ console.log('\n[28] R4 拟合工具');
   check('stand.legVerticalGt = P5 − 10%',
     P.actions?.posture?.stand?.legVerticalGt === 0.855,
     `got=${P.actions?.posture?.stand?.legVerticalGt}`);
-  check('clap 比例阈值成对', P.actions?.reps?.clap?.down === 0.27
-    && P.actions?.reps?.clap?.up === 0.66);
   check('elevTorso.raised 取两侧较低 P95（上限型，排除下垂臂）',
     P.signals?.arm?.elevTorso?.raised === 44, `got=${P.signals?.arm?.elevTorso?.raised}`);
   check('extend.minReach 取两侧较高 P5（下限型，排除未伸出的臂）',
@@ -1698,19 +1684,12 @@ console.log('\n[28] R4 拟合工具');
     sourceFitMd.includes('来源分位桶') && sourceFitMd.includes('stand/knee'),
     sourceFitMd.slice(-300));
 
-  const bad = fitToParams({
-    'clap_baseline/hands_close': { n: 20, p5: 0.9, p95: 0.3 },
-  });
-  check('down >= up 时整对跳过并告警',
-    !bad.params.actions?.reps?.clap && bad.warnings.some((w) => /clap/.test(w)),
-    bad.warnings.join('；'));
-
   const merged = mergeParams(
     { signals: { arm: { extend: { minReach: 1.2 } } } },
-    { signals: { arm: { onHips: { maxDist: 0.6 } } } },
+    { signals: { arm: { carry: { maxReach: 1.1 } } } },
   );
   check('mergeParams 深合并、后者覆盖前者',
-    merged.signals.arm.extend.minReach === 1.2 && merged.signals.arm.onHips.maxDist === 0.6);
+    merged.signals.arm.extend.minReach === 1.2 && merged.signals.arm.carry.maxReach === 1.1);
 
   // 重采样：10 帧 @10fps → 5fps 保留 5 帧；高帧率不丢；video_time 时间基
   const recs = Array.from({ length: 10 }, (_, i) => frame(i * 100, STAND));
@@ -1847,7 +1826,7 @@ console.log('\n[28] R4 拟合工具');
 
 
 // —— 29. 多人评估（R12-1）：逐 track 回放、label.track、手势归属与旧数据回归 ——
-// 合成帧：A 挥手、B 站立。A 的挥手必须只算在 A 头上；B 的 !waving 不能被 A 污染。
+// 合成帧：A 举手、B 站立。A 的举手必须只算在 A 头上；B 的 !armRaised 不能被 A 污染。
 console.log('\n[29] 多人评估口径');
 {
   const shiftKp = (kp, dx) => kp.map(([x, y, v]) => [x + dx, y, v]);
@@ -1866,7 +1845,7 @@ console.log('\n[29] 多人评估口径');
   };
   const A_BASE = shiftKp(STAND, 0);
   const B_BASE = shiftKp(STAND, 400);
-  // A：左腕举到肩上并左右摆（waving 需要「举手 + 水平方向翻转」两个条件）。
+  // A：左腕举到肩上并左右摆（只验证「举手」，摆幅不影响判定）。
   const waveKp = (i) => A_BASE.map((p, idx) => (idx === 5
     ? [100 + (i % 2 ? 40 : -40), 60, 1]
     : p));
@@ -1899,37 +1878,37 @@ console.log('\n[29] 多人评估口径');
     JSON.stringify(uidDraft.segments.slice(0, 4)));
   const lastA = tl.tracks.get(0)[tl.tracks.get(0).length - 1];
   const lastB = tl.tracks.get(1)[tl.tracks.get(1).length - 1];
-  check('A 判出挥手、B 没有', lastA.act.flags.waving === true && lastB.act.flags.waving === false,
-    `A=${lastA.act.flags.waving} B=${lastB.act.flags.waving}`);
+  check('A 判出举手、B 没有', lastA.act.flags.armRaised === true && lastB.act.flags.armRaised === false,
+    `A=${lastA.act.flags.armRaised} B=${lastB.act.flags.armRaised}`);
 
   const labels = {
     segments: [
-      { action: 'waving', track: 0, startFrame: 20, endFrame: 39 },
-      { action: '!waving', track: 1, startFrame: 0, endFrame: 39 },
+      { action: 'armRaised', track: 0, startFrame: 20, endFrame: 39 },
+      { action: '!armRaised', track: 1, startFrame: 0, endFrame: 39 },
       { action: 'stand', track: 1, startFrame: 5, endFrame: 39 },
     ],
   };
   const ev = evaluateClip(mf, labels, tl);
-  check('A 的 waving 正例 → 命中（recall=1）', ev.segments[0].pass === true
+  check('A 的 armRaised 正例 → 命中（recall=1）', ev.segments[0].pass === true
     && ev.segments[0].track === 0, JSON.stringify(ev.segments[0]));
-  check('B 的 !waving → 通过（不被 A 污染）', ev.segments[1].pass === true
+  check('B 的 !armRaised → 通过（不被 A 污染）', ev.segments[1].pass === true
     && ev.segments[1].track === 1, JSON.stringify(ev.segments[1]));
   check('B 的 stand 正例 → 通过', ev.segments[2].pass === true, JSON.stringify(ev.segments[2]));
 
   const rows = summarize([ev]);
-  const aWave = rows.find((r) => r.track === 0 && r.action === 'waving');
+  const aWave = rows.find((r) => r.track === 0 && r.action === 'armRaised');
   const bStand = rows.find((r) => r.track === 1 && r.action === 'stand');
   check('汇总按 track 出行并带 n', aWave && aWave.nRecall === 1 && aWave.recall === 1
     && bStand && bStand.nRecall === 1, JSON.stringify(rows.map((r) => [r.track, r.action, r.nRecall])));
 
-  // label.track 绑定：同一段 waving 标到 B 头上 → 应漏判（B 没挥手）
+  // label.track 绑定：同一段 armRaised 标到 B 头上 → 应漏判（B 没举手）
   const wrong = evaluateClip(mf, {
-    segments: [{ action: 'waving', track: 1, startFrame: 20, endFrame: 39 }],
+    segments: [{ action: 'armRaised', track: 1, startFrame: 20, endFrame: 39 }],
   }, tl);
   check('label.track 绑定错人 → 漏判', wrong.segments[0].pass === false
     && wrong.segments[0].track === 1, JSON.stringify(wrong.segments[0]));
   const missing = evaluateClip(mf, {
-    segments: [{ action: 'waving', track: 9, startFrame: 20, endFrame: 39 }],
+    segments: [{ action: 'armRaised', track: 9, startFrame: 20, endFrame: 39 }],
   }, tl);
   check('label.track 指向不存在的 track → 明确报错', missing.segments[0].pass === false
     && /没有 track 9/.test(missing.segments[0].error || ''), missing.segments[0].error);
@@ -1941,7 +1920,7 @@ console.log('\n[29] 多人评估口径');
   ]));
   const tlUid = replay(mfUid);
   const uidSeg = evaluateClip(mfUid, {
-    segments: [{ action: 'waving', track: 70, startFrame: 20, endFrame: 39 }],
+    segments: [{ action: 'armRaised', track: 70, startFrame: 20, endFrame: 39 }],
   }, tlUid);
   check('label.track 写 uid → 查回 track_id（与 ppe-eval 同口径）',
     uidSeg.segments[0].pass === true && uidSeg.segments[0].track === 0,
@@ -1949,28 +1928,28 @@ console.log('\n[29] 多人评估口径');
 
   // —— 多 track 汇总不再按 action 互相覆盖（baseline / sweep / A-B）——
   const curRows = [
-    { action: 'waving', track: 0, recall: 0.16, precision: 1 },
-    { action: 'waving', track: 1, recall: 0.2, precision: 1 },
+    { action: 'armRaised', track: 0, recall: 0.16, precision: 1 },
+    { action: 'armRaised', track: 1, recall: 0.2, precision: 1 },
   ];
   const baseDoc = { summary: [
-    { action: 'waving', track: 0, recall: 1.0, precision: 1 },
-    { action: 'waving', track: 1, recall: 0.2, precision: 1 },
+    { action: 'armRaised', track: 0, recall: 1.0, precision: 1 },
+    { action: 'armRaised', track: 1, recall: 0.2, precision: 1 },
   ] };
   const gateB = evaluateGates(curRows, { baseline: baseDoc, maxDrop: 0.05 });
   check('baseline 按 (track, action) 比对：track0 的 1.0→0.16 会被拦下',
     gateB.passed === false
-    && gateB.violations.some((v) => v.action === 'waving' && v.track === 0),
+    && gateB.violations.some((v) => v.action === 'armRaised' && v.track === 0),
     JSON.stringify(gateB.violations));
   const dRows = diffSummary([
-    { action: 'waving', track: 0, recall: 0.5 },
-    { action: 'waving', track: 1, recall: 0.9 },
+    { action: 'armRaised', track: 0, recall: 0.5 },
+    { action: 'armRaised', track: 1, recall: 0.9 },
   ], curRows);
   check('sweep 差异保留两条 track（不互相覆盖）',
     dRows.length === 2 && dRows.some((r) => r.track === 0) && dRows.some((r) => r.track === 1),
     JSON.stringify(dRows.map((r) => [r.action, r.track])));
   const cmpRows = compareSummaries(baseDoc.summary, curRows);
   check('A/B 对比保留两条 track',
-    cmpRows.length === 2 && cmpRows.every((r) => r.action === 'waving'),
+    cmpRows.length === 2 && cmpRows.every((r) => r.action === 'armRaised'),
     JSON.stringify(cmpRows.map((r) => [r.action, r.track])));
 
   // —— activity/抖动逐 track 统计：主目标每帧换人也不能把两人拼成一条 ——
@@ -1985,8 +1964,8 @@ console.log('\n[29] 多人评估口径');
   check('主目标确实每帧切换（测试前提）', altTl.primaryTrack.slice(0, 2).join(',') === '0,1',
     String(altTl.primaryTrack.slice(0, 4)));
   const altEv = evaluateClip(altFrames, { segments: [] }, altTl);
-  check('activity 逐 track 统计：主目标切换不产生抖动假象', altEv.activity.waving <= 2,
-    `runs=${altEv.activity.waving}`);
+  check('activity 逐 track 统计：主目标切换不产生抖动假象', altEv.activity.armRaised <= 2,
+    `runs=${altEv.activity.armRaised}`);
 
   // —— 姿态混淆矩阵：段写 track 时用那个人的时间线 ——
   // 坐姿夹具：髋-踝竖直距离 / 躯干长 ≈0.92（>0.8）→ 蹲下的「髋明显下沉」门不成立，
@@ -2319,14 +2298,14 @@ console.log('\n[31] 审核 P0 回归');
 
   // P0-4：旧 baseline 没有 track 时按动作回退；一条都没匹配上要判失败。
   const gFallback = evaluateGates(
-    [{ action: 'waving', track: 0, recall: 0.1, precision: 1 }],
-    { baseline: { summary: [{ action: 'waving', recall: 1, precision: 1 }] }, maxDrop: 0.05 },
+    [{ action: 'armRaised', track: 0, recall: 0.1, precision: 1 }],
+    { baseline: { summary: [{ action: 'armRaised', recall: 1, precision: 1 }] }, maxDrop: 0.05 },
   );
   check('旧 baseline（无 track）→ 按动作回退并判退化',
     gFallback.passed === false && gFallback.violations.some((v) => v.kind === 'baseline'),
     JSON.stringify(gFallback.violations));
   const gUnmatched = evaluateGates(
-    [{ action: 'waving', track: 0, recall: 1, precision: 1 }],
+    [{ action: 'armRaised', track: 0, recall: 1, precision: 1 }],
     { baseline: { summary: [{ action: 'other', recall: 1 }] } },
   );
   check('baseline 一条都没匹配 → 明确失败，不假绿',
@@ -2341,8 +2320,8 @@ console.log('\n[31] 审核 P0 回归');
     ts: i * 100, empty: false,
     act: {
       postureId: null, flags: {},
-      reps: { grasp: n, clap: 0 },
-      repPhase: { grasp: 'reach', clap: 'down' },   // 计数帧上相位已归零，永远是起步相位
+      reps: { grasp: n },
+      repPhase: { grasp: 'reach' },   // 计数帧上相位已归零，永远是起步相位
     },
   }));
   const graspSegs = autoLabelClip(repFrames, repTimeline)
@@ -2634,7 +2613,7 @@ console.log('\n[35] 汇总不变量');
       { action: 'stand', start: 0, end: 400 },        // 通过的 stand 正例（Hold 到 400ms 才成立）
       { action: 'stand', start: 500, end: 600 },      // 通过的 stand 正例
       { action: 'sit', start: 700, end: 900 },        // 漏判的 sit 正例
-      { action: '!waving', start: 0, end: 900 },      // 通过的手臂反例
+      { action: '!armRaised', start: 0, end: 900 },   // 通过的手臂反例
       { action: '!stand', start: 600, end: 650 },     // 失败：stand 是 FP
       { action: 'none', start: 500, end: 550 },       // 失败：stand 是 FP
     ],
@@ -2750,7 +2729,7 @@ console.log('\n[37] 快照回归');
     gestures: gestureSummary([clip]),
     temporal: temporalStats([clip]),
   };
-  const SNAPSHOT = `{"summary":[{"action":"armRaised","tp":1,"fn":0,"fp":0,"nRecall":1,"nPrecision":1,"recall":1,"recallCI":[0.207,1],"precision":1,"precisionCI":[0.207,1],"countErr":null},{"action":"stand","tp":1,"fn":0,"fp":1,"nRecall":1,"nPrecision":2,"recall":1,"recallCI":[0.207,1],"precision":0.5,"precisionCI":[0.095,0.905],"countErr":null}],"postures":[[10,0,0,0,0,0,0],[0,0,0,0,0,0,0],[0,0,0,0,0,0,0],[0,0,0,0,0,0,0],[0,0,0,0,0,0,0],[0,0,0,0,0,0,0],[0,0,0,0,0,0,0]],"arms":[[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],[0,15,0,0,10,0,10,0,10,10,0,0,0,0,0],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],[0,10,0,0,17,0,17,0,16,16,0,0,0,0,0],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],[0,10,0,0,17,0,17,0,16,16,0,0,0,0,0],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],[0,10,0,0,16,0,16,0,16,16,0,0,0,0,0],[0,10,0,0,16,0,16,0,16,16,0,0,0,0,0],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]],"gestures":{"shapes":[{"shape":"fist","decidedPos":20,"hits":20,"fp":0,"unknown":0,"edge":0,"unattributed":0,"noHand":0,"recall":1,"precision":1,"abstain":0,"abstainRate":0},{"shape":"open","decidedPos":0,"hits":0,"fp":0,"unknown":0,"edge":0,"unattributed":0,"noHand":0,"recall":null,"precision":null,"abstain":0,"abstainRate":0}],"attribution":{"hands":20,"attributed":20,"unattributed":0,"multiPersonFrames":0,"noPersonFrames":0,"handsOnlyHands":0,"rate":1},"segments":2},"temporal":{"minutes":0.098,"flicker":[{"action":"armRaised","runs":1,"perMinute":10.17},{"action":"bothHandsUp","runs":1,"perMinute":10.17},{"action":"carrying","runs":1,"perMinute":10.17},{"action":"handAtHead","runs":1,"perMinute":10.17},{"action":"oilSample","runs":1,"perMinute":10.17},{"action":"stand","runs":1,"perMinute":10.17}],"latency":[{"action":"armRaised","n":1,"medianMs":0,"p95Ms":0,"maxMs":0},{"action":"stand","n":1,"medianMs":400,"p95Ms":400,"maxMs":400}]}}`;
+  const SNAPSHOT = `{"summary":[{"action":"armRaised","tp":1,"fn":0,"fp":0,"nRecall":1,"nPrecision":1,"recall":1,"recallCI":[0.207,1],"precision":1,"precisionCI":[0.207,1],"countErr":null},{"action":"stand","tp":1,"fn":0,"fp":1,"nRecall":1,"nPrecision":2,"recall":1,"recallCI":[0.207,1],"precision":0.5,"precisionCI":[0.095,0.905],"countErr":null}],"postures":[[10,0,0,0,0,0,0],[0,0,0,0,0,0,0],[0,0,0,0,0,0,0],[0,0,0,0,0,0,0],[0,0,0,0,0,0,0],[0,0,0,0,0,0,0],[0,0,0,0,0,0,0]],"arms":[[0,0,0,0,0,0,0,0,0,0],[0,15,0,0,10,0,10,0,10,10],[0,0,0,0,0,0,0,0,0,0],[0,0,0,0,0,0,0,0,0,0],[0,10,0,0,17,0,17,0,16,16],[0,0,0,0,0,0,0,0,0,0],[0,10,0,0,17,0,17,0,16,16],[0,0,0,0,0,0,0,0,0,0],[0,10,0,0,16,0,16,0,16,16],[0,10,0,0,16,0,16,0,16,16]],"gestures":{"shapes":[{"shape":"fist","decidedPos":20,"hits":20,"fp":0,"unknown":0,"edge":0,"unattributed":0,"noHand":0,"recall":1,"precision":1,"abstain":0,"abstainRate":0},{"shape":"open","decidedPos":0,"hits":0,"fp":0,"unknown":0,"edge":0,"unattributed":0,"noHand":0,"recall":null,"precision":null,"abstain":0,"abstainRate":0}],"attribution":{"hands":20,"attributed":20,"unattributed":0,"multiPersonFrames":0,"noPersonFrames":0,"handsOnlyHands":0,"rate":1},"segments":2},"temporal":{"minutes":0.098,"flicker":[{"action":"armRaised","runs":1,"perMinute":10.17},{"action":"bothHandsUp","runs":1,"perMinute":10.17},{"action":"carrying","runs":1,"perMinute":10.17},{"action":"handAtHead","runs":1,"perMinute":10.17},{"action":"oilSample","runs":1,"perMinute":10.17},{"action":"stand","runs":1,"perMinute":10.17}],"latency":[{"action":"armRaised","n":1,"medianMs":0,"p95Ms":0,"maxMs":0},{"action":"stand","n":1,"medianMs":400,"p95Ms":400,"maxMs":400}]}}`;
   const actual = JSON.stringify(snap);
   check('整份结果与快照一致（summary/混淆/共现/手势/时延）', actual === SNAPSHOT,
     actual === SNAPSHOT ? '' : `实际：${actual.slice(0, 300)}…`);

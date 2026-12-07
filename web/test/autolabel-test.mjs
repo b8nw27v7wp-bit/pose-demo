@@ -48,21 +48,21 @@ console.log('\n[1] rangesFrom');
 console.log('\n[2] repSessions');
 {
   const timeline = [
-    { ts: 0, act: { repPhase: { clap: 'down' }, reps: { clap: 0 } } },
-    { ts: 500, act: { repPhase: { clap: 'down' }, reps: { clap: 0 } } },
-    { ts: 1000, act: { repPhase: { clap: 'up' }, reps: { clap: 1 } } },
-    { ts: 2000, act: { repPhase: { clap: 'down' }, reps: { clap: 1 } } },
-    { ts: 3000, act: { repPhase: { clap: 'up' }, reps: { clap: 2 } } },
+    { ts: 0, act: { repPhase: { grasp: 'reach' }, reps: { grasp: 0 } } },
+    { ts: 500, act: { repPhase: { grasp: 'reach' }, reps: { grasp: 0 } } },
+    { ts: 1000, act: { repPhase: { grasp: 'grasp' }, reps: { grasp: 1 } } },
+    { ts: 2000, act: { repPhase: { grasp: 'reach' }, reps: { grasp: 1 } } },
+    { ts: 3000, act: { repPhase: { grasp: 'grasp' }, reps: { grasp: 2 } } },
   ];
-  const split = repSessions(timeline, 'clap', { mergeMs: 500, minMs: 300 });
+  const split = repSessions(timeline, 'grasp', { mergeMs: 500, minMs: 300 });
   check('两次间隔大于 mergeMs → 两段', split.length === 2
     && split[0].count === 1 && split[1].count === 1, JSON.stringify(split));
-  const merged = repSessions(timeline, 'clap', { mergeMs: 1500, minMs: 300 });
+  const merged = repSessions(timeline, 'grasp', { mergeMs: 1500, minMs: 300 });
   check('放宽 mergeMs → 合成一段，count 累加', merged.length === 1 && merged[0].count === 2,
     JSON.stringify(merged));
-  const noReps = repSessions([{ ts: 0, act: null }], 'clap');
+  const noReps = repSessions([{ ts: 0, act: null }], 'grasp');
   check('没有计数 → 空', Array.isArray(noReps) && noReps.length === 0);
-  // 拿取用 PhaseSequence：reach（伸手）起步，grasp（合手）计数，没有 clap 的 down/up
+  // 拿取用 PhaseSequence：reach（伸手）起步，grasp（合手）计数
   const gtl = [
     { ts: 0, act: { repPhase: { grasp: 'idle' }, reps: { grasp: 0 } } },
     { ts: 500, act: { repPhase: { grasp: 'reach' }, reps: { grasp: 0 } } },

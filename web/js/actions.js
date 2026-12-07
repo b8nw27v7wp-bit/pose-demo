@@ -1,19 +1,18 @@
 // actions.js — 动作字典
-// 每个动作 = 信号层原语（Hold / RepCounter）的组合。加动作只改这个文件（引擎侧改 YAML）。
+// 每个动作 = 信号层原语（Hold / PhaseSequence）的组合。加动作只改这个文件（引擎侧改 YAML）。
 // 阈值全部来自 params.js（可由 profile 覆盖），不在这里写常数（见 PLAN §12.3 B）。
 
-import { Hold, RepCounter, PhaseSequence } from './signals.js';
+import { Hold, PhaseSequence } from './signals.js';
 import { resolveParams } from './params.js';
 
 // 手臂动作的完整 flag 集合。冻结帧和正常帧都用同一份，避免新增字段时只补一处，
 // 界面/导出在低置信帧里读到 undefined（曾经导致「置信不足时动作全灭」）。
 const EMPTY_FLAGS = {
-  armRaised: false, waving: false, crossed: false, onHips: false, armsOpen: false,
+  armRaised: false, armsOpen: false,
   bothHandsUp: false, handAtHead: false, reaching: false, carrying: false,
-  pointing: false, armFront: false, armSide: false,
+  pointing: false,
   // 左右手粒度：聚合 flag 保留，新增逐侧 flag 供界面/导出说明「是哪只手」
   armRaisedL: false, armRaisedR: false,
-  wavingL: false, wavingR: false,
   reachingL: false, reachingR: false,
   pointingL: false, pointingR: false,
   handAtHeadL: false, handAtHeadR: false,
@@ -107,14 +106,13 @@ export class ActionEngine {
   constructor(params = {}) {
     const cfg = resolveParams(params);
     this.cfg = cfg.actions;
-    this.waveCfg = cfg.signals.wave;
     this.graspCfg = cfg.signals.grasp;
     this.closedShapes = new Set(cfg.signals.hand.closedShapes);
     this.openShapes = new Set(cfg.signals.hand.openShapes);
     this.pointShapes = new Set(cfg.signals.hand.pointShapes);
     this.carryCfg = cfg.signals.arm.carry;
-    // 姿态只有站/坐/两个上半身推断；在用计数只剩拿取（grasp），鼓掌已 retired，
-    // 深蹲/俯卧撑已下线（见 buildPostures 的说明）。
+    // 姿态只有站/坐/两个上半身推断；在用计数只剩拿取（grasp）。
+    // 深蹲/俯卧撑/鼓掌的计数与挥手/抱臂/叉腰/前后侧平举都已下线，别再加回来。
     this.postures = buildPostures(this.cfg);
     // 除了自带 maxGap 的持续事件（operating/oilSample/drainSample），其余 Hold 都要能
     // 感知「引擎根本没被调用」的断档：遮挡期间没有 cond=false 的帧，不检查调用间隔时
@@ -123,9 +121,6 @@ export class ActionEngine {
     this.postureHolds = new Map(this.postures.map((p) => [p.id, new Hold(p.minMs, 0, callGap)]));
     this.streaks = new Map(this.postures.map((p) => [p.id, 0]));
     this.armHold = new Hold(this.cfg.holds.arm, 0, callGap);
-    this.waveHold = new Hold(this.cfg.holds.wave, 0, callGap);
-    this.crossedHold = new Hold(this.cfg.holds.crossed, 0, callGap);
-    this.hipsHold = new Hold(this.cfg.holds.hips, 0, callGap);
     this.openHold = new Hold(this.cfg.holds.open, 0, callGap);
     this.upHold = new Hold(this.cfg.holds.bothHandsUp, 0, callGap);
     this.headHold = new Hold(this.cfg.holds.handFace, 0, callGap);
@@ -136,8 +131,6 @@ export class ActionEngine {
     this.reachHold = new Hold(this.cfg.holds.reach, 0, callGap);
     this.carryHold = new Hold(this.cfg.holds.carry, 0, callGap);
     this.pointHold = new Hold(this.cfg.holds.point, 0, callGap);
-    this.frontHold = new Hold(this.cfg.holds.front, 0, callGap);
-    this.sideHold = new Hold(this.cfg.holds.side, 0, callGap);
     // 操作设备是持续事件：800ms 才成立，允许短暂遮挡（见 params.actions.holds.operating）
     this.operatingHold = new Hold(this.cfg.holds.operating, this.cfg.holds.operatingMaxGap);
     // 在设备旁是上下文事件：1s 才成立；和 operating 分开，不互相替代
@@ -152,9 +145,6 @@ export class ActionEngine {
     });
     this.graspCount = 0;
     this.graspPhase = 'idle';
-    this.reps = {
-      clap: new RepCounter(this.cfg.reps.clap),
-    };
     this.postureSince = null;
     this.last = null;
   }
@@ -163,9 +153,6 @@ export class ActionEngine {
     for (const h of this.postureHolds.values()) h.reset();
     for (const k of this.streaks.keys()) this.streaks.set(k, 0);
     this.armHold.reset();
-    this.waveHold.reset();
-    this.crossedHold.reset();
-    this.hipsHold.reset();
     this.openHold.reset();
     this.upHold.reset();
     this.headHold.reset();
@@ -174,14 +161,11 @@ export class ActionEngine {
     this.reachHold.reset();
     this.carryHold.reset();
     this.pointHold.reset();
-    this.frontHold.reset();
-    this.sideHold.reset();
     this.operatingHold.reset();
     this.nearEquipmentHold.reset();
     this.graspSeq.reset();
     this.graspCount = 0;
     this.graspPhase = 'idle';
-    this.reps.clap.reset();
     this.postureSince = null;
     this.last = null;
   }
@@ -204,18 +188,10 @@ export class ActionEngine {
         postureMs: prev ? ts - (this.postureSince ?? ts) : 0,
         frozen: true,
         flags: prev?.flags ?? { ...EMPTY_FLAGS },
-        reps: {
-          clap: this.reps.clap.count,
-          grasp: this.graspCount,
-        },
-        gates: prev?.gates ?? { clap: false },
-        countBlocked: prev?.countBlocked ?? { clap: false },
+        reps: { grasp: this.graspCount },
         // 判定不可靠的原因：界面/导出据此提示「这一帧别太当真」
         unreliable: ['low_confidence', ...(s.extrapolated_any ? ['extrapolated'] : [])],
-        repPhase: {
-          clap: this.reps.clap.phase,
-          grasp: this.graspPhase,
-        },
+        repPhase: { grasp: this.graspPhase },
       };
     }
 
@@ -237,15 +213,13 @@ export class ActionEngine {
       this.postureSince = null;
     }
 
-    // —— 举手 / 挥手
+    // —— 举手
     // 举手优先用 3D（相对躯干）判定：俯拍时 2D 抬臂角会把「前伸」误当「举起」。
     // 「哪一档可用」由信号层逐侧决定（raised_sel_*）：本帧 3D 有效用 3D，
     // 3D 无效（无 world / 该侧世界点缺失）才退回 2D。只看 has_world 会在
     // 「world 在、某侧世界点坏掉」时把举手整个丢掉。
     const ap = s.armPose || {};
     const arm = s.arm || {};
-    const waveCfg = this.waveCfg;
-    const wv = s.wave || {};
     const sideRaised = (side) => {
       const sel = side === 'L' ? arm.raised_sel_L : arm.raised_sel_R;
       if (sel === true || sel === false) return sel;
@@ -259,18 +233,8 @@ export class ActionEngine {
     const raisedR = sideRaised('R');
     const raisedNow = raisedL || raisedR;
     const armRaised = this.armHold.update(raisedNow, ts);
-    // 挥手也走同一套举手判定：之前单独用 2D 的 any_raised，会导出
-    // armRaised=false 而 waving=true ——「挥手必然蕴含举手」这条不变量不能破。
-    // 翻转次数与幅度必须来自**同一条举起的臂**：只取两侧 max(amp) 时，
-    // 「左手举着不动、右手在髋旁摆动」会凑成挥手。
-    const ampOf = (side) => Number(side === 'L' ? wv.amp_L ?? wv.amp : wv.amp_R ?? wv.amp);
-    const waveL = raisedL && (wv.L ?? 0) >= waveCfg.minFlips && ampOf('L') > waveCfg.minAmp;
-    const waveR = raisedR && (wv.R ?? 0) >= waveCfg.minFlips && ampOf('R') > waveCfg.minAmp;
-    const waving = this.waveHold.update(waveL || waveR, ts);
 
-    // —— 手臂姿态（抱臂 / 叉腰 / 张开双臂 / 双手高举 / 手在头部附近）
-    const crossed = this.crossedHold.update(!!ap.crossed, ts);
-    const onHips = this.hipsHold.update(!!ap.on_hips, ts);
+    // —— 手臂姿态（张开双臂 / 双手高举 / 手在头部附近）
     const armsOpen = this.openHold.update(!!ap.open_wide, ts);
     // 双手高举：两边都举起，才算「欢呼/投降」式，和单臂举手区分开
     // （同一套逐侧选择，避免一侧 3D 无效就把双手高举整体判掉）
@@ -315,27 +279,14 @@ export class ActionEngine {
     const carrying = this.carryHold.update(anyClosed
       && (ap.reach_L ?? 0) < this.carryCfg.maxReach
       && (ap.reach_R ?? 0) < this.carryCfg.maxReach, ts);
-    // 「前」以受试者自身为准：信号层给了 arm_front_body_*（背身时前进方向与相机相反）。
-    // 手搓信号对象/旧导出没有这个字段时退回相机版本，保持旧行为。
-    const armFrontOf = (side) => {
-      const body = side === 'L' ? ap.arm_front_body_L : ap.arm_front_body_R;
-      return body === undefined
-        ? !!(side === 'L' ? ap.arm_front_L : ap.arm_front_R)
-        : !!body;
-    };
-
-    // 指向：伸出那条臂的手**判为指方向/手枪**，且**同一条臂**朝正面/侧面。
-    // 以前只看「手被检出 + 任一臂朝前/侧」：张开手掌也算指向，还会出现
-    // 「左臂伸出、右手做侧平举」把指向凑出来。现在手型与左右侧都绑定。
-    const pointArmL = extendedL && pointL && (armFrontOf('L') || ap.arm_side_L);
-    const pointArmR = extendedR && pointR && (armFrontOf('R') || ap.arm_side_R);
+    // 指向：伸出那条臂的手**判为指方向/手枪**，且**同一条臂**朝受试者自身前方或侧方。
+    // 方向判据由信号层给（point_dir_*：抬臂接近水平 + 腕在肩高附近 + 臂基本伸直 +
+    // 方位角朝前/侧，背身时用身体口径）；以前只看「手被检出 + 任一臂朝前/侧」，
+    // 张开手掌也算指向，还会出现「左臂伸出、右手做侧平举」把指向凑出来。
+    // 前/侧平举已下线，不再单独出 flag。
+    const pointArmL = extendedL && pointL && !!ap.point_dir_L;
+    const pointArmR = extendedR && pointR && !!ap.point_dir_R;
     const pointing = this.pointHold.update(pointArmL || pointArmR, ts);
-
-    // 前/侧平举：信号层是瞬时布尔，这里补一个保持窗。
-    // 走路摆臂时 3D 方位角的噪声会断续命中，实测最长一段只有 250ms；
-    // 不加保持窗，界面会一直闪「前平举」。
-    const armFront = this.frontHold.update(armFrontOf('L') || armFrontOf('R'), ts);
-    const armSide = this.sideHold.update(!!(ap.arm_side_L || ap.arm_side_R), ts);
     // 操作设备（阀门/仪表）：手在设备区域/明显前伸，保持 800ms 才算「在做」
     const operating = this.operatingHold.update(!!(s.arm?.operating_any), ts);
     // 在设备旁：人体框与 ROI 重叠，保持 1s；它不要求手在设备上
@@ -349,31 +300,19 @@ export class ActionEngine {
     this.graspPhase = step.phase;
     this.graspCount = step.count;
 
-    // —— 计数类（只剩鼓掌；深蹲/俯卧撑计数已随姿态一起下线）
-    // 短时遮挡外推期间冻结计数：外推坐标是猜的，拿来数必然出错。
-    const ext = new Set(s.extrapolated || []);
-    const clapBlocked = ext.has('wrist_L') || ext.has('wrist_R');
-
-    // 鼓掌：两腕距离的周期，且必须在胸前高度、且不是抱臂（抱臂时两腕也很近，会误入低值）
-    const clapGate = !!ap.chest_height && !ap.crossed;
-    const clapCount = clapBlocked ? this.reps.clap.count
-      : clapGate ? this.reps.clap.update(ap.hands_close, ts) : (this.reps.clap.abort(), this.reps.clap.count);
-
     const out = {
       posture: posture ? posture.name : null,
       postureId: posture ? posture.id : null,
       postureMs: posture ? ts - this.postureSince : 0,
       frozen: false,
       flags: {
-        armRaised, waving, crossed, onHips, armsOpen, bothHandsUp, handAtHead,
+        armRaised, armsOpen, bothHandsUp, handAtHead,
         oilSample,
         drainSample,
-        reaching, carrying, pointing, armFront, armSide,
+        reaching, carrying, pointing,
         // 逐侧粒度：界面用它说「左手举手」，导出也能按手拆准确率
         armRaisedL: armRaised && raisedL,
         armRaisedR: armRaised && raisedR,
-        wavingL: waving && waveL,
-        wavingR: waving && waveR,
         reachingL: reaching && reachOpenL,
         reachingR: reaching && reachOpenR,
         pointingL: pointing && pointArmL,
@@ -394,9 +333,7 @@ export class ActionEngine {
         operatingR: operating && !!s.arm?.operating_R,
         nearEquipment,
       },
-      reps: { clap: clapCount, grasp: this.graspCount },
-      gates: { clap: clapGate },
-      countBlocked: { clap: clapBlocked },
+      reps: { grasp: this.graspCount },
       // 判定不可靠的原因：界面/导出据此提示「这一帧别太当真」
       unreliable: [
         ...(s.extrapolated_any ? ['extrapolated'] : []),
@@ -404,10 +341,7 @@ export class ActionEngine {
           ? ['bone_blocked'] : []),
         ...(s.angle_outliers?.length ? ['angle_outlier'] : []),
       ],
-      repPhase: {
-        clap: this.reps.clap.phase,
-        grasp: this.graspPhase,
-      },
+      repPhase: { grasp: this.graspPhase },
     };
     this.last = out;
     return out;
@@ -432,7 +366,8 @@ export const POSTURE_IDS = ACTION_CATALOG.map((a) => a.id);
 // flag = ActionEngine.update() 输出里的布尔字段名；labels/评估器用这个键。
 // hidden：引擎仍判定、导出/历史评估仍可用，但动作面板不显示（演示动作）。
 // retired：已下线——界面与新标注都不再出现，只保留给历史数据评估（删掉会让旧 label
-//          变成 unknown）。不要把 retired 条目放进任何「新增标注」的下拉里。
+//          变成 unknown）。本仓没有这些动作的历史标注，因此不再保留任何 retired 条目。
+//          不要把 retired 条目放进任何「新增标注」的下拉里。
 // context：不是手臂动作，是上下文事件；面板单独一行显示，不混进动作网格。
 // sides：引擎同时输出 `${flag}L` / `${flag}R` 逐侧布尔；labels 可写 side:"L"|"R"，
 //        评估器按 (动作, 侧) 单独出 recall/precision（见 docs/eval.md「逐侧粒度」）。
@@ -457,12 +392,8 @@ export const ARM_ACTIONS = [
   { id: 'arms_open', name: '张开双臂', flag: 'armsOpen', hidden: true },
   { id: 'both_up', name: '双手高举', flag: 'bothHandsUp', hidden: true },
   { id: 'hand_head', name: '手在头部', flag: 'handAtHead', hidden: true, sides: true },
-  // 已下线：仅保留给历史数据
-  { id: 'wave', name: '挥手', flag: 'waving', retired: true, sides: true },
-  { id: 'crossed', name: '抱臂', flag: 'crossed', retired: true },
-  { id: 'hips', name: '叉腰', flag: 'onHips', retired: true },
-  { id: 'arm_front', name: '前平举', flag: 'armFront', retired: true },
-  { id: 'arm_side', name: '侧平举', flag: 'armSide', retired: true },
+  // 挥手/抱臂/叉腰/前平举/侧平举已整套删除（信号、Hold、阈值、flag 都不再存在）。
+  // 不要为了「历史 label」把它们加回来：引擎不产出 flag，条目只会让旧标注静默变 unknown。
 ];
 // 动作面板网格显示哪些；准确率列表比网格多一个「在设备旁」（上下文事件也要看准确率）
 export const ARM_UI_ACTIONS = ARM_ACTIONS
@@ -481,11 +412,10 @@ export const AUX_LABEL_ACTIONS = ['head', 'ppe'];
 export const ARM_SIDED_ACTIONS = ARM_ACTIONS.filter((a) => a.sides);
 export const SIDED_FLAG_IDS = ARM_SIDED_ACTIONS.map((a) => a.flag);
 
-// 计数类：RepCounter（或 PhaseSequence）维护计数，labels 用 id + count。
+// 计数类：PhaseSequence 维护计数，labels 用 id + count。
+// 鼓掌计数已整套删除（RepCounter 类、actions.reps.clap 参数、gates/countBlocked 一并没了）。
 export const REP_ACTIONS = [
   { id: 'grasp', name: '拿取' },
-  // 鼓掌计数已下线：界面不再显示，历史 label 仍可评估
-  { id: 'clap', name: '鼓掌', retired: true },
 ];
 export const REP_UI_ACTIONS = REP_ACTIONS.filter((r) => !r.retired);
 export const REP_IDS = REP_ACTIONS.map((r) => r.id);

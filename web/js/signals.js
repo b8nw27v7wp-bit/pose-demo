@@ -187,81 +187,6 @@ export class Hold {
 }
 
 /**
- * 滞回周期计数器（信号层原语 rep）。
- * 下阈与上阈不共用一条线，否则信号在阈值附近抖动会连发。
- *
- * adaptiveMs=true 时（默认，见 params.js）：
- * 有历史后，用**半程时长中位数**替代固定的 minCycleMs —— 快动作不再被当抖动，
- * 慢动作也不会因为周期长得多而被拒。仍保留 minHalfMs 作为绝对下限，防微抖。
- */
-export class RepCounter {
-  constructor({
-    down = 100, up = 150, minCycleMs = 600, minHalfMs = 120,
-    adaptiveMs = false, adaptiveWindow = 5, adaptiveMinRatio = 0.5,
-    adaptiveBootstrapRatio = 0.5,
-  } = {}) {
-    this.down = down; this.up = up;
-    this.minCycleMs = minCycleMs; this.minHalfMs = minHalfMs;
-    this.adaptiveMs = adaptiveMs;
-    this.adaptiveWindow = Math.max(1, adaptiveWindow);
-    this.adaptiveMinRatio = adaptiveMinRatio;
-    this.adaptiveBootstrapRatio = adaptiveBootstrapRatio;
-    this.phase = 'up';
-    this.tDown = null;
-    this.count = 0;
-    this.halves = [];
-  }
-
-  /** 最近若干次下-上（半程）时长的中位数；没有历史返回 NaN */
-  get medianHalfMs() {
-    return this.halves.length ? median(this.halves) : NaN;
-  }
-
-  /**
-   * 本半程至少要多久才算数。
-   * 有历史：中位数 × ratio（最小不低于 minHalfMs）。
-   * 没历史：不能直接用 minCycleMs —— 真实快动作（鼓掌）第一次就会被永久拒绝、
-   * 永远攒不出历史。冷启动放宽到 minCycleMs × bootstrapRatio 仍高于纯抖动。
-   */
-  get minHalfNeeded() {
-    const med = this.medianHalfMs;
-    if (this.adaptiveMs && Number.isFinite(med)) {
-      return Math.max(this.minHalfMs, med * this.adaptiveMinRatio);
-    }
-    if (this.adaptiveMs) {
-      return Math.max(this.minHalfMs, this.minCycleMs * this.adaptiveBootstrapRatio);
-    }
-    return Math.max(this.minHalfMs, this.minCycleMs);
-  }
-
-  update(value, ts) {
-    if (!Number.isFinite(value)) return this.count;
-    if (this.phase === 'up') {
-      if (value < this.down) { this.phase = 'down'; this.tDown = ts; }
-    } else if (value > this.up && this.tDown !== null) {
-      const dur = ts - this.tDown;
-      if (dur >= this.minHalfNeeded) {
-        this.count++;
-        this.halves.push(dur);
-        if (this.halves.length > this.adaptiveWindow) this.halves.shift();
-        this.phase = 'up';
-        this.tDown = null;
-      } else if (dur >= this.minHalfMs) {
-        // 比历史节奏明显过快：视为抖动，不计数，回位（不写入历史，避免把抖动学成节奏）
-        this.phase = 'up';
-        this.tDown = null;
-      }
-    }
-    return this.count;
-  }
-
-  /** 门控失效时调用：回到初始相位，避免把一次「坐下」记成一次深蹲 */
-  abort() { this.phase = 'up'; this.tDown = null; }
-
-  reset() { this.count = 0; this.phase = 'up'; this.tDown = null; this.halves = []; }
-}
-
-/**
  * 有序阶段状态机（信号层原语 sequence，见 PLAN §5.2）。
  *
  * 「拿取」不是一个瞬时手势，而是一串有序阶段：伸手 → 合手 → 抬起。
@@ -385,7 +310,7 @@ const ARM_ENDPOINTS = new Set(['elbow_L', 'elbow_R', 'wrist_L', 'wrist_R']);
  *  - 遮挡不超过 maxExtrapMs：按最后一帧速度**常速度外推**，并标记该点 extrapolated；
  *    启用骨长约束时，外推点还会被拉回「父关节 + 最后已知骨长」的范围内（见下）；
  *  - 超过：退回「保持上一次滤波值」，不再外推。
- * 外推点参与的计数由动作层冻结（signals.extrapolated → 不推进 RepCounter）。
+ * 外推点参与的计数由动作层冻结（signals.extrapolated → 不推进计数）。
  *
  * 为什么加骨长约束：常速度外推只保证「沿最后方向继续走」，不保证「还长在肢体上」。
  * 腕被身体挡住时，线性外推 300ms 会漂到躯干另一侧，肘角/方位角随之乱跳。用「父关节
@@ -603,7 +528,6 @@ export class SignalEngine {
     this.velCfg = p.velocity;
     this.velFilters = {};
     this.velState = {};
-    this.wristHist = { L: [], R: [] };
     this.boneGuard = new BoneLengthGuard(p.world.boneCheck);
     this.minScore = p.minScore;
     this.visMin = p.visMin;
@@ -648,7 +572,6 @@ export class SignalEngine {
     this.upFilterHead2.reset();
     this.velFilters = {};
     this.velState = {};
-    this.wristHist = { L: [], R: [] };
     this.boneGuard.reset();
     this.headPrev = { yawDir: null, pitchDir: null };
     this.headDirHold.reset();
@@ -1188,9 +1111,7 @@ export class SignalEngine {
     const raisedL = armUsableL && P('wrist_L')[1] < P('shoulder_L')[1] - raisedMargin * scale;
     const raisedR = armUsableR && P('wrist_R')[1] < P('shoulder_R')[1] - raisedMargin * scale;
 
-    // 挥手：800ms 内腕部水平往返次数 + 幅度门限（都是尺度归一后的量）
-    const waveL = this._oscillation('L', armUsableL ? P('wrist_L')[0] / scale : NaN, ts);
-    const waveR = this._oscillation('R', armUsableR ? P('wrist_R')[0] / scale : NaN, ts);
+    // （挥手已随动作下线：腕部往返次数/幅度的历史窗口计算已删除）
 
     // —— 手臂信号：肩→腕的方向与相对位置，全部尺度归一
     const wristL = P('wrist_L'), wristR = P('wrist_R');
@@ -1541,7 +1462,7 @@ export class SignalEngine {
 
     const azimCfg = C.arm.azimuth;
     // 方位角只在手臂接近水平时才有意义：自然下垂时水平分量≈0，atan2 出来的是噪声。
-    // 实测过没这道门控时，走路视频里 armFront 一直是 true。
+    // 没有这道门控时，走路视频里「臂朝前」会一直是 true。
     const horizontal = (elevT) => Number.isFinite(elevT)
       && elevT > azimCfg.minElev && elevT < azimCfg.maxElev;
     // 腕必须在肩高度附近：3D 方位角/抬臂角在走路时噪声很大，单看 3D 会把自然摆臂
@@ -1555,73 +1476,20 @@ export class SignalEngine {
       side === 'L' ? reach3dL : reach3dR,
       side === 'L' ? reachL : reachR,
     ) > azimCfg.minReach;
-    const armFrontL = horizontal(elevTorsoL) && Math.abs(azimL) < azimCfg.frontMax
-      && wristAtShoulder(shL, wristL) && armStraight('L');
-    const armFrontR = horizontal(elevTorsoR) && Math.abs(azimR) < azimCfg.frontMax
-      && wristAtShoulder(shR, wristR) && armStraight('R');
-    const armSideL = horizontal(elevTorsoL) && Math.abs(azimL) > azimCfg.sideMin
-      && wristAtShoulder(shL, wristL) && armStraight('L');
-    const armSideR = horizontal(elevTorsoR) && Math.abs(azimR) > azimCfg.sideMin
-      && wristAtShoulder(shR, wristR) && armStraight('R');
-    // 「受试者自身前方」的前平举：背对相机时前进方向与相机前方相反，用 azim_body。
-    // 侧平举左右对称，不需要这一份。无人体朝向时与相机版本逐位相同。
+    // 方向判据只服务现役「指向」：该臂朝受试者自身前方（背对相机时前进方向与相机前方
+    // 相反，用 azim_body）或侧方，且腕在肩高附近、臂基本伸直。
+    // 前/侧平举已下线，原先导出的 arm_front_* / arm_side_* 四个布尔不再产出。
     const azimFrontL = azimForBody(azimL, azimBodyL);
     const azimFrontR = azimForBody(azimR, azimBodyR);
-    const armFrontBodyL = horizontal(elevTorsoL) && Number.isFinite(azimFrontL)
-      && Math.abs(azimFrontL) < azimCfg.frontMax
-      && wristAtShoulder(shL, wristL) && armStraight('L');
-    const armFrontBodyR = horizontal(elevTorsoR) && Number.isFinite(azimFrontR)
-      && Math.abs(azimFrontR) < azimCfg.frontMax
-      && wristAtShoulder(shR, wristR) && armStraight('R');
+    const pointDir = (elevT, azim, azimBody, sh, wr, straight) => horizontal(elevT)
+      && wristAtShoulder(sh, wr) && straight
+      && (Math.abs(azim) < azimCfg.frontMax
+        || (Number.isFinite(azimBody) && Math.abs(azimBody) < azimCfg.frontMax)
+        || Math.abs(azim) > azimCfg.sideMin);
+    const pointDirL = pointDir(elevTorsoL, azimL, azimFrontL, shL, wristL, armStraight('L'));
+    const pointDirR = pointDir(elevTorsoR, azimR, azimFrontR, shR, wristR, armStraight('R'));
 
-    // 抱臂：两腕的左右顺序相对肩膀翻转（用顺序而不是固定符号，人转身背对镜头也成立）
-    const shOrder = Math.sign(shL[0] - shR[0]) || 1;
-    const wrOrder = Math.sign(wristL[0] - wristR[0]) || 1;
-    const wristsVisible = armUsableL && armUsableR;
-    const crossed = wristsVisible
-      && wrOrder !== shOrder
-      && Math.abs(wristL[1] - shoulderMid[1]) < C.arm.crossed.ySpan * scale
-      && Math.abs(wristR[1] - shoulderMid[1]) < C.arm.crossed.ySpan * scale;
-    // 叉腰：腕贴髋 **且肘外张**。
-    // 只判腕贴髋会把「手自然下垂」也算进来——站着时腕本来就在髋旁边（实测 0.19·scale）。
-    // 真叉腰时肘会明显离开身体中线，用肘到肩-髋连线的横向偏移区分。
-    const elbowOut2d = (sh, hip, el) => {
-      const vx = hip[0] - sh[0], vy = hip[1] - sh[1];
-      const n = Math.hypot(vx, vy) || 1;
-      // 点到直线的距离，再按 scale 归一
-      return Math.abs(((el[0] - sh[0]) * vy - (el[1] - sh[1]) * vx) / n) / scale;
-    };
-    const elbowOut3d = (shName, hipName, elName) => {
-      const sh = Wp(shName), hip = Wp(hipName), el = Wp(elName);
-      if (!finite3(sh) || !finite3(hip) || !finite3(el) || !(scaleWorld > 1e-6)) return NaN;
-      const ax = hip[0] - sh[0], ay = hip[1] - sh[1], az = hip[2] - sh[2];
-      const bx = el[0] - sh[0], by = el[1] - sh[1], bz = el[2] - sh[2];
-      const cx = ay * bz - az * by;
-      const cy = az * bx - ax * bz;
-      const cz = ax * by - ay * bx;
-      const alen = Math.hypot(ax, ay, az) || 1;
-      return Math.hypot(cx, cy, cz) / alen / scaleWorld;
-    };
-    /**
-     * 肘不可见时的三态：可见 → 必须外张；不可见 → 不拿漂移坐标投票，退回只看腕贴髋。
-     * 之前无脑用 P('elbow_*')：遮挡时 MediaPipe 给漂移坐标（甚至 (0,0)），
-     * 既会把真叉腰判成假（漏判），也会把自然下垂判成真（误报）。
-     */
-    const onHipsSide = (side, sh, hip, el, elVis) => {
-      if (armBlocked(side)) return false;
-      // 用 pickRatio 选好的值：ratios=true 但本帧没有 world 时它会退回 2D
-      const dist = side === 'L' ? wristHipL : wristHipR;
-      if (!(dist < C.arm.onHips.maxDist)) return false;
-      if (elVis < VIS_MIN) return true;     // 肘看不到 → 不因此否定
-      const flare3 = useRatios
-        ? elbowOut3d(`shoulder_${side}`, `hip_${side}`, `elbow_${side}`) : NaN;
-      const flare = Number.isFinite(flare3) ? flare3 : elbowOut2d(sh, hip, el);
-      return flare > C.arm.onHips.elbowFlare;
-    };
-    // 髋不可见时髋点全是模型猜的，腕到「髋」的距离没有意义，直接不判叉腰。
-    const onHips = wristsVisible && visHip >= VIS_MIN
-      && onHipsSide('L', shL, hipL, P('elbow_L'), V('elbow_L'))
-      && onHipsSide('R', shR, hipR, P('elbow_R'), V('elbow_R'));
+    // （抱臂 / 叉腰已随动作下线：crossed / on_hips 及其肘外张几何已删除）
     // 张开双臂：两侧都接近水平且伸得够远。
     // 有 world 且启用 ratios 时，抬臂角也换 3D（elev_torso 与 2D elev 同为 0~180，0=向上）
     const ow = C.arm.openWide;
@@ -1631,15 +1499,7 @@ export class SignalEngine {
       && elevCmpL > ow.minElev && elevCmpL < ow.maxElev
       && elevCmpR > ow.minElev && elevCmpR < ow.maxElev
       && reachL > ow.minReach && reachR > ow.minReach;
-    // 鼓掌门控：两腕在肩与髋之间（胸前），否则头顶合手也会被算。
-    // 髋不可见时把「髋」放到肩下方一个躯干长处（scale 的几何定义），门控仍然成立。
-    const ch = C.arm.chest;
-    const hipY = visHip >= VIS_MIN ? hipMid[1] : shoulderMid[1] + scale;
-    const chestHeight = wristsVisible
-      && wristL[1] > shoulderMid[1] + ch.above * scale
-      && wristL[1] < hipY + ch.below * scale
-      && wristR[1] > shoulderMid[1] + ch.above * scale
-      && wristR[1] < hipY + ch.below * scale;
+    // （鼓掌已随计数一起下线：胸高度门 chest_height 与 arm.chest 参数一并删除）
 
     // 下半身是否足以判站/坐：膝角与腿竖直比都要有值（两者都隐含膝/踝可见），
     // 而且腿的几何得可信——背身/下半身被挡时模型会把腿折进躯干，凑出来的膝角与
@@ -1910,10 +1770,7 @@ export class SignalEngine {
         hands_close: handsClose,
         hands_close_2d: handsClose2d,
         hands_close_3d: handsClose3d,
-        crossed,
-        on_hips: onHips,
         open_wide: armsOpen,
-        chest_height: chestHeight,
         has_world: !!w3,
         extend_L: extendedL,
         extend_R: extendedR,
@@ -1930,49 +1787,12 @@ export class SignalEngine {
         azimuth_body_L: azimBodyL,
         azimuth_body_R: azimBodyR,
         azimuth_body_source: bodyYaw != null ? body.yaw_source : null,
-        arm_front_L: armFrontL,
-        arm_front_R: armFrontR,
-        arm_front_body_L: armFrontBodyL,
-        arm_front_body_R: armFrontBodyR,
-        arm_side_L: armSideL,
-        arm_side_R: armSideR,
+        // 指向的方向判据（前/侧平举下线后，这是 azimuth 门唯一的消费者）
+        point_dir_L: pointDirL,
+        point_dir_R: pointDirR,
         ratio_source: useRatios ? '3d-if-available' : '2d',
-      },
-      // 挥手：左右各自一份翻转次数与幅度。判定必须把「翻转」和「幅度」绑到同一条举起的臂，
-      // 只取 max(amp) 会让「左手举着不动、右手在髋旁摆动」凑成挥手。
-      wave: {
-        L: waveL.flips, R: waveR.flips,
-        amp: Math.max(waveL.amp, waveR.amp),
-        amp_L: waveL.amp, amp_R: waveR.amp,
       },
     };
   }
 
-  _oscillation(side, xNorm, ts) {
-    const W = this.params.wave;
-    const h = this.wristHist[side];
-    if (!Number.isFinite(xNorm)) {
-      // 腕不可见：清空窗口并报告"没在挥"，不要拿旧数据继续判
-      h.length = 0;
-      return { flips: 0, amp: 0 };
-    }
-    h.push([ts, xNorm]);
-    while (h.length && ts - h[0][0] > W.windowMs) h.shift();
-
-    let flips = 0;
-    let lastSign = 0;
-    let min = Infinity;
-    let max = -Infinity;
-    for (let i = 0; i < h.length; i++) {
-      min = Math.min(min, h[i][1]);
-      max = Math.max(max, h[i][1]);
-      if (i === 0) continue;
-      const dx = h[i][1] - h[i - 1][1];
-      if (Math.abs(dx) < W.deadzone) continue;   // 死区：滤掉关键点微抖
-      const s = Math.sign(dx);
-      if (lastSign !== 0 && s !== lastSign) flips++;
-      lastSign = s;
-    }
-    return { flips, amp: Number.isFinite(min) ? max - min : 0 };
-  }
 }

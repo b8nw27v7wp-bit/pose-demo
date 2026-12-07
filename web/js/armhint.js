@@ -26,21 +26,6 @@ export const ARM_NOTES = {
     need: '两侧肩、腕都可见，保持 350ms',
     caveat: '一侧被遮挡时只会算单臂举手；和「举手」同时亮是包含关系，不是重复误判',
   },
-  wave: {
-    basis: '同一条举起的臂：腕部水平往返的翻转次数 + 幅度',
-    need: '800ms 内方向反转 ≥3 次、水平幅度 >0.25 躯干长，且该侧仍算举手，保持 150ms',
-    caveat: '慢挥、幅度小、举着不动都不会命中；单帧图片没有时间窗，不可能判出',
-  },
-  crossed: {
-    basis: '两腕的左右顺序相对肩膀翻转',
-    need: '双腕可见、都在肩高 ±1.1 躯干内，保持 400ms',
-    caveat: '双手在身前交叠（抱文件夹）也会命中；手腕被身体挡住时漏判',
-  },
-  hips: {
-    basis: '腕贴同侧髋 + 肘外张（肘不可见时只看腕）',
-    need: '双腕可见、髋可见，保持 400ms',
-    caveat: '手插口袋、手扶腰侧可能误判；髋出画（上半身构图）时完全不判',
-  },
   arms_open: {
     basis: '两侧抬臂角 + 腕-肩距离',
     need: '两侧抬臂角 55°~125°、手臂伸到 >0.9 躯干长，保持 400ms',
@@ -89,16 +74,6 @@ export const ARM_NOTES = {
     basis: '手臂伸出 + 该侧手判为「指方向/手枪」+ 3D 方位角朝前/侧',
     need: '需要 3D world；腕-肩 >1.25 躯干长、手臂接近水平且基本伸直，手型为 pointing/gun，保持 250ms',
     caveat: '无 3D 时不可用（方位角算不出）；只有「指方向/手枪」手型才算，张开手掌算伸手；手型判不出或侧对镜头时不判',
-  },
-  arm_front: {
-    basis: '3D 水平方位角 + 抬臂角',
-    need: '需要 3D world 坐标；手臂接近水平、基本伸直、腕在肩高附近，保持 300ms',
-    caveat: '无 3D 时完全不可用；快速摆臂仍可能短暂命中',
-  },
-  arm_side: {
-    basis: '3D 水平方位角 + 抬臂角',
-    need: '需要 3D world 坐标；手臂接近水平、基本伸直、腕在肩高附近，保持 300ms',
-    caveat: '无 3D 时完全不可用；侧对镜头时方位角退化，容易漏判',
   },
 };
 
@@ -206,8 +181,6 @@ function armNeedsFrom(signalsCfg, holds) {
   const azim = arm.azimuth || D.azimuth;
   const carry = arm.carry || D.carry;
   const openWide = arm.openWide || D.openWide;
-  const crossed = arm.crossed || D.crossed;
-  const onHips = arm.onHips || D.onHips;
   // wristMaxDrop 是 2026-12-03 新加的 2D 腕高门；旧 profile / 旧 params 没有时按 0.4。
   const wristMaxDrop = azim.wristMaxDrop ?? 0.4;
   const hold = (key) => fmtNum(h[key], DEF_HOLDS[key]);
@@ -282,52 +255,6 @@ function armNeedsFrom(signalsCfg, holds) {
     + `${fmtNum(openWide.maxElev, D.openWide.maxElev)}°、`
     + `手臂伸到 >${fmtNum(openWide.minReach, D.openWide.minReach)} 躯干长，保持 ${hold('open')}ms`;
 
-  // 抱臂：两腕相对肩中点的纵向范围。
-  out.crossed = `双腕可见、都在肩高 ±${fmtNum(crossed.ySpan, D.crossed.ySpan)} 躯干内，`
-    + `保持 ${hold('crossed')}ms`;
-
-  // 叉腰：腕贴髋 + 肘外张（肘不可见时只看腕）。
-  out.hips = changed(onHips.maxDist, D.onHips.maxDist) || changed(onHips.elbowFlare, D.onHips.elbowFlare)
-    ? `双腕可见、髋可见（腕到髋 <${fmtNum(onHips.maxDist, D.onHips.maxDist)} 躯干长、`
-      + `肘外张 >${fmtNum(onHips.elbowFlare, D.onHips.elbowFlare)}），保持 ${hold('hips')}ms`
-    : `双腕可见、髋可见，保持 ${hold('hips')}ms`;
-
-  // 前/侧平举：3D 方位角 + 抬臂角 + 腕高门 + 手臂伸直度。
-  const frontExtra = [];
-  if (changed(azim.frontMax, D.azimuth.frontMax)) {
-    frontExtra.push(`方位角 ≤${fmtNum(azim.frontMax, D.azimuth.frontMax)}°`);
-  }
-  if (changed(azim.minElev, D.azimuth.minElev) || changed(azim.maxElev, D.azimuth.maxElev)) {
-    frontExtra.push(`抬臂角 ${fmtNum(azim.minElev, D.azimuth.minElev)}°~${fmtNum(azim.maxElev, D.azimuth.maxElev)}°`);
-  }
-  if (changed(azim.minReach, D.azimuth.minReach)) {
-    frontExtra.push(`腕-肩 >${fmtNum(azim.minReach, D.azimuth.minReach)} 躯干长`);
-  }
-  if (changed(wristMaxDrop, 0.4)) {
-    frontExtra.push(`腕低于肩 ≤${fmtNum(wristMaxDrop, 0.4)} 躯干长`);
-  }
-  const frontBase = '需要 3D world 坐标；手臂接近水平、基本伸直、腕在肩高附近';
-  out.arm_front = frontBase
-    + (frontExtra.length ? `（${frontExtra.join('、')}）` : '')
-    + `，保持 ${hold('front')}ms`;
-
-  const sideExtra = [];
-  if (changed(azim.sideMin, D.azimuth.sideMin)) {
-    sideExtra.push(`|方位角| >${fmtNum(azim.sideMin, D.azimuth.sideMin)}°`);
-  }
-  if (changed(azim.minElev, D.azimuth.minElev) || changed(azim.maxElev, D.azimuth.maxElev)) {
-    sideExtra.push(`抬臂角 ${fmtNum(azim.minElev, D.azimuth.minElev)}°~${fmtNum(azim.maxElev, D.azimuth.maxElev)}°`);
-  }
-  if (changed(azim.minReach, D.azimuth.minReach)) {
-    sideExtra.push(`腕-肩 >${fmtNum(azim.minReach, D.azimuth.minReach)} 躯干长`);
-  }
-  if (changed(wristMaxDrop, 0.4)) {
-    sideExtra.push(`腕低于肩 ≤${fmtNum(wristMaxDrop, 0.4)} 躯干长`);
-  }
-  out.arm_side = frontBase
-    + (sideExtra.length ? `（${sideExtra.join('、')}）` : '')
-    + `，保持 ${hold('side')}ms`;
-
   return out;
 }
 
@@ -358,7 +285,7 @@ function armNeedsFrom(signalsCfg, holds) {
  *   传入后各动作的 need 按生效阈值生成（举手/手在头部/油样/放油/伸手/持物/指向/
  *   张开双臂/抱臂/叉腰/前平举/侧平举）；没传时回退到 ARM_NOTES 原文。
  * @param {object|null} ctx.holds 已 resolve 的 actions.holds（含 arm / handFace /
- *   oilSample / drainSample / reach / carry / point / open / crossed / hips / front / side
+ *   oilSample / drainSample / reach / carry / point / open
  *   及两个 maxGap）。与 signalsCfg 一起决定 need 里的保持时长。
  * @returns {{
  *   byId: Record<string,{na:boolean, why:string, need:string, title:string}>,

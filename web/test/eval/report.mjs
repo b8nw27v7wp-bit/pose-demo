@@ -9,8 +9,8 @@ import { rowLabel } from './gates.mjs';
 /** 逐帧表：标注时对着视频看，比凭空猜时间点可靠得多 */
 function timelineTable(frames, timeline, every) {
   const lines = [];
-  // 计数列只列还在用的 REP_ACTIONS（拿取 / 历史鼓掌）；蹲/俯卧撑已下线，别再写进表头。
-  lines.push('| 视频秒 | 帧 | 膝角 | 肘角 | 直立 | 腿竖 | 抬臂L/R | 抬臂3D | 姿态 | 计数(掌/拿) | 手臂 | 手L | 手R |');
+  // 计数列只列还在用的 REP_ACTIONS（现在只剩拿取）；鼓掌/蹲/俯卧撑已下线，别再写进表头。
+  lines.push('| 视频秒 | 帧 | 膝角 | 肘角 | 直立 | 腿竖 | 抬臂L/R | 抬臂3D | 姿态 | 计数(拿) | 手臂 | 手L | 手R |');
   lines.push('|---|---|---|---|---|---|---|---|---|---|---|---|---|');
   if (!videoTimeMonotonic(frames)) {
     lines.push('', '> ⚠ 这份导出包含多次视频循环，`video_time` 会回绕；「视频秒」列只用于定位，'
@@ -40,7 +40,7 @@ function timelineTable(frames, timeline, every) {
       + ` | ${n(s.leg_vertical, 2)} | ${n(s.armPose.elev_L)}/${n(s.armPose.elev_R)}`
       + ` | ${s.armPose.has_world ? `${n(s.armPose.elev_torso_L)}/${n(s.armPose.elev_torso_R)}` : '无'}`
       + ` | ${r.act.postureId || '—'}`
-      + ` | ${r.act.reps.clap}/${r.act.reps.grasp} | ${on}`
+      + ` | ${r.act.reps.grasp} | ${on}`
       + ` | ${handShape(f, 'Left')} | ${handShape(f, 'Right')} |`);
   }
   return lines;
@@ -595,8 +595,8 @@ export function toMarkdown(report) {
       lines.push(`| ${k} | ${v.n} | ${v.p5} | ${v.p50} | ${v.p95} | ${v.min} | ${v.max} |`);
     }
     lines.push('',
-      '> 怎么用：鼓掌的 `down` 取 `clap_baseline/hands_close` 的 P5 附近（两手合拢），',
-      '> `up` 取同一桶的 P95 附近（两手张开）；角度类留 10~15°（或 10%）余量，不要贴着分位写。',
+      '> 怎么用：下限型阈值取 P5 往下留余量，上限型取 P95 往上留余量，',
+      '> 角度类留 10~15°（或 10%），不要贴着分位写。',
       '> 分位是「这段数据里 95% 的帧都低于此值」，不是阈值本身——阈值要靠留余量。',
       '> 反例段不参与分位计算。', '');
   }

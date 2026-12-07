@@ -4,7 +4,7 @@
 // 说明：这里验证的是**判定逻辑**（角度、滤波、滞回、计数门控、姿态互斥、置信冻结），
 // 用人工构造的骨架/信号序列，不代表真实场景精度。真实精度必须用实拍素材校准。
 
-import { angleDeg, angleDeg3, OneEuro, Hold, RepCounter, PhaseSequence, SignalEngine, KpFilter, BoneLengthGuard } from '../js/signals.js';
+import { angleDeg, angleDeg3, OneEuro, Hold, PhaseSequence, SignalEngine, KpFilter, BoneLengthGuard } from '../js/signals.js';
 import { ActionEngine, ARM_ACTIONS } from '../js/actions.js';
 import { validateParams, resolveParams } from '../js/params.js';
 import { classifyHand, HandShapeStabilizer } from '../js/handshape.js';
@@ -26,6 +26,12 @@ function check(name, cond, detail = '') {
 }
 
 const near = (a, b, tol = 0.5) => Number.isFinite(a) && Math.abs(a - b) <= tol;
+
+// 动作层的最小信号对象（各小节可在自己的块里用同名局部变量再覆盖字段）。
+const mkSig = (o = {}) => ({
+  ok: true, knee_pick: 170, elbow_pick: 170, uprightness: 0.95, leg_vertical: 1.3,
+  legs_visible: true, hip_knee_drop: 0, arm: {}, armPose: {}, extrapolated: [], ...o,
+});
 
 // —— 1. 角度 ——
 console.log('\n[1] angleDeg');
@@ -115,36 +121,6 @@ console.log('\n[3] Hold');
     hcgFalse.update(false, 100) === false && hcgFalse.update(true, 150) === false);
 }
 
-// —— 4. RepCounter 滞回 / 最小周期 / abort ——
-console.log('\n[4] RepCounter');
-{
-  const rc = new RepCounter({ down: 100, up: 150, minCycleMs: 600 });
-  rc.update(170, 0); rc.update(90, 300); rc.update(160, 900);
-  check('正常一次计 1', rc.count === 1, `count=${rc.count}`);
-
-  const rc2 = new RepCounter({ down: 100, up: 150, minCycleMs: 600 });
-  let t = 0;
-  for (let i = 0; i < 40; i++) { t += 33; rc2.update(i % 2 ? 95 : 110, t); }
-  check('阈值附近抖动不计数', rc2.count === 0, `count=${rc2.count}`);
-
-  const rc3 = new RepCounter({ down: 100, up: 150, minCycleMs: 600 });
-  rc3.update(170, 0); rc3.update(90, 100); rc3.update(160, 250);
-  check('过快周期不计数', rc3.count === 0, `count=${rc3.count}`);
-
-  const rc4 = new RepCounter({ down: 100, up: 150, minCycleMs: 600 });
-  let tt = 0;
-  for (let r = 0; r < 3; r++) {
-    rc4.update(170, tt); rc4.update(90, tt + 300); rc4.update(160, tt + 1000); tt += 1200;
-  }
-  check('三次连续计 3', rc4.count === 3, `count=${rc4.count}`);
-
-  const rc5 = new RepCounter({ down: 100, up: 150, minCycleMs: 600 });
-  rc5.update(170, 0); rc5.update(90, 300);
-  rc5.abort();
-  rc5.update(160, 900);
-  check('abort 后不误计', rc5.count === 0, `count=${rc5.count}`);
-}
-
 // —— 5. SignalEngine：站姿 / 卧姿 的骨架几何 ——
 console.log('\n[5] SignalEngine 几何');
 const standKp = [
@@ -211,7 +187,7 @@ console.log('\n[6] 姿态判定');
   const poseSig = (o = {}) => ({
     ok: true, knee_pick: 170, elbow_pick: 170, uprightness: 0.95, leg_vertical: 1.3,
     legs_visible: true, hip_knee_drop: 0,
-    arm: {}, armPose: {}, wave: { L: 0, R: 0, amp: 0 }, extrapolated: [], ...o,
+    arm: {}, armPose: {}, extrapolated: [], ...o,
   });
   const runPose = (sig, n = 12) => {
     const ae = new ActionEngine();
@@ -241,138 +217,26 @@ console.log('\n[6] 姿态判定');
     missingFlag.length === 0, `missing=${missingFlag}`);
 }
 
-// —— 7. 计数门控：坐下不能被记成深蹲 ——
-console.log('\n[7] 计数门控');
-const mkSig = (o = {}) => ({
-  ok: true,
-  knee_pick: 170,
-  elbow_pick: 170,
-  uprightness: 0.95,
-  leg_vertical: 1.3,
-  arm: { any_raised: false, both_raised: false },
-  armPose: {
-    elev_L: 170, elev_R: 170, reach_L: 0.6, reach_R: 0.6, hands_close: 2.0,
-    crossed: false, on_hips: false, open_wide: false, chest_height: false,
-  },
-  wave: { L: 0, R: 0, amp: 0 },
-  ...o,
-});
-{
-  // 鼓掌：两腕在胸前高度反复靠近/分开。门控要求 chest_height 且非抱臂。
-  const baseArm = mkSig().armPose;
-  const clapSig = (close, o = {}) => mkSig({
-    armPose: { ...baseArm, hands_close: close, chest_height: true },
-    ...o,
-  });
-  const ae = new ActionEngine();
-  let t = 0;
-  ae.update(clapSig(2.0), t);
-  ae.update(clapSig(0.2), t += 300);
-  const r = ae.update(clapSig(2.0), t += 700);
-  check('胸前张手→合手→张手计 1 次鼓掌', r.reps.clap === 1, `clap=${r.reps.clap}`);
-  check('门控为真', r.gates.clap === true);
-
-  const ae2 = new ActionEngine();
-  let t2 = 0;
-  const notChest = (close) => mkSig({ armPose: { ...baseArm, hands_close: close, chest_height: false } });
-  ae2.update(notChest(2.0), t2);
-  ae2.update(notChest(0.2), t2 += 300);
-  const r2 = ae2.update(notChest(2.0), t2 += 700);
-  check('不在胸前高度不计鼓掌', r2.reps.clap === 0, `clap=${r2.reps.clap}`);
-  check('门控为假', r2.gates.clap === false);
-
-  // 抱臂时两腕也很近，不能当成鼓掌的「合手」
-  const ae3 = new ActionEngine();
-  let t3 = 0;
-  const crossedSig = (close) => mkSig({
-    armPose: { ...baseArm, hands_close: close, chest_height: true, crossed: true },
-  });
-  ae3.update(crossedSig(2.0), t3);
-  ae3.update(crossedSig(0.2), t3 += 300);
-  const r3 = ae3.update(crossedSig(2.0), t3 += 700);
-  check('抱臂时不计鼓掌', r3.reps.clap === 0, `clap=${r3.reps.clap}`);
-}
-
 // —— 8. 低置信度冻结 ——
 console.log('\n[8] 置信冻结');
 {
+  // 只喂姿态判定需要的量：{ ok:false } 走冻结分支，其余字段不参与。
+  const mkSig = (o = {}) => ({
+    ok: true, knee_pick: 170, elbow_pick: 170, uprightness: 0.95, leg_vertical: 1.3,
+    legs_visible: true, hip_knee_drop: 0, arm: {}, armPose: {}, extrapolated: [], ...o,
+  });
   const ae = new ActionEngine();
   let t = 0;
   let r = null;
   for (let i = 0; i < 10; i++) r = ae.update(mkSig(), t += 100);
   check('先进入站立', r.postureId === 'stand');
-  const before = r.reps.clap;
+  const before = r.reps.grasp;
   const frozen = ae.update(mkSig({ ok: false, knee_pick: 80 }), t += 300);
   check('置信不足标记 frozen', frozen.frozen === true);
   check('冻结时保持原姿态', frozen.postureId === 'stand', `posture=${frozen.posture}`);
-  check('冻结时计数不推进', frozen.reps.clap === before, `clap=${frozen.reps.clap}`);
-  check('冻结时沿用上次门控', JSON.stringify(frozen.gates) === JSON.stringify(r.gates),
-    `frozen=${JSON.stringify(frozen.gates)} prev=${JSON.stringify(r.gates)}`);
-}
-
-// —— 9. 挥手需要幅度 ——
-console.log('\n[9] 挥手');
-{
-  const ae = new ActionEngine();
-  let t = 0;
-  let r = null;
-  for (let i = 0; i < 6; i++) {
-    r = ae.update(mkSig({
-      arm: { any_raised: true, both_raised: false },
-      wave: { L: 4, R: 0, amp: 0.05 },
-    }), t += 100);
-  }
-  check('幅度不足不算挥手', r.flags.waving === false, `waving=${r.flags.waving}`);
-
-  const ae2 = new ActionEngine();
-  let t2 = 0;
-  let r2 = null;
-  for (let i = 0; i < 6; i++) {
-    r2 = ae2.update(mkSig({
-      arm: { any_raised: true, both_raised: false },
-      wave: { L: 4, R: 0, amp: 0.6 },
-    }), t2 += 100);
-  }
-  check('幅度足够算挥手', r2.flags.waving === true, `waving=${r2.flags.waving}`);
-  check('举手同时成立', r2.flags.armRaised === true);
-
-  // 左右手不能混用：左手举着不动、右手在髋旁大幅摆动，不算挥手
-  const crossWave = mkSig({
-    arm: { any_raised: true, raised_sel_L: true, raised_sel_R: false, raised_L: true, raised_R: false },
-    wave: { L: 0, R: 4, amp: 0.6, amp_L: 0, amp_R: 0.6 },
-  });
-  const ae3 = new ActionEngine();
-  let t3 = 0; let r3 = null;
-  for (let i = 0; i < 8; i++) r3 = ae3.update(crossWave, t3 += 100);
-  check('举起的是左手、摆动的是右手 → 不算挥手', r3.flags.waving === false, `waving=${r3.flags.waving}`);
-
-  // 同一条举起的臂在摆动 → 算挥手
-  const sameWave = mkSig({
-    arm: { any_raised: true, raised_sel_L: false, raised_sel_R: true, raised_L: false, raised_R: true },
-    wave: { L: 0, R: 4, amp: 0.6, amp_L: 0, amp_R: 0.6 },
-  });
-  const ae4 = new ActionEngine();
-  let t4 = 0; let r4 = null;
-  for (let i = 0; i < 8; i++) r4 = ae4.update(sameWave, t4 += 100);
-  check('同一条举起的臂在摆动 → 算挥手', r4.flags.waving === true, `waving=${r4.flags.waving}`);
-
-  // 端到端：信号层要给出逐侧幅度，动作层才能把翻转与幅度绑到同一条臂
-  const kpWave = (rx) => [
-    [150, 50, 1], [100, 100, 1], [200, 100, 1], [100, 140, 1], [200, 140, 1],
-    [100, 20, 1], [rx, 170, 1], [100, 200, 1], [200, 200, 1],
-    [100, 300, 1], [200, 300, 1], [100, 400, 1], [200, 400, 1],
-  ];
-  const seW = new SignalEngine();
-  const aeW = new ActionEngine();
-  const xsW = [200, 240, 200, 160, 200, 240, 200, 160, 200, 240, 200, 160, 200, 240, 200, 160];
-  let tW = 0; let rW = null;
-  for (const x of xsW) {
-    tW += 66;
-    rW = aeW.update(seW.update(person(kpWave(x)), tW), tW);
-  }
-  check('端到端：左手举起、右手摆动 → 不算挥手',
-    rW.flags.waving === false && rW.flags.armRaised === true,
-    `waving=${rW.flags.waving} raised=${rW.flags.armRaised}`);
+  check('冻结时计数不推进', frozen.reps.grasp === before, `grasp=${frozen.reps.grasp}`);
+  check('冻结时沿用上次阶段', frozen.repPhase.grasp === r.repPhase.grasp,
+    `frozen=${frozen.repPhase.grasp} prev=${r.repPhase.grasp}`);
 }
 
 // —— 10. 手臂信号：抱臂 / 叉腰 / 张开双臂 / 抬手角 ——
@@ -399,25 +263,6 @@ console.log('\n[10] 手臂信号');
   const up = se2.update(person(base([85, 20, 1], [115, 20, 1])), 1000);
   check('腕在肩上 → 举手', up.arm.any_raised === true);
   check('腕在肩上抬臂角≈0', near(up.armPose.elev_L, 0, 15), `elev_L=${up.armPose.elev_L.toFixed(0)}`);
-
-  const se3 = new SignalEngine();
-  // 约定：这份合成骨架是"背对镜头"（肩 L 在画面左侧 x 更小），
-  // 所以抱臂 = 两腕顺序相对肩膀翻转 → 腕 L 跑到右侧
-  const cross = se3.update(person(base([120, 160, 1], [80, 160, 1])), 1000);
-  check('两腕顺序相对肩膀翻转 → 抱臂', cross.armPose.crossed === true);
-
-  // 手自然下垂：腕就在髋旁（旧判据会误判成叉腰），但肘没有外张 → 不算叉腰
-  const se4 = new SignalEngine();
-  const hang = se4.update(person(base([95, 215, 1], [105, 215, 1])), 1000);
-  check('手自然下垂 → 不算叉腰', hang.armPose.on_hips === false);
-
-  // 真叉腰：腕贴髋 **且肘外张**（肘的 x 明显离开肩-髋连线）
-  const se4b = new SignalEngine();
-  const hipsKp = base([95, 215, 1], [105, 215, 1]);
-  hipsKp[3] = [60, 165, 1];   // 左肘外张
-  hipsKp[4] = [140, 165, 1];  // 右肘外张
-  const hips = se4b.update(person(hipsKp), 1000);
-  check('腕贴髋 + 肘外张 → 叉腰', hips.armPose.on_hips === true);
 
   const se5 = new SignalEngine();
   const wide = se5.update(person(base([-20, 100, 1], [220, 100, 1])), 1000);
@@ -470,55 +315,14 @@ console.log('\n[11] 手势分类');
   }
 }
 
-// —— 12. 鼓掌计数（两腕距离的周期）——
-console.log('\n[12] 鼓掌');
-{
-  const chest = (hc) => mkSig({
-    armPose: {
-      elev_L: 90, elev_R: 90, reach_L: 0.7, reach_R: 0.7, hands_close: hc,
-      crossed: false, on_hips: false, open_wide: false, chest_height: true,
-    },
-  });
-  const ae = new ActionEngine();
-  let t = 0;
-  ae.update(chest(1.4), t);
-  ae.update(chest(0.3), t += 200);       // 合掌
-  const r = ae.update(chest(1.4), t += 500); // 分开
-  check('一次鼓掌计 1', r.reps.clap === 1, `clap=${r.reps.clap}`);
-  check('鼓掌门控为真', r.gates.clap === true);
-
-  // 胸前以外（头顶合手）不计数
-  const ae2 = new ActionEngine();
-  let t2 = 0;
-  const overhead = (hc) => mkSig({
-    armPose: {
-      elev_L: 10, elev_R: 10, reach_L: 0.8, reach_R: 0.8, hands_close: hc,
-      crossed: false, on_hips: false, open_wide: false, chest_height: false,
-    },
-  });
-  ae2.update(overhead(1.4), t2);
-  ae2.update(overhead(0.3), t2 += 200);
-  const r2 = ae2.update(overhead(1.4), t2 += 500);
-  check('非胸前高度不计数', r2.reps.clap === 0, `clap=${r2.reps.clap}`);
-
-  // 抱臂时两腕也很近，不能被当成鼓掌
-  const crossedSig = (hc) => mkSig({
-    armPose: {
-      elev_L: 100, elev_R: 100, reach_L: 0.3, reach_R: 0.3, hands_close: hc,
-      crossed: true, on_hips: false, open_wide: false, chest_height: true,
-    },
-  });
-  const ae3 = new ActionEngine();
-  let t3 = 0;
-  ae3.update(crossedSig(1.4), t3);
-  ae3.update(crossedSig(0.3), t3 += 200);
-  const r3 = ae3.update(crossedSig(1.4), t3 += 500);
-  check('抱臂不计鼓掌', r3.reps.clap === 0 && r3.gates.clap === false, `clap=${r3.reps.clap} gate=${r3.gates.clap}`);
-}
-
 // —— 13. 可见性门控：看不见的点不能参与计算 ——
 console.log('\n[13] 可见性门控');
 {
+  // 动作层只吃姿态判定需要的量；这里验证 NaN/低可见度不会被当成证据。
+  const mkSig = (o = {}) => ({
+    ok: true, knee_pick: 170, elbow_pick: 170, uprightness: 0.95, leg_vertical: 1.3,
+    legs_visible: true, hip_knee_drop: 0, arm: {}, armPose: {}, extrapolated: [], ...o,
+  });
   const withVis = (kp, visMap) => kp.map((p, i) => {
     const name = ['nose', 'shoulder_L', 'shoulder_R', 'elbow_L', 'elbow_R', 'wrist_L', 'wrist_R',
       'hip_L', 'hip_R', 'knee_L', 'knee_R', 'ankle_L', 'ankle_R'][i];
@@ -534,13 +338,14 @@ console.log('\n[13] 可见性门控');
   // 腿不可见不再驱动任何计数门控（深蹲已下线），但也不能把 NaN 当成「站/坐」的证据
   check('leg_vertical=NaN → 不判任何姿态', r.postureId === null, `posture=${r.postureId}`);
 
-  // 腕不可见：举手/抱臂/鼓掌都不能成立
+  // 腕不可见：举手与手臂类信号都不能成立
   const se2 = new SignalEngine();
   const s2 = se2.update(person(withVis(standKp, { wrist_L: 0.05, wrist_R: 0.05 })), 1000);
   check('腕不可见 → 不算举手', s2.arm.any_raised === false);
   check('腕不可见 → elev=NaN', Number.isNaN(s2.armPose.elev_L), `elev=${s2.armPose.elev_L}`);
-  check('腕不可见 → 不算抱臂', s2.armPose.crossed === false);
-  check('腕不可见 → 不算鼓掌高度', s2.armPose.chest_height === false);
+  check('已下线动作的信号字段不再输出',
+    !('crossed' in s2.armPose) && !('on_hips' in s2.armPose) && !('chest_height' in s2.armPose),
+    Object.keys(s2.armPose).join(','));
 
   // 膝/踝不可见时，2D 膝角不能继续拿漂移坐标算（滤波又会把上一次的值留住）。
   // 这正是「腿被桌子挡住却被判成下蹲」的来源。
@@ -602,36 +407,6 @@ console.log('\n[13] 可见性门控');
   let rLevel = null;
   for (let i = 0; i < 12; i++) rLevel = aeLevel.update(levelSig, 1000 + i * 100);
   check('躯干接近水平 → 不判上半身姿态', rLevel.postureId === null, `posture=${rLevel.postureId}`);
-}
-
-// —— 14. 抱臂判定要抗转身 ——
-console.log('\n[14] 抱臂抗转身');
-{
-  // 面朝镜头：被识别者的左手出现在画面右侧（x 更大）
-  const facing = (wl, wr) => [
-    [100, 50, 1], [110, 100, 1], [90, 100, 1], [115, 150, 1], [85, 150, 1], wl, wr,
-    [108, 220, 1], [92, 220, 1], [110, 300, 1], [90, 300, 1], [112, 380, 1], [88, 380, 1],
-  ];
-  const seA = new SignalEngine();
-  const normal = seA.update(person(facing([120, 160, 1], [80, 160, 1])), 1000);
-  check('面朝镜头·正常 → 不算抱臂', normal.armPose.crossed === false);
-
-  const seB = new SignalEngine();
-  const crossA = seB.update(person(facing([80, 160, 1], [120, 160, 1])), 1000);
-  check('面朝镜头·交叉 → 抱臂', crossA.armPose.crossed === true);
-
-  // 背对镜头：被识别者的左手出现在画面左侧（x 更小）
-  const back = (wl, wr) => [
-    [100, 50, 1], [90, 100, 1], [110, 100, 1], [85, 150, 1], [115, 150, 1], wl, wr,
-    [92, 220, 1], [108, 220, 1], [90, 300, 1], [110, 300, 1], [88, 380, 1], [112, 380, 1],
-  ];
-  const seC = new SignalEngine();
-  const backNormal = seC.update(person(back([80, 160, 1], [120, 160, 1])), 1000);
-  check('背对镜头·正常 → 不算抱臂', backNormal.armPose.crossed === false);
-
-  const seD = new SignalEngine();
-  const backCross = seD.update(person(back([120, 160, 1], [80, 160, 1])), 1000);
-  check('背对镜头·交叉 → 抱臂', backCross.armPose.crossed === true);
 }
 
 // —— 15. knee_pick 单侧无效时回退 ——
@@ -774,9 +549,8 @@ console.log('\n[18b] 双手高举');
     armPose: {
       elev_L: 10, elev_R: 10, elev_torso_L: 10, elev_torso_R: 10,
       reach_L: 0.6, reach_R: 0.6, hands_close: 2.0,
-      crossed: false, on_hips: false, open_wide: false, chest_height: false, has_world: false,
+      open_wide: false, has_world: false,
     },
-    wave: { L: 0, R: 0, amp: 0 },
     ...o,
   });
 
@@ -886,24 +660,7 @@ console.log('\n[20] 手部信号扩展');
 // —— 21. 回归：代码审查发现 ——
 console.log('\n[21] 回归（审查修复）');
 {
-  // 21.1 叉腰：肘被遮挡时不能因为"测不出"就否定真叉腰
-  const mk = (elbow, vis) => [
-    [100, 50, 1],
-    [90, 100, 1], [110, 100, 1],
-    [elbow[0], elbow[1], vis], [140, 165, 1],
-    [95, 215, 1], [105, 215, 1],
-    [92, 220, 1], [108, 220, 1],
-    [90, 300, 1], [110, 300, 1],
-    [88, 380, 1], [112, 380, 1],
-  ];
-  const hipsVisible = new SignalEngine().update(person(mk([60, 165], 1)), 1000);
-  check('真叉腰（肘可见）→ on_hips', hipsVisible.armPose.on_hips === true);
-  // 左肘被遮挡且坐标漂到中线：不能因此判成"不是叉腰"
-  const hipsOccluded = new SignalEngine().update(person(mk([95, 180], 0.1)), 1000);
-  check('真叉腰但肘被遮挡 → 仍判叉腰（不因测不出而否定）',
-    hipsOccluded.armPose.on_hips === true);
-
-  // 21.2 举手/挥手一致性：挥手必须蕴含举手（同一套 2D/3D 选择）
+  // 21.1 举手：3D 与 2D 冲突时以 3D 为准（同一套逐侧选择）
   const mkSig = (o = {}) => ({
     ok: true, knee_pick: 170, elbow_pick: 170, uprightness: 0.95, leg_vertical: 1.3,
     arm: {
@@ -913,30 +670,16 @@ console.log('\n[21] 回归（审查修复）');
     armPose: {
       elev_L: 170, elev_R: 170, elev_torso_L: 95, elev_torso_R: 95,
       reach_L: 0.6, reach_R: 0.6, hands_close: 2.0,
-      crossed: false, on_hips: false, open_wide: false, chest_height: false, has_world: true,
+      open_wide: false, has_world: true,
     },
-    wave: { L: 4, R: 0, amp: 0.6 },
     ...o,
   });
   const ae = new ActionEngine();
   let t = 0; let r = null;
   for (let i = 0; i < 8; i++) r = ae.update(mkSig(), t += 100);
   check('3D 未举手 + 2D 举手 → armRaised=false（以 3D 为准）', r.flags.armRaised === false);
-  check('挥手也以 3D 为准 → waving=false（不再出现挥手不举手）', r.flags.waving === false);
-
-  // 3D 也举手时，挥手正常成立
-  const ae2 = new ActionEngine();
-  let t2 = 0; let r2 = null;
-  for (let i = 0; i < 8; i++) {
-    r2 = ae2.update(mkSig({
-      arm: {
-        any_raised: true, any_raised3d: true, raised_L: true, raised_R: true,
-        raised3d_L: true, raised3d_R: true, head_near_L: false, head_near_R: false,
-      },
-      armPose: { ...mkSig().armPose, elev_torso_L: 10, elev_torso_R: 10 },
-    }), t2 += 100);
-  }
-  check('3D 举手 + 挥手 → 两者都成立', r2.flags.armRaised === true && r2.flags.waving === true);
+  check('已下线动作的 flag 不再输出', !('waving' in r.flags) && !('crossed' in r.flags),
+    Object.keys(r.flags).join(','));
 
   // 21.3 手势去抖：连续 streak 次命中才切换，但 unknown 跳过、不清零
   const st = new HandShapeStabilizer({ streak: 3, keepMs: 1000 });
@@ -1014,12 +757,10 @@ console.log('\n[22] 拿取与手臂扩展');
     armPose: {
       elev_L: 90, elev_R: 170, elev_torso_L: 90, elev_torso_R: 170,
       reach_L: 1.6, reach_R: 0.84, reach_head_L: 2, reach_head_R: 2,
-      hands_close: 2.0, crossed: false, on_hips: false, open_wide: false,
-      chest_height: false, has_world: false,
+      hands_close: 2.0, open_wide: false, has_world: false,
       extend_L: true, extend_R: false, azimuth_L: 0, azimuth_R: 170,
-      arm_front_L: true, arm_front_R: false, arm_side_L: false, arm_side_R: false,
+      point_dir_L: true, point_dir_R: false,
     },
-    wave: { L: 0, R: 0, amp: 0 },
     ...o,
   });
   const hands = (l, r) => ({ L: l, R: r });
@@ -1045,7 +786,7 @@ console.log('\n[22] 拿取与手臂扩展');
     armPose: {
       ...mkSig().armPose,
       reach_L: 0.9, extend_L: false, elev_L: 160,
-      arm_front_L: false, arm_side_L: false,
+      point_dir_L: false,
     },
   });
   for (let i = 0; i < 6; i++) r3 = ae3.update(carried, t3 += 100, hands('fist', null));
@@ -1080,7 +821,7 @@ console.log('\n[22] 拿取与手臂扩展');
     armPose: {
       ...mkSig().armPose,
       extend_R: true, reach_R: 1.6,
-      arm_front_L: true, arm_front_R: false, arm_side_L: false, arm_side_R: false,
+      point_dir_L: true, point_dir_R: false,
     },
   });
   const ae4c = new ActionEngine();
@@ -1143,23 +884,6 @@ console.log('\n[22] 拿取与手臂扩展');
   let t8c = 0; let r8c;
   for (let i = 0; i < 6; i++) r8c = ae8c.update(mkSig(), t8c += 100, hands('open', 'fist'));
   check('伸出侧手张开 + 另一侧握拳 → 仍算伸手', r8c.flags.reaching === true);
-
-  // 前平举 / 侧平举
-  const frontSig = mkSig({
-    armPose: { ...mkSig().armPose, arm_front_L: true, arm_side_L: false },
-  });
-  const ae9 = new ActionEngine();
-  let t9 = 0; let r9;
-  for (let i = 0; i < 5; i++) r9 = ae9.update(frontSig, t9 += 100, hands('open', null));
-  check('方位角在正前方 → 前平举', r9.flags.armFront === true);
-  check('方位角在正前方 → 不是侧平举', r9.flags.armSide === false);
-
-  // 走路摆臂的瞬时命中：一帧真、随后恢复，不能闪出「前平举」
-  const ae10 = new ActionEngine();
-  let t10 = 0; let r10;
-  r10 = ae10.update(frontSig, t10 += 100, hands('open', null));
-  r10 = ae10.update(mkSig(), t10 += 100, hands('open', null));
-  check('前平举瞬时命中不输出（需保持 300ms）', r10.flags.armFront === false);
 }
 
 // —— 23. PhaseSequence 原语（拿取状态机的地基）——
@@ -1232,8 +956,8 @@ console.log('\n[23] PhaseSequence');
   check('releaseMs=0 保持旧行为：张开 1 帧即可再计', f.count === 2, `count=${f.count}`);
 }
 
-// —— 24. 前平举 / 侧平举：方位角必须配「手臂接近水平」——
-console.log('\n[24] 平举方位');
+// —— 24. 指向的方向判据：方位角必须配「手臂接近水平」——
+console.log('\n[24] 指向方位');
 {
   // 2D 腕点放在肩高度：平举时腕与肩同高，这是真实投影的几何关系；
   // 旧的合成数据把腕放在 y=200（髋旁），和 world 里「水平前伸」自相矛盾。
@@ -1259,19 +983,17 @@ console.log('\n[24] 平举方位');
 
   // 自然下垂：腕在肩正下方 → 水平分量≈0，方位角无意义
   const hang = new SignalEngine().update(person2(mkWorld([-0.16, 0.0, 0], [0.16, 0.0, 0])), 1000);
-  check('自然下垂 → 不算前平举', hang.armPose.arm_front_L === false,
+  check('自然下垂 → 不算指向方向', hang.armPose.point_dir_L === false,
     `elev_torso=${hang.armPose.elev_torso_L?.toFixed(0)}`);
-  check('自然下垂 → 不算侧平举', hang.armPose.arm_side_L === false);
 
-  // 侧平举：臂水平、朝正侧方（x 方向外展）
+  // 侧方（x 方向外展）：方位角接近 ±90°，算「朝侧方」
   const side = new SignalEngine().update(person2(mkWorld([-0.62, -0.48, 0], [0.62, -0.48, 0])), 1000);
-  check('水平侧展 → 侧平举', side.armPose.arm_side_L === true,
+  check('水平侧展 → 方向判据成立', side.armPose.point_dir_L === true,
     `azim=${side.armPose.azimuth_L?.toFixed(0)} elev=${side.armPose.elev_torso_L?.toFixed(0)}`);
-  check('水平侧展 → 不是前平举', side.armPose.arm_front_L === false);
 
-  // 前平举：臂水平、朝正前方（z 负方向）
+  // 正前方（z 负方向）
   const front = new SignalEngine().update(person2(mkWorld([-0.16, -0.48, -0.5], [0.16, -0.8, -0.5])), 1000);
-  check('水平前伸 → 前平举', front.armPose.arm_front_L === true,
+  check('水平前伸 → 方向判据成立', front.armPose.point_dir_L === true,
     `azim=${front.armPose.azimuth_L?.toFixed(0)} elev=${front.armPose.elev_torso_L?.toFixed(0)}`);
 
   // 3D 方位角说「水平前伸」、2D 腕却垂在髋旁：走路摆臂的真实形态，不能判成前平举
@@ -1280,7 +1002,7 @@ console.log('\n[24] 平举方位');
     kp: kpHang, kp_world: mkWorld([-0.16, -0.48, -0.5], [0.16, -0.8, -0.5]),
     kp_raw: [], bbox: [0, 0, 1, 1], scale: 120, score: 0.92,
   }, 1000);
-  check('3D 说水平但 2D 腕在髋旁 → 不算前平举', hang2.armPose.arm_front_L === false,
+  check('3D 说水平但 2D 腕在髋旁 → 方向判据不成立', hang2.armPose.point_dir_L === false,
     `elev_torso=${hang2.armPose.elev_torso_L?.toFixed(0)} wristY=${hang2.kp[5][1]}`);
 
   // 腕低于肩 0.5 躯干长的门限必须走 profile（以前写死 0.4）：默认挡掉，放宽到 0.6 才放行。
@@ -1290,12 +1012,12 @@ console.log('\n[24] 平举方位');
     kp_raw: [], bbox: [0, 0, 1, 1], scale: 120, score: 0.92,
   };
   const lowDefault = new SignalEngine().update(lowPerson, 1000);
-  check('腕低于肩 0.5 躯干长 → 默认 wristMaxDrop=0.4 挡掉', lowDefault.armPose.arm_front_L === false);
+  check('腕低于肩 0.5 躯干长 → 默认 wristMaxDrop=0.4 挡掉', lowDefault.armPose.point_dir_L === false);
   const lowRelaxed = new SignalEngine({
     signals: { arm: { azimuth: { wristMaxDrop: 0.6 } } },
   }).update(lowPerson, 1000);
   check('profile 把 wristMaxDrop 放宽到 0.6 → 同一帧成立（阈值不再写死）',
-    lowRelaxed.armPose.arm_front_L === true);
+    lowRelaxed.armPose.point_dir_L === true);
 }
 
 // —— 22. R3：3D 信号（角度 / 直立度 / 腿竖直 / 比值）与 2D 退回 ——
@@ -1422,43 +1144,6 @@ console.log('\n[24] 遮挡外推与周期');
   check('膝角速度符号为负', sv.knee_vel < 0, `${sv.knee_vel?.toFixed(0)} deg/s`);
   check('速度量级合理（>50°/s）', Math.abs(sv.knee_vel) > 50);
 
-  // 24.3 自适应周期
-  const rc = new RepCounter({
-    down: 100, up: 150, minCycleMs: 600, minHalfMs: 120,
-    adaptiveMs: true, adaptiveWindow: 5, adaptiveMinRatio: 0.5,
-  });
-  rc.update(90, 0); rc.update(170, 300);      // 冷启动门槛 600×0.5=300 → 计 1
-  rc.update(90, 600); rc.update(170, 900);    // 计 2，历史 [300,300]
-  rc.update(90, 1200); rc.update(170, 1450);  // 250ms ≥ max(120,150) → 计 3
-  check('有历史后按中位数放行更快的半程', rc.count === 3, `count=${rc.count}, med=${rc.medianHalfMs}`);
-  rc.update(90, 3000); rc.update(170, 3140);  // 140ms：≥120 但 <150 → 抖动
-  check('比历史节奏明显过快 → 不计数', rc.count === 3, `count=${rc.count}`);
-
-  const slow = new RepCounter({
-    down: 100, up: 150, minCycleMs: 600, minHalfMs: 120,
-    adaptiveMs: true, adaptiveWindow: 5, adaptiveMinRatio: 0.5,
-  });
-  slow.update(90, 0); slow.update(170, 1000);   // 历史 [1000]
-  slow.update(90, 1500); slow.update(170, 1900); // 400ms < 1000×0.5
-  check('比历史节奏快一倍以上 → 拒绝', slow.count === 1, `count=${slow.count}`);
-
-  // 24.4 外推期间冻结计数（不是暂停相位，更不是 abort）
-  const seSig = new SignalEngine();
-  const base = seSig.update(person(standKp), 0);
-  const mk = (close, ext, t) => ({
-    ...base, ts: t, extrapolated: ext,
-    armPose: { ...base.armPose, chest_height: true, hands_close: close },
-  });
-  // 一次鼓掌 = 合手（< down）→ 张开（> up）
-  const ae = new ActionEngine();
-  ae.update(mk(0.2, [], 0), 0);
-  const r1 = ae.update(mk(2.0, [], 1500), 1500);
-  check('无外推 → 正常计 1', r1.reps.clap === 1, `clap=${r1.reps.clap}`);
-  const ae2 = new ActionEngine();
-  ae2.update(mk(0.2, [], 0), 0);
-  const r2 = ae2.update(mk(2.0, ['wrist_L'], 1500), 1500);
-  check('外推期间不计数', r2.reps.clap === 0 && r2.countBlocked.clap === true,
-    `clap=${r2.reps.clap} blocked=${r2.countBlocked.clap}`);
 }
 
 // —— 25. 分布统计（R3 正/侧面重合度的口径）——
@@ -1498,8 +1183,8 @@ console.log('\n[26] 上半身构图');
     `leg_v=${s.leg_vertical}`);
   // 髋几乎不可见时躯干轴不成立：不能拿「猜出来的髋」判上半身朝向
   check('髋不可见 → upper_body=false', s.upper_body === false);
-  check('髋不可见时不判叉腰（腕贴"猜出来的髋"不算）', s.armPose.on_hips === false);
-  check('胸前高度仍可用（髋按肩下方一个躯干长补）', s.armPose.chest_height === true);
+  check('髋不可见时不再输出叉腰/胸前高度字段',
+    !('on_hips' in s.armPose) && !('chest_height' in s.armPose));
 
   // 同一构图下举手也要成立——这是这类机位最常用的动作
   const raisedKp = upperKp.map((p, i) => (i === 5 ? [220, 60, 0.9] : p));

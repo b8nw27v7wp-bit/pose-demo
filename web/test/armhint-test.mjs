@@ -271,16 +271,13 @@ const tunedParams = resolveParams({
       carry: { maxReach: 1.0 },
       azimuth: { frontMax: 25, sideMin: 65, minElev: 50, maxElev: 135, minReach: 0.7, wristMaxDrop: 0.3 },
       openWide: { minElev: 45, maxElev: 135, minReach: 0.75 },
-      crossed: { ySpan: 0.9 },
-      onHips: { maxDist: 0.5, elbowFlare: 0.3 },
     },
   },
   actions: {
     holds: {
       arm: 500, handFace: 500, oilSample: 700, oilSampleMaxGap: 300,
       drainSample: 800, drainSampleMaxGap: 600,
-      reach: 200, carry: 400, point: 300, open: 450, crossed: 350,
-      hips: 450, front: 350, side: 350,
+      reach: 200, carry: 400, point: 300, open: 450,
     },
   },
 });
@@ -331,20 +328,14 @@ check('指向用生效的腕高门（0.3 躯干长）',
   && !needOf('point').includes('≤0.4 躯干长'),
   needOf('point'));
 
-check('张开双臂/抱臂/叉腰用生效阈值',
+check('张开双臂用生效阈值',
   needOf('arms_open').includes('45°~135°')
-  && needOf('arms_open').includes('>0.75 躯干长')
-  && needOf('crossed').includes('±0.9 躯干')
-  && needOf('hips').includes('<0.5 躯干长')
-  && needOf('hips').includes('>0.3'),
-  `${needOf('arms_open')} | ${needOf('crossed')} | ${needOf('hips')}`);
+  && needOf('arms_open').includes('>0.75 躯干长'),
+  needOf('arms_open'));
 
-check('前/侧平举用生效的方位角与腕高门',
-  needOf('arm_front').includes('方位角 ≤25°')
-  && needOf('arm_side').includes('|方位角| >65°')
-  && needOf('arm_front').includes('腕低于肩 ≤0.3 躯干长')
-  && !needOf('arm_front').includes('≤0.4 躯干长'),
-  `${needOf('arm_front')} | ${needOf('arm_side')}`);
+check('已下线动作不在提示表里',
+  ['wave', 'crossed', 'hips', 'arm_front', 'arm_side'].every((id) => !tunedHints.byId[id]),
+  Object.keys(tunedHints.byId).join(','));
 
 check('举手用生效的 raisedMargin/保持窗',
   needOf('arm_raised').includes('>0.2 躯干长') && needOf('arm_raised').includes('保持 500ms'),

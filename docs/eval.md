@@ -248,7 +248,7 @@ node web/test/evaluate.mjs --input eval-data/a.jsonl --autolabel --out eval-data
 ```
 
 - **只产出正例**：姿态、手臂 flag、计数周期（计数段带 `count`；起点取本周期最早能观测到的
-  起步相位帧——鼓掌/历史标签是 `down`，拿取是 `reach`）。
+  起步相位帧——拿取的起步相位是 `reach`）。
 - 合并窗口 500 ms、丢弃短于 300 ms 的碎片，把 Hold/streak 造成的 1~2 帧断裂接回去。
 - **多人导出逐 track 生成**：草稿段带 `track` 字段（与 labels 的 `track` 同口径），
   `--timeline` 也逐 track 各出一张表；不会再把主目标换人前后的两段拼进同一条时间线。
@@ -261,7 +261,7 @@ node web/test/evaluate.mjs --input eval-data/a.jsonl --autolabel --out eval-data
 
 ```json
 {
-  "name": "clap-side-01",
+  "name": "grasp-side-01",
   "camera": "side",
   "subject": "甲",
   "lighting": "顺光",
@@ -269,10 +269,10 @@ node web/test/evaluate.mjs --input eval-data/a.jsonl --autolabel --out eval-data
   "scene": ["back", "occluded"],
   "segments": [
     { "action": "stand",  "startSec": 0.0,  "endSec": 2.0 },
-    { "action": "clap",   "startSec": 2.1,  "endSec": 5.0, "count": 3, "tol": 0 },
+    { "action": "grasp",  "startSec": 2.1,  "endSec": 5.0, "count": 3, "tol": 0 },
     { "action": "stand",  "startSec": 5.2,  "endSec": 7.0 },
     { "action": "armRaised", "startFrame": 70, "endFrame": 92 },
-    { "action": "!onHips", "startSec": 7.5, "endSec": 9.0 },
+    { "action": "!carrying", "startSec": 7.5, "endSec": 9.0 },
     { "action": "noArm",   "startSec": 9.0, "endSec": 12.0 },
     { "action": "abstain", "startSec": 12.0, "endSec": 14.0 },
     { "action": "upper_lean", "startSec": 14.2, "endSec": 16.0, "scene": ["upper-body"] }
@@ -338,7 +338,7 @@ node web/test/evaluate.mjs --input eval-data/a.jsonl --autolabel --out eval-data
 （`legs_trusted=false`）时弃权，不会硬判。坐与蹲只能靠腿竖直比分，标注时要互配反例。后两个只用于上半身构图，标注时按「躯干直立/前倾」标，不要拿它们当站/坐 |
 | 手臂 | `armRaised` / `bothHandsUp` / `waving` / `crossed` / `onHips` / `armsOpen` / `handAtHead` / `oilSample` / `drainSample` / `reaching` / `carrying` / `operating` / `near_equipment` / `pointing` / `armFront` / `armSide`（也接受 id `drain_sample`） |
 | 上下文 | `near_equipment` 是上下文事件（人在设备旁），**不能**和 `operating` 互相替代 |
-| 计数 | `grasp`（`clap` 仅用于历史数据/旧标签；`squat` / `pushup` 已下线）|
+| 计数 | `grasp`（`clap` / `squat` / `pushup` 都已整套删除，不再接受这些标签）|
 | 手势 | `gesture` —— 另给 `hand`（`L` / `R` / `any`）与 `shape`（`fist` / `open` / `victory` / `pointing` / `thumbs_up` / `ok` / `gun` / `rock`） |
 | 复合反例 | `none` —— 姿态和手臂都不得出现（人不在场 / 完全无动作） |
 | 手臂反例 | `noArm` —— 姿态不限，但不得出现任何手臂动作 |
@@ -665,7 +665,7 @@ node web/test/evaluate.mjs --dir eval-data --fit --report eval-data/report.md
 - 按动作查 `evaluate.mjs` 的 `SIGNALS_FOR`：例如举手看 `elev_torso_*` 的分位，
   操作设备看 `reach_*` 与设备 ROI/检测框的命中率。
 - 阈值不要贴着分位写，按比例留 10% 余量，否则滤波器稍慢一点就漏。
-- 已下线动作（鼓掌/前平举/侧平举/叉腰/抱臂/挥手）的分位示例不再维护。
+- 已删除动作（鼓掌/前平举/侧平举/叉腰/抱臂/挥手）的分位桶不再生成；它们的标签会被当成未知动作。
 - 深蹲/俯卧撑的阈值拟合已随动作下线（`actions.reps.squat|pushup` 不再存在）
 - **蹲下（`crouch`）的阈值仍手动定**：`--fit-out` 还没有 `crouch.kneeLt / legVerticalLt` 的映射
   （蹲/坐/跪的分位互相重叠，背身 2D 膝角又会被压扁）；先补全身蹲姿标注，再按
@@ -696,7 +696,6 @@ node web/test/evaluate.mjs --dir eval-data --fit --fit-out /tmp/fitness-fit.json
 | `sit.kneeLt` / `sit.legVerticalLt` | 对应 `p95` | P95 + margin |
 | `stand/sit.uprightnessGt`、`stand.legVerticalGt` | 对应 `p5` | P5 − margin |
 | ~~`crouch.*`~~ | — | 暂不自动拟合，见上面「蹲下的阈值仍手动定」 |
-| `reps.clap.down/up` | `clap_baseline/hands_close.p5/p95` | P5 − / P95 + margin（历史标签；新数据不再标鼓掌） |
 | ~~`reps.squat.*` / `reps.pushup.*` / `gates.*`~~ | — | 动作已下线，不再拟合 |
 | `signals.arm.elevTorso.raised` | `armRaised/elev_torso_L/R.p95` | 取两侧**较低** P95 + margin（上限型） |
 | `signals.arm.extend.minReach` | `reaching/reach_L/R.p5` | 取两侧**较高** P5 − margin（下限型） |
@@ -935,8 +934,8 @@ node scripts/replay-consistency.mjs xxx.jsonl --profile web/profiles/pilot-panel
 这几条是跑合成数据时暴露出来的，直接影响你怎么录、怎么标：
 
 1. **反例必须成对**。正例动作（举手/伸手/持物/指向/操作设备/拿取）都要配
-   「没做这个动作」的反例段，否则 precision 永远是 1。已下线动作（叉腰/抱臂/挥手/
-   前平举/侧平举/鼓掌）的判定与信号仍保留在引擎里供历史数据评估，但不是新标注的采集目标。
+   「没做这个动作」的反例段，否则 precision 永远是 1。已删除动作（叉腰/抱臂/挥手/
+   前平举/侧平举/鼓掌）的判定、信号与阈值都不再存在，旧标签会被当成未知动作。
 2. **`--timeline` 是你标注时的主工具**，不是评估工具。录完先跑：
    ```bash
    node web/test/evaluate.mjs --input eval-data/a.jsonl --timeline --every 5

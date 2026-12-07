@@ -197,16 +197,8 @@ export function fitToParams(fit, { margin = 0.1 } = {}) {
   const sitLv = take('sit', 'leg_vertical');
   if (sitLv) set('actions.posture.sit.legVerticalLt', ratio(upper(sitLv)));
 
-  // —— 计数：down 低、up 高；成对校验，避免拟合出永远触发不了的区间
-  const clap = take('clap_baseline', 'hands_close');
-  if (clap) {
-    const down = ratio(lower(clap));
-    const up = ratio(upper(clap));
-    if (pair('clap', down, up)) {
-      set('actions.reps.clap.down', down);
-      set('actions.reps.clap.up', up);
-    }
-  }
+  // —— 计数类：目前只剩拿取（grasp），没有可以按分位翻译的连续阈值；
+  // 鼓掌的 down/up 已随动作整套删除，别再把 clap 参数加回来。
 
   // —— 手臂：两侧信号要合起来看，不能各自拍脑袋
   // raised 是上限型（elev < raised）：取两侧**较低**的 P95。
@@ -227,7 +219,7 @@ export function fitToParams(fit, { margin = 0.1 } = {}) {
   const untranslated = usable.filter((k) => !queried.has(k));
   if (!Object.keys(params).length && untranslated.length) {
     warnings.push(`没有可自动转换的阈值：${untranslated.length} 个分位桶不在 v1 映射里`
-      + '（只覆盖 stand / sit / clap / armRaised / reaching），请人工按分位表填写');
+      + '（只覆盖 stand / sit / armRaised / reaching），请人工按分位表填写');
   }
 
   return { params, warnings, sources };

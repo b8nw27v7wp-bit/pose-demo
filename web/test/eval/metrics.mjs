@@ -616,9 +616,6 @@ const SIGNALS_FOR = {
   upper_lean: ['uprightness'],
   armRaised: ['elev_L', 'elev_R', 'elev_torso_L', 'elev_torso_R'],
   bothHandsUp: ['elev_L', 'elev_R', 'elev_torso_L', 'elev_torso_R', 'reach_L', 'reach_R'],
-  waving: ['elev_L', 'elev_R', 'wave_flips', 'wave_amp'],
-  crossed: ['hands_close', 'elev_L', 'elev_R'],
-  onHips: ['reach_L', 'reach_R', 'hands_close'],
   armsOpen: ['elev_L', 'elev_R', 'reach_L', 'reach_R'],
   handAtHead: ['reach_head_L', 'reach_head_R'],
   // 油样取样：腕-鼻距离 + 3D 方位角（无 3D 时方位角为 NaN，退化成纯距离）。
@@ -633,15 +630,12 @@ const SIGNALS_FOR = {
   reaching: ['reach_L', 'reach_R', 'elev_L', 'elev_R'],
   carrying: ['reach_L', 'reach_R'],
   pointing: ['reach_L', 'reach_R', 'elev_torso_L', 'elev_torso_R', 'azimuth_body_L', 'azimuth_body_R'],
-  armFront: ['elev_torso_L', 'elev_torso_R', 'azimuth_body_L', 'azimuth_body_R'],
-  armSide: ['elev_torso_L', 'elev_torso_R', 'azimuth_L', 'azimuth_R'],
   // 操作设备：ROI/设备框命中不是标量信号，失败时先用 reach/elev 判断「手是否伸出/抬高」；
   // 具体 gate（not_near/no_grip/...）仍在导出帧的 signals.operating_gate* 里。
   operating: ['reach_L', 'reach_R', 'elev_L', 'elev_R'],
   // 上下文事件：人体框与设备区域的重叠比例直接决定成立与否。
   nearEquipment: ['near_equipment_overlap'],
   grasp: ['reach_L', 'reach_R', 'elev_L', 'elev_R'],
-  clap: ['hands_close'],
   [NO_ARM]: ['elev_L', 'elev_R', 'hands_close', 'reach_L', 'reach_R'],
 };
 
@@ -885,7 +879,7 @@ export function evaluateClip(frames, labels, timeline, opts = {}) {
     }
 
     if (REP_IDS.includes(action)) {
-      // 计数类：正例比较增量与期望次数；反例（!clap）期望 0，多出来的都算 FP。
+      // 计数类：正例比较增量与期望次数；反例（!拿取）期望 0，多出来的都算 FP。
       // 反例只要求「窗口内没有新增」：计数器在窗口内被重置（主目标丢失/换 track）时
       // got 可能为负，负增量不是误报，不能因为 |got| > 0 判失败。
       const got = repDelta(tline, action, range);
@@ -911,7 +905,7 @@ export function evaluateClip(frames, labels, timeline, opts = {}) {
     const hits = intervals.filter((r) => overlaps(r, range));
     const hit = hits.length > 0;
     // none 声称「什么都不该发生」，所以窗口内的计数增量也要算误报。
-    // 手臂反例（!onHips）不背这个锅：它只声明手臂状态，不声明有没有深蹲。
+    // 手臂反例（!持物）不背这个锅：它只声明手臂状态，不声明有没有误计数。
     const repFalseAlarms = action === NO_ACTIVITY ? repDeltas(tline, range) : null;
     const repViolated = !!repFalseAlarms && Object.values(repFalseAlarms).some((n) => n > 0);
     const pass = expect ? hit : (!hit && !repViolated);
@@ -943,7 +937,7 @@ export function evaluateClip(frames, labels, timeline, opts = {}) {
         // noArm 只追究手臂，站立与上下文事件都不算它的错
         r.fail.falseAlarms = culprits(tline, range, false, false);
       } else {
-        // 单动作反例（!onHips）：只有它自己算误报。
+        // 单动作反例（!持物）：只有它自己算误报。
         // 把同时成立的 stand 也记成 FP，会把 stand 的 precision 一起拉低 —— 那并不是 stand 判错了。
         r.fail.falseAlarms = [action];
       }
@@ -1140,7 +1134,7 @@ export function wilson(k, n, z = 1.96) {
 /**
  * 汇总成每动作一行。反例的误报归到**实际误报的动作**上，不记在 `none`/`noArm` 头上，
  * 否则每个动作的 precision 恒为 1（PLAN §13 R1）。
- * 计数误报有两个来源：`!clap` 这类反例段（got 直接记 FP），以及 `none` 段窗口内的增量。
+ * 计数误报有两个来源：`!拿取` 这类反例段（got 直接记 FP），以及 `none` 段窗口内的增量。
  */
 export function summarize(clipResults) {
   const byAction = new Map();

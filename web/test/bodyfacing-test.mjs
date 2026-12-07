@@ -270,16 +270,13 @@ console.log('\n[4] 动作层：背身的前伸/指向用身体前方的「前」
     armPose: {
       elev_L: 90, elev_R: 170, elev_torso_L: 90, elev_torso_R: 170,
       reach_L: 1.6, reach_R: 0.84, reach_head_L: 2, reach_head_R: 2,
-      hands_close: 2.0, crossed: false, on_hips: false, open_wide: false,
-      chest_height: false, has_world: true,
+      hands_close: 2.0, open_wide: false, has_world: true,
       extend_L: true, extend_R: false,
       azimuth_L: 180, azimuth_R: 0,
       azimuth_body_L: 0, azimuth_body_R: 180,
-      arm_front_L: false, arm_front_R: false,
-      arm_front_body_L: true, arm_front_body_R: false,
-      arm_side_L: false, arm_side_R: false,
+      // 方向判据由信号层给：朝受试者自身前方或侧方（背身时用身体口径）
+      point_dir_L: true, point_dir_R: false,
     },
-    wave: { L: 0, R: 0, amp: 0 },
     ...o,
   });
   const hands = (l, r) => ({ L: l, R: r });
@@ -292,25 +289,22 @@ console.log('\n[4] 动作层：背身的前伸/指向用身体前方的「前」
 
   const backReach = run(mkSig());
   check('背身：手在身体前方（相机 180°）→ 指向成立', backReach.flags.pointing === true);
-  check('背身：臂伸出 → 前平举成立', backReach.flags.armFront === true);
+  // 前/侧平举已下线：flag 必须整个消失，而不是恒 false
+  check('前/侧平举 flag 已从输出里删除',
+    !('armFront' in backReach.flags) && !('armSide' in backReach.flags),
+    Object.keys(backReach.flags).join(','));
 
-  // 同样的相机方位（180°=远离相机），但身体朝向是正面时它是「身后」——不能算前平举。
+  // 同样的相机方位（180°=远离相机），但身体朝向是正面时它是「身后」——point_dir 为空。
   const behind = run(mkSig({
-    armPose: {
-      ...mkSig().armPose,
-      arm_front_L: false, arm_front_body_L: false,
-    },
+    armPose: { ...mkSig().armPose, point_dir_L: false },
   }));
-  check('身体前方不在相机正前方 → 不算前平举', behind.flags.armFront === false);
-  check('同一帧也不算指向', behind.flags.pointing === false);
+  check('身体前方不在相机正前方 → 不算指向', behind.flags.pointing === false);
 
-  // 旧信号对象没有 arm_front_body_*：退回相机版本（旧行为）
-  const legacyPose = { ...mkSig().armPose };
-  delete legacyPose.arm_front_body_L;
-  delete legacyPose.arm_front_body_R;
-  const legacy = run(mkSig({ armPose: { ...legacyPose, arm_front_L: true } }));
-  check('旧信号没有 arm_front_body → 退回相机版本', legacy.flags.pointing === true
-    && legacy.flags.armFront === true);
+  // 旧信号对象里残留 arm_front_* 也不能把指向凑出来：只看 point_dir_*。
+  const legacy = run(mkSig({
+    armPose: { ...mkSig().armPose, arm_front_L: true, point_dir_L: false },
+  }));
+  check('旧的 arm_front_* 字段被忽略', legacy.flags.pointing === false);
 }
 
 console.log('\n[5] UI 文案与 profile 值域校验');

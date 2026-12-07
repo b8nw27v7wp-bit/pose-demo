@@ -21,10 +21,10 @@ const labels = {
   segments: [
     { action: 'stand', start: 0, end: 1000 },
     { action: 'stand', start: 1200, end: 2000 },
-    { action: 'clap', start: 3000, end: 4000, count: 3 },
+    { action: 'grasp', start: 3000, end: 4000, count: 3 },
     { action: 'none', start: 5000, end: 6000 },
     { action: 'noArm', start: 7000, end: 8000 },
-    { action: '!onHips', start: 9000, end: 9500 },
+    { action: '!carry', start: 9000, end: 9500 },
   ],
 };
 for (const n of ['a', 'b']) {
@@ -91,15 +91,15 @@ console.log('\n[1] validateManifest');
 console.log('\n[2] coverageReport');
 {
   const cov = await coverageReport(manifest, dir, {
-    actions: ['stand', 'clap'], minPos: 2, minNeg: 1, minSubjects: 2, minCameras: 2,
+    actions: ['stand', 'grasp'], minPos: 2, minNeg: 1, minSubjects: 2, minCameras: 2,
   });
   const stand = cov.rows.find((r) => r.action === 'stand');
-  const clap = cov.rows.find((r) => r.action === 'clap');
+  const grasp = cov.rows.find((r) => r.action === 'grasp');
   check('stand：2 段/人 × 2 份素材', stand.pos === 4 && stand.segs === 4, JSON.stringify(stand));
   check('stand：none 反例 2 段', stand.neg === 2);
-  check('clap：计数按 count 求和（3 × 2）', clap.pos === 6 && clap.segs === 2, JSON.stringify(clap));
+  check('grasp：计数按 count 求和（3 × 2）', grasp.pos === 6 && grasp.segs === 2, JSON.stringify(grasp));
   check('每动作人物/机位齐全', stand.subjects.length === 2 && stand.cameras.length === 2
-    && clap.subjects.length === 2 && clap.cameras.length === 2);
+    && grasp.subjects.length === 2 && grasp.cameras.length === 2);
   check('整体达标', cov.ok === true && cov.rows.every((r) => r.ok));
 
   const strict = await coverageReport(manifest, dir, {
@@ -108,9 +108,9 @@ console.log('\n[2] coverageReport');
   check('门槛抬高后不达标', strict.ok === false && strict.rows[0].ok === false);
 
   const arm = await coverageReport(manifest, dir, {
-    actions: ['onHips'], minPos: 0, minNeg: 1, minSubjects: 1, minCameras: 1,
+    actions: ['carry'], minPos: 0, minNeg: 1, minSubjects: 1, minCameras: 1,
   });
-  // none(2) + noArm(2) + !onHips(2)
+  // none(2) + noArm(2) + !carry(2)
   check('noArm / !动作 只记对应动作的反例', arm.rows[0].neg === 6, `neg=${arm.rows[0].neg}`);
 
   await writeFile(path.join(dir, 'c.labels.json'),
@@ -154,7 +154,7 @@ console.log('\n[2] coverageReport');
     segments: [
       { action: 'gesture', hand: 'L', shape: 'fist', start: 0, end: 1000 },
       { action: 'abstain', start: 0, end: 1000 },
-      { action: 'waving', start: 0, end: 1000 },
+      { action: 'arm_raised', start: 0, end: 1000 },
       { action: 'stand', start: 0, end: 1000 },
     ],
   }));
