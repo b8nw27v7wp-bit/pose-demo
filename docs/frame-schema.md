@@ -63,6 +63,8 @@
     "scale_source": "torso",
     "legs_visible": true,           // 膝角与腿竖直比都有值 **且腿几何可信**（false = 站/坐不可判）
     "upper_body": false,            // 肩+髋可信、腿不足：动作层据此判上半身直立/前倾
+    "body_evidence": false,         // 可信人体几何（躯干非水平/倒置、框形状过关、肩/髋非外推）；
+                                    // false 时动作层不判 handAtHead/armRaised/armsOpen/oilSample
     "knee_vel": -12.4,              // 角速度（度/秒）
     "angle_source": { "knee_L": "3d", "knee_R": "3d", "elbow_L": "2d", "...": "..." },
     // 本帧按最后速度外推的点。上肢末端（肘/腕）在外推 + 骨长约束生效（父关节可见、
@@ -131,7 +133,7 @@
     }
   },
   "actions": {                      // 规则层输出
-    "posture": "stand",             // stand|sit|crouch|upper_upright|upper_lean；腿/髋证据不足时为 null。躺卧已删除
+    "posture": "stand",             // stand|sit|crouch|upper_upright|upper_lean；腿/髋证据不足时为 null
     "flags": {
       "armRaised": false, "armsOpen": false, "bothHandsUp": false, "handAtHead": false,
       "oilSample": false, "drainSample": false,
@@ -149,9 +151,8 @@
       "operatingL": false, "operatingR": false,
       "nearEquipment": false
     },
-    "reps": { "grasp": 0 },             // 鼓掌/深蹲/俯卧撑计数已整套删除
+    "reps": { "grasp": 0 },             // 计数（拿取）
     // 判定不可靠的原因（不是动作）：低置信 / 外推 / 骨骼异常 / 角度坏点
-    // （side_switched 随深蹲/俯卧撑计数一起下线，不再产出）
     // 含义与对判定的影响见 docs/signals.md §三·九
     "unreliable": []
   },
@@ -184,7 +185,7 @@
       "body_yaw": 176.3,            // 可选：0=正对镜头，±180=背对
       "frozen": false,
       "flags": { "armRaised": false, "...": false },
-      "reps": { "grasp": 0 },             // 鼓掌/深蹲/俯卧撑计数已整套删除
+      "reps": { "grasp": 0 },             // 计数（拿取）
       // 该 track 被归属到的手（与帧级 hands 同结构；没有就是空数组）。
       // 几何（kp/scale）只在 persons[] 里存一份，这里不重复。
       "hands": [ { "handedness": "Left", "shape": "fist", "...": "..." } ],

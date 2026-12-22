@@ -1222,9 +1222,16 @@ export class SignalEngine {
       ? ratioW(distW('wrist_R', 'nose')) : NaN;
     const reachHeadL = pickRatio(head3dL, head2dL);
     const reachHeadR = pickRatio(head3dR, head2dR);
-    const headNearL = Number.isFinite(reachHeadL) && reachHeadL < C.arm.head.maxDist
+    // 鼻尖要在肩线以上：人低头看手里的东西时，腕-鼻距同样很小，但那是「低头凑手」不是
+    // 「手在头部」。真实素材实测（2026-12-18，xfmr 10.9–12.3s）：伏身作业时鼻尖落到
+    // 肩线以下（(鼻-肩中点)/躯干长 ≥ 0），腕贴脸也全被这道门挡掉。
+    const noseAboveShoulders = C.arm.head.noseAboveShoulder === false
+      || nose[1] < (shL[1] + shR[1]) / 2;
+    const headNearL = noseAboveShoulders && Number.isFinite(reachHeadL)
+      && reachHeadL < C.arm.head.maxDist
       && wristL[1] < shL[1] + C.arm.head.aboveShoulder * scale;   // 不能明显低于肩
-    const headNearR = Number.isFinite(reachHeadR) && reachHeadR < C.arm.head.maxDist
+    const headNearR = noseAboveShoulders && Number.isFinite(reachHeadR)
+      && reachHeadR < C.arm.head.maxDist
       && wristR[1] < shR[1] + C.arm.head.aboveShoulder * scale;
 
     // 3D 抬臂角判定举手：比 2D 稳，但只在 world 可用时生效
@@ -1234,8 +1241,11 @@ export class SignalEngine {
     // 逐侧、逐信号回退（docs/signals.md §一·五 规则 2）：
     // 3D 本帧有效就听 3D（俯拍时 2D 会把「前伸」当「举起」）；
     // 只有本帧 3D 无效（NaN：没有 world / 该侧世界点缺失 / 骨骼判不可靠）才退回 2D。
-    const raisedSelL = Number.isFinite(elevTorsoL) ? raised3dL : raisedL;
-    const raisedSelR = Number.isFinite(elevTorsoR) ? raised3dR : raisedR;
+    // 3D 说「举起」时还要过一道 2D 物理门：腕在画面里必须真的高于肩（raisedL/R，已含
+    // raisedMargin）。蹲/伏身时躯干前倾，手臂相对躯干像抬起（elev_torso < 75°），但腕
+    // 其实在肩下 0.3~0.7 躯干长——真实素材 18/28 个「举手」帧是这么误报的（2026-12-18）。
+    const raisedSelL = Number.isFinite(elevTorsoL) ? (raised3dL && raisedL) : raisedL;
+    const raisedSelR = Number.isFinite(elevTorsoR) ? (raised3dR && raisedR) : raisedR;
 
     // —— 操作设备（阀门/仪表）——
     // 判据是「手在设备区域 + 肩以下 + 臂没有自然垂着」。设备区域优先用检测器给出的
@@ -1495,10 +1505,15 @@ export class SignalEngine {
     const ow = C.arm.openWide;
     const elevCmpL = (useRatios && Number.isFinite(elevTorsoL)) ? elevTorsoL : elevL;
     const elevCmpR = (useRatios && Number.isFinite(elevTorsoR)) ? elevTorsoR : elevR;
+    // 2D 腕高门：张开双臂 = 双臂向两侧平展，腕在肩高附近（±maxWristDrop 躯干长）。
+    // 蹲在设备旁双手在膝前作业时，2D 抬臂角同样落在 55~125°、reach 也够，但腕在肩下
+    // 0.3~0.9 躯干长——2026-12-18 真实素材 94/95 个 armsOpen 帧是这么误报的。
     const armsOpen = Number.isFinite(elevCmpL) && Number.isFinite(elevCmpR)
       && elevCmpL > ow.minElev && elevCmpL < ow.maxElev
       && elevCmpR > ow.minElev && elevCmpR < ow.maxElev
-      && reachL > ow.minReach && reachR > ow.minReach;
+      && reachL > ow.minReach && reachR > ow.minReach
+      && wristL[1] < shL[1] + ow.maxWristDrop * scale
+      && wristR[1] < shR[1] + ow.maxWristDrop * scale;
     // （鼓掌已删除：胸高度门 chest_height 与 arm.chest 参数一并移除）
 
     // 下半身是否足以判站/坐：膝角与腿竖直比都要有值（两者都隐含膝/踝可见），
@@ -1531,6 +1546,24 @@ export class SignalEngine {
       && visHip >= VIS_MIN
       && !legsVisible
       && uprightBox;
+
+    // —— 人体证据门（P0，2026-12-22）——
+    // 手/设备特写会被 Pose 补成一个「人」，但肩髋点全是模型凑的：躯干可能倒置/水平，
+    // 人体框是宽扁条（a320 193.5–207.5s 实测 bbox 388×153、uprightness 0.08）。
+    // 这类帧没有「人在画面里」的证据，handAtHead/armRaised/armsOpen/oilSample
+    // 不能只靠腕-鼻/腕-肩的几何硬判。判定沿用 upper_body 的放宽框门（宽框只有
+    // 躯干明确朝上 uprightness > wideMinUpright 才放行），不新增阈值。
+    // 肩点被遮挡外推、或躯干轴用到的髋点被外推时同样不算证据；
+    // 缺 bbox/缺字段时 fail-open（手搓信号、旧导出），只在有几何可查时收紧。
+    const shoulderExtrap = extrapolated.includes('shoulder_L') || extrapolated.includes('shoulder_R');
+    const hipExtrap = extrapolated.includes('hip_L') || extrapolated.includes('hip_R');
+    const bodyEvidence = visShoulder >= VIS_MIN
+      && (upSource === 'torso' || upSource === 'head')
+      && Number.isFinite(uprightness)
+      && uprightness > 0
+      && uprightBox
+      && !shoulderExtrap
+      && !(upSource === 'torso' && hipExtrap);
 
     const score = person.score ?? 0;
 
@@ -1643,6 +1676,9 @@ export class SignalEngine {
       legs_visible: legsVisible,
       // 肩+髋可信、膝/踝不足：动作层据此输出「上半身直立/前倾」，不冒充站/坐
       upper_body: upperBody,
+      // 人体证据：躯干非水平/倒置、框形状过关、肩点（及躯干轴用到的髋点）非外推。
+      // 动作层据此拦掉特写伪人上的手臂动作（见 actions.js 的 bodyOk）。
+      body_evidence: bodyEvidence,
       // 分组可见性：界面据此提示「下半身不在画面内」，不用再猜为什么没姿态
       vis: {
         shoulder: visShoulder, hip: visHip,

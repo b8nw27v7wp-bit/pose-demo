@@ -56,7 +56,7 @@ function parseArgs(argv) {
     input: null, labels: null, report: null, profile: null, out: null,
     compare: null, baseline: null, sweep: null, sweepActions: null,
     minRecall: null, minPrecision: null, maxCountErr: null, maxDrop: 0.05,
-    allowModelChange: false,
+    allowModelChange: false, allowCameraMismatch: false,
     minGestureRecall: null, maxGestureAbstain: null,
     minAbstainPass: null, maxWrongAssert: null, minHandsOnlyDecided: null,
     loso: false, maxLosoDrop: null, margin: 0.1, fitOut: null, resample: null,
@@ -96,6 +96,7 @@ function parseArgs(argv) {
     }
     else if (a === '--baseline') out.baseline = val('--baseline');
     else if (a === '--allow-model-change') out.allowModelChange = true;
+    else if (a === '--allow-camera-mismatch') out.allowCameraMismatch = true;
     else if (a === '--sweep') out.sweep = val('--sweep');
     else if (a === '--sweep-actions') out.sweepActions = val('--sweep-actions').split(',').map((s) => s.trim()).filter(Boolean);
     else if (a === '--min-recall') out.minRecall = num(next(), '--min-recall');
@@ -168,6 +169,7 @@ const USAGE = `用法:
   --baseline <报告> 用 --json 导出的旧报告做基线，下降超过 --max-drop（默认 0.05）即失败
   --max-drop R      recall / precision 相对基线允许的下降（0~1，默认 0.05）
   --allow-model-change  允许 baseline 与当前数据使用不同物体模型（默认拒绝比较）
+  --allow-camera-mismatch  profile 写明了 camera 但素材机位对不上时仍继续（默认报错）
   --profile <文件>  套用 profile 阈值（与页面同一套参数；operating 等动作必须带）
   --report <文件>   同时把 Markdown 报告写入文件（--compare 同理）
   --json            stdout 只输出 JSON（可配合 --report；状态行走 stderr）
@@ -249,6 +251,49 @@ function modelInfo(loaded, profile) {
     ? `profile 声明 model=${profile.model}，数据实际为 ${models.join('、')}；这套阈值可能不适用`
     : null;
   return { models, warning };
+}
+
+/** labels 里是否有「正例段」（非 !动作 / expect:false / none / noArm / abstain）。 */
+function clipHasPositiveSegment(labels) {
+  const segs = Array.isArray(labels?.segments) ? labels.segments : [];
+  return segs.some((seg) => {
+    const action = String(seg?.action ?? '').trim().toLowerCase();
+    if (!action || action.startsWith('!')) return false;
+    if (seg?.expect === false) return false;
+    return action !== 'none' && action !== 'noarm' && action !== 'abstain';
+  });
+}
+
+/**
+ * profile 绑定了机位（camera 字段）时，列出机位对不上的素材（labels.camera 缺省的不参与）。
+ * `positive` 标明该素材是否含正例段：跨机位硬拦只针对正例素材（ROI 误报风险），
+ * 纯反例素材（如 incoming/neg-eq 的跨机位硬负例）只告警放行。
+ */
+function cameraMismatches(loaded, profile) {
+  const declared = Array.isArray(profile?.camera) ? profile.camera : [];
+  if (!declared.length) return [];
+  const out = [];
+  for (const item of loaded) {
+    const cam = item.labels?.camera;
+    if (typeof cam !== 'string' || !cam.trim()) continue;
+    if (!declared.includes(cam.trim().toLowerCase())) {
+      out.push({
+        label: `${item.labels?.name || path.basename(item.path || '')}（${cam}）`,
+        positive: clipHasPositiveSegment(item.labels),
+      });
+    }
+  }
+  return out;
+}
+
+function cameraMismatchMessage(profile, mismatch, { soft = false } = {}) {
+  const names = mismatch.map((m) => (typeof m === 'string' ? m : m.label)).join('、');
+  if (soft) {
+    return `profile 绑定机位 ${profile.camera.join('/')}，以下素材机位不同但只有反例段（按负例对照放行）：${names}`;
+  }
+  return `profile 绑定机位 ${profile.camera.join('/')}，素材机位不匹配：${names}。`
+    + 'ROI/阈值按绑定机位标定，跨机位复用会放大误报；请改用该机位的 profile，'
+    + '或加 --allow-camera-mismatch 仅作诊断重放';
 }
 
 /** 灵敏度扫描：同一批素材，逐个扰动值重放。只保留指标有变化的动作（或 --sweep-actions 指定的）。 */
@@ -334,6 +379,14 @@ function runLoso(loaded, profile, args) {
 }
 
 async function runSingle(args, loaded, profile) {
+  // profile 机位绑定：ROI/阈值按固定机位标定，跨机位复用会放大误报（P0）。
+  // 硬拦只针对含正例段的素材；纯反例素材（跨机位硬负例对照）只告警放行。
+  const camMismatch = cameraMismatches(loaded, profile);
+  const camBlocking = camMismatch.filter((m) => m.positive);
+  if (camBlocking.length && !args.allowCameraMismatch) {
+    throw new Error(cameraMismatchMessage(profile, camBlocking));
+  }
+
   // —— R4：帧率敏感性。重采样会改变帧序号，startFrame/endFrame 标注必须先换掉。
   let evalLoaded = loaded;
   let resampleBase = null;
@@ -395,6 +448,11 @@ async function runSingle(args, loaded, profile) {
   const { models, warning } = modelInfo(loaded, profile);
   const scanWarnings = loaded.warnings || [];
   scanWarnings.push(...zeroDetectionWarnings(run.clips), ...clipWarnings(run.clips));
+  if (camMismatch.length) {
+    const msg = cameraMismatchMessage(profile, camMismatch, { soft: camBlocking.length === 0 });
+    scanWarnings.push(msg);
+    if (!args.quiet) console.error(`⚠ ${msg}`);
+  }
   if (warning && !args.quiet) console.error(`⚠ ${warning}`);
   const objInfo = objectsInfo(loaded);
   if (objInfo.warning && !args.quiet) console.error(`⚠ ${objInfo.warning}`);
@@ -453,6 +511,7 @@ async function runSingle(args, loaded, profile) {
     mode: 'single',
     profile: profile.label,
     profileModel: profile.model,
+    profileCamera: profile.camera?.length ? profile.camera : null,
     paramsHash: profile.hash,
     models,
     modelWarning: warning,
@@ -519,6 +578,18 @@ async function runSingle(args, loaded, profile) {
 }
 
 async function runCompare(args, loaded, a, b) {
+  const camWarn = [];
+  for (const [tag, prof] of [['A', a], ['B', b]]) {
+    const mis = cameraMismatches(loaded, prof);
+    if (!mis.length) continue;
+    const blocking = mis.filter((m) => m.positive);
+    if (blocking.length && !args.allowCameraMismatch) {
+      throw new Error(`${tag}：${cameraMismatchMessage(prof, blocking)}`);
+    }
+    const msg = `${tag}：${cameraMismatchMessage(prof, mis, { soft: blocking.length === 0 })}`;
+    camWarn.push(msg);
+    if (!args.quiet) console.error(`⚠ ${msg}`);
+  }
   const runA = runEvaluation(loaded, a.params);
   const runB = runEvaluation(loaded, b.params);
   if (!runA.clips.some((c) => (c.segments || []).length > 0)) {
@@ -553,6 +624,7 @@ async function runCompare(args, loaded, a, b) {
       ...(loaded.warnings || []),
       ...zeroDetectionWarnings(runA.clips),
       ...clipWarnings(runA.clips),
+      ...camWarn,
     ],
     clipCount: runA.clips.length,
     deltas: compareSummaries(summaryA, summaryB),

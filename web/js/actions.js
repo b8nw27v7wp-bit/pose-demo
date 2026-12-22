@@ -220,6 +220,10 @@ export class ActionEngine {
     // 「world 在、某侧世界点坏掉」时把举手整个丢掉。
     const ap = s.armPose || {};
     const arm = s.arm || {};
+    // 人体证据门：手/设备特写被 Pose 补成的人（躯干倒置/宽扁框、肩点外推）没有
+    // 可信的躯干几何，不能拿腕-鼻/腕-肩的比值硬判手臂动作。旧信号/手搓对象没有
+    // body_evidence 字段时 fail-open（保持旧行为与测试夹具兼容）。
+    const bodyOk = s.body_evidence !== false;
     const sideRaised = (side) => {
       const sel = side === 'L' ? arm.raised_sel_L : arm.raised_sel_R;
       if (sel === true || sel === false) return sel;
@@ -231,18 +235,18 @@ export class ActionEngine {
     };
     const raisedL = sideRaised('L');
     const raisedR = sideRaised('R');
-    const raisedNow = raisedL || raisedR;
+    const raisedNow = bodyOk && (raisedL || raisedR);
     const armRaised = this.armHold.update(raisedNow, ts);
 
     // —— 手臂姿态（张开双臂 / 双手高举 / 手在头部附近）
-    const armsOpen = this.openHold.update(!!ap.open_wide, ts);
+    const armsOpen = this.openHold.update(bodyOk && !!ap.open_wide, ts);
     // 双手高举：两边都举起，才算「欢呼/投降」式，和单臂举手区分开
     // （同一套逐侧选择，避免一侧 3D 无效就把双手高举整体判掉）
-    const bothHandsUp = this.upHold.update(raisedL && raisedR, ts);
+    const bothHandsUp = this.upHold.update(bodyOk && raisedL && raisedR, ts);
     // 手在头部附近：扶额/摸头/敬礼一类，动作本身不重要，重要的是「手不在躯干平面」
-    const handAtHead = this.headHold.update(s.arm.head_near_L || s.arm.head_near_R, ts);
+    const handAtHead = this.headHold.update(bodyOk && (s.arm.head_near_L || s.arm.head_near_R), ts);
     // 油样取样：手举到眼前看样瓶（信号层已含「手在身体前方」这道门），保持 1s
-    const oilSample = this.sampleHold.update(!!(s.arm.sample_L || s.arm.sample_R), ts);
+    const oilSample = this.sampleHold.update(bodyOk && !!(s.arm.sample_L || s.arm.sample_R), ts);
     // 放油取样：信号层已要求「双手低于肩 + 两腕靠拢 + 屈膝/前倾」，这里只加 1s 保持窗。
     const drainSample = this.drainHold.update(!!s.arm.drain_sample, ts);
 

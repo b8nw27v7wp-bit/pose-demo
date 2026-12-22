@@ -1,5 +1,6 @@
 {
   "name": "refuel-equipment-strict",
+  "camera": "refuel-demo",
   "model": "full",
   "note": "refuel-equipment 的「精度优先」实验变体：设备框时序确认 + ROI 约束 + 人形门（横框不算人）。2026-11-12 在 290 帧确定性导出（5fps）上 A/B：operating 从 4TP/2FN/3FP 变成 2TP/4FN/0FP（R0.333/P1.0），near_equipment 不变（4/2/3）。FP 来自手/油枪特写被凑成躯干（bbox 159×59、220×147），这道门把它们全部挡掉，但也会挡掉 2 个真作业段（37.1-39.3s 只剩上半身、47.1-48.9s 仪表特写）。是否接受这个折中由现场决定，默认档不要换成它。 2026-11-16：同步改为 equipmentFallbackRoi=false；正例 2/4/0 不变，反例 operating 6 段误报 → 0。",
   "params": {

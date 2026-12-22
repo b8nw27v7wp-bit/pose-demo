@@ -1,5 +1,6 @@
 {
   "name": "refuel-strict",
+  "camera": "refuel-demo",
   "model": "full",
   "note": "refuel 基线的实验变体：只额外开启 near_equipment 的人框有效性门（挡过小/满屏/大半出画/低躯干）。用于同一份导出上的 A/B；未验证前不要把它当成新的默认。",
   "params": {

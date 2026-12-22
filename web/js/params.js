@@ -131,10 +131,15 @@ export const DEFAULT_PARAMS = {
     // 不要再往这里加回——注册表里已经没有对应动作，加了也没人读。
     arm: {
       raisedMargin: 0.15,             // 腕高于肩多少 scale 算举手
-      openWide: { minElev: 55, maxElev: 125, minReach: 0.9 },
+      // maxWristDrop：两侧腕 2D 高度都必须在肩高附近（低于肩不超过此值 × 躯干长）。
+      // 蹲姿双手在膝前作业时 2D 抬臂角/伸展距离同样满足「张开」，只有腕高能分开两类——
+      // 真实素材实测（2026-12-18）误报帧的腕低于肩 0.27~0.88，真平展≈0。
+      openWide: { minElev: 55, maxElev: 125, minReach: 0.9, maxWristDrop: 0.25 },
       // 腕到鼻尖 / scale，小于此值算「手在头部附近」。
       // aboveShoulder：腕最多低于肩多少 scale；走路时手臂前摆会经过脸前，只判距离会误报。
-      head: { maxDist: 0.55, aboveShoulder: 0.5 },
+      // noseAboveShoulder：鼻尖要高于肩线（默认开）。蹲着低头时手凑在脸前也会让腕-鼻距
+      // 很小，但那是低头看手里的东西（真实素材实测：鼻尖落到肩线以下），不算手在头部。
+      head: { maxDist: 0.55, aboveShoulder: 0.5, noseAboveShoulder: true },
       // 油样取样（举瓶到眼前对光检查）：在 head 的距离判据上加一道「手在身体前方」。
       // 摸头/扶眼镜是从侧后方靠近，3D 方位角大；取样是对着光看，手在面前。
       // 没有 3D 时方位角是 NaN，退回纯距离判据（与 hand_head 同口径）——宁可少一层
