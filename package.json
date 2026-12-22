@@ -43,6 +43,7 @@
     "manifest": "node web/test/manifest-check.mjs",
     "sample": "node web/test/make-sample.mjs",
     "eval": "node web/test/evaluate.mjs --dir eval-data/incoming --recursive --profile web/profiles/pilot-panel.json",
+    "eval:real": "node web/test/evaluate.mjs --dir eval-data/real-eval --profile web/profiles/refuel.json --allow-camera-mismatch --report eval-data/real-eval/report-refuel.md",
     "compare": "node web/test/signal-compare.mjs",
     "serve": "node scripts/py.mjs serve.py",
     "inspect": "node scripts/py-cv.mjs -I scripts/video-sheet.py"

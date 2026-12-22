@@ -89,6 +89,16 @@ npm run eval
 > （2026-11-20 的旧记录是 near_equipment 4/2/3；labels 未变，11-20 审核修复后行为变了，
 > 以本机复跑为准。）
 
+### 两套口径（2026-12-22 起）
+
+| 口径 | 数据 | 跑法 | 用途 |
+|---|---|---|---|
+| pilot（开发集自评） | `eval-data/incoming` 递归（583 帧 / 9 段） | `npm run eval`、`npm run accuracy`（`pilot-panel` 档） | 页面「准确率」与 README 里的 operating / near 数字；**不是验收数字** |
+| real-eval（真实素材回归基线） | `eval-data/real-eval`（5 段人工标注 / 765 帧，单人 track 0） | `npm run eval:real`（`refuel` 档 + `--allow-camera-mismatch`，报告写 `eval-data/real-eval/report-refuel.md`） | 改门/改阈值后的回归对照（跨机位借 ROI，报告头会写机位不匹配警告）；退出码 2 = 有失败段或门槛未过，属正常结果 |
+
+> real-eval 的逐段标注说明与基线表见 `eval-data/real-eval/README.md`（数据目录不进 git）。
+> 只跑 `refuel` 档：默认档没有 ROI，`operating` / `near_equipment` 恒不判；`pilot-panel` 需要物体检测框，这批导出没有 `objects`。
+
 想先确认工具本身是好的，用合成样例（**不是实拍，不能用来定阈值**）：
 
 ```bash
