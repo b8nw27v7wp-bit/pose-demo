@@ -197,6 +197,11 @@ export async function pairsFromDir(dir, { recursive = false, warnings = null } =
   return pairs.sort((a, b) => a.frames.localeCompare(b.frames));
 }
 
+function profileCameras(v) {
+  const list = Array.isArray(v) ? v : (typeof v === 'string' ? [v] : []);
+  return [...new Set(list.map((c) => String(c).trim().toLowerCase()).filter(Boolean))];
+}
+
 async function readProfile(file) {
   const raw = JSON.parse(stripBom(await readFile(file, 'utf8')));
   const params = profileParams(raw);
@@ -208,13 +213,16 @@ async function readProfile(file) {
     name,
     label: `${name}（${file}）`,
     model: typeof raw.model === 'string' && raw.model ? raw.model : null,
+    // 可选：profile 绑定的机位（字符串或数组）。ROI/阈值按固定机位标定，
+    // 评估器据此拦住跨机位复用（见 evaluate.mjs 的 cameraMismatches）。
+    camera: profileCameras(raw.camera),
     params,
     hash: paramsHash(params),
   };
 }
 
 const DEFAULT_PROFILE = {
-  file: null, name: 'default', label: null, model: null, params: {}, hash: paramsHash({}),
+  file: null, name: 'default', label: null, model: null, camera: [], params: {}, hash: paramsHash({}),
 };
 
 /** 读素材与标注。帧只读一次：A/B 对比和灵敏度扫描都在内存里换参数重放。 */

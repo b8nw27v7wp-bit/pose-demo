@@ -1145,9 +1145,43 @@ console.log('\n[22] CLI 集成');
     await writeFile(pB, JSON.stringify({
       name: 'B', params: { actions: { posture: { stand: { kneeGt: 200 } } } },
     }), 'utf8');
+    const pSide = path.join(dir, 'p-side.json');
+    const pOther = path.join(dir, 'p-other.json');
+    const negLabelsFile = path.join(dir, 'neg.labels.json');
+    await writeFile(pSide, JSON.stringify({ name: 'side-profile', camera: 'side', params: {} }), 'utf8');
+    await writeFile(pOther, JSON.stringify({ name: 'other-profile', camera: 'other', params: {} }), 'utf8');
+    await writeFile(negLabelsFile, JSON.stringify({
+      name: 'neg', camera: 'side', segments: [{ action: '!operating', start: 500, end: 2500 }],
+    }), 'utf8');
 
     const { execFileSync } = await import('node:child_process');
     const run = (args) => execFileSync(process.execPath, [script, ...args], { encoding: 'utf8' });
+
+    const okCam = JSON.parse(run([
+      '--input', framesFile, '--labels', labelsFile, '--profile', pSide, '--json', '--quiet',
+    ]));
+    check('profile camera 与素材一致 → 正常评估并回显 profileCamera',
+      Array.isArray(okCam.profileCamera) && okCam.profileCamera.includes('side')
+        && !(okCam.scanWarnings || []).some((w) => w.includes('素材机位不匹配')),
+      JSON.stringify(okCam.profileCamera));
+    let camErr = '';
+    try {
+      run(['--input', framesFile, '--labels', labelsFile, '--profile', pOther, '--quiet']);
+    } catch (e) { camErr = String(e.stderr || e.message); }
+    check('profile 绑定机位不匹配 → 默认报错退出', camErr.includes('绑定机位') && camErr.includes('side'),
+      camErr.split('\n')[0]);
+    const camAllow = JSON.parse(run([
+      '--input', framesFile, '--labels', labelsFile, '--profile', pOther,
+      '--allow-camera-mismatch', '--json', '--quiet',
+    ]));
+    check('--allow-camera-mismatch → 继续评估并写入警告',
+      camAllow.scanWarnings.some((w) => w.includes('素材机位不匹配')));
+    const softCam = JSON.parse(run([
+      '--input', framesFile, '--labels', negLabelsFile, '--profile', pOther, '--json', '--quiet',
+    ]));
+    check('机位不匹配但只有反例段 → 放行并写入软警告',
+      (softCam.scanWarnings || []).some((w) => w.includes('只有反例段')),
+      JSON.stringify(softCam.scanWarnings));
 
     const cmp = JSON.parse(run([
       '--input', framesFile, '--labels', labelsFile,

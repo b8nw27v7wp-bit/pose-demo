@@ -33,6 +33,7 @@
 | `uprightness_source` | 直立度用的轴：`torso`（躯干） / `head`（上半身构图，鼻→肩） / `none` |
 | `vis` | `{shoulder, hip, knee, ankle, nose}` 分组可见性；界面据此提示「下半身不可见」 |
 | `angle_outliers` | 本帧因角速度过大被剔除的**关节/姿态**角度名（动作层转成 `unreliable: angle_outlier`）。头部 `head:*` 不进这个清单（没有动作依赖它），只记在 `signals.head.reasons` |
+| `body_evidence` | 可信人体几何：肩点可见且非外推、躯干轴可用（`uprightness_source` 为 `torso`/`head`）、`uprightness > 0`（躯干不水平/倒置）、框形状过 `upper_body` 同一放宽门、躯干轴用到的髋点非外推。`false` 时动作层不判 `handAtHead` / `armRaised` / `bothHandsUp` / `armsOpen` / `oilSample`（手/设备特写被 Pose 补成的人；旧导出无此字段时 fail-open） |
 
 为什么全部用角度和比值：**角度天然与尺度、距离、分辨率无关**，这是跨机位、跨人体尺寸唯一能复用的量。
 像素阈值换一个摄像头就失效，别用。
@@ -55,9 +56,13 @@
 2D 与 3D 分别有自己的 One Euro 滤波器，不共用历史：混用会让「3D 偶尔丢一帧」
 变成信号台阶。3D 侧**不保持旧值**（本帧没有有效世界点就不给数），避免陈旧值冒充当前。
 
-举手的 3D 判定同样按这条规则**逐侧**回退：`raised_sel_L/R` 在本帧该侧 3D 有效时直接采用
-3D（`elev_torso`），3D 无效（无 world、该侧世界点缺失、骨骼判不可靠）时才退回 2D。
+举手的 3D 判定同样按这条规则**逐侧**回退：`raised_sel_L/R` 在本帧该侧 3D 有效时，
+要求 3D（`elev_torso < 75°`）**与** 2D 举手（腕高于肩 `raisedMargin`×scale）同时成立；
+3D 无效（无 world、该侧世界点缺失、骨骼判不可靠）时才退回 2D 举手。
 只在 `has_world` 为真时整体改用 3D，会在「world 在、某侧世界点坏掉」时把举手整个丢掉。
+3D 也要过 2D 物理门（2026-12-18）：蹲/伏身作业时躯干前倾，手臂相对躯干像抬起
+（`elev_torso < 75°`），但腕其实在肩下 0.3~0.7 躯干长（真实素材 28 个「举手」帧里
+18 个是这么误报的）。
 
 ### 每个信号族的开关（`params.signals.world`）
 
@@ -118,7 +123,7 @@
 | `state`（`Hold`） | 信号越阈并**保持**一段时间才算成立 | `minMs` | 单帧命中一律不算 |
 | `sequence`（`PhaseSequence`） | 有序阶段组合 | `phases`, `minPhaseMs`, `maxPhaseMs`, `completeAt` | 见 §二「sequence」；不是简单的 `max_gap` |
 
-> 周期计数原语 `RepCounter` 已随鼓掌计数整套删除；现在唯一的计数是拿取，用 `sequence`。
+> 现有计数只有拿取（`grasp`），由 `sequence`（`PhaseSequence(['reach','grasp'])`）维护，见 §三·七。
 
 > **本版没有实现** `in_roi` / `near` / `absence` / `cooldown` 四个原语。
 > Demo 目前用不到它们；实现 Python 引擎或扩展动作时再补，不要假设它们在 `signals.js` 里存在。
@@ -167,7 +172,7 @@
 | `extend_L/R` | `reach > 1.25` 且 `elev > 30°` | 伸手、指向、拿取的基础判据 |
 | `azimuth_L/R` | 3D：肩→腕在水平面的方位角，0°=正前（朝镜头），±90°=正侧 | 诊断；旧口径 |
 | `azimuth_body_L/R` | 同上减去 `body.yaw`：0°=**身体**正前，±180°=身体正后；无可信人体朝向时为 `NaN` | 背身/侧身时的「手在身体前方」（取样、前伸、指向） |
-| `point_dir_L/R` | 抬臂角 ∈ (60°,120°) 且（\|相机方位角\| < 35° 或 \|身体方位角\| < 35° 或 \|方位角\| > 55°）且腕接近肩高且手臂基本伸直 | 指向（前/侧平举已删除，这是方位角门唯一的消费者） |
+| `point_dir_L/R` | 抬臂角 ∈ (60°,120°) 且（\|相机方位角\| < 35° 或 \|身体方位角\| < 35° 或 \|方位角\| > 55°）且腕接近肩高且手臂基本伸直 | 指向（方位角门唯一的消费者） |
 
 **方位角必须配「手臂接近水平」**：自然下垂时水平分量≈0，`atan2` 出来的是纯噪声。
 实测（`data/pose-test-vp8.webm` 走路视频）没这道门控时「朝前/侧」的布尔一直是 `true`。
@@ -177,8 +182,6 @@
   自然下垂时腕在髋旁，必然被挡。
 - **手臂基本伸直**：3D 腕-肩距离 / 躯干长 > `azimuth.minReach`(0.85)。弯臂横在胸前只有 0.5~0.8，
   3D 方位角也会像平举，但伸直度能分开。有 world 时用 3D（前伸在 2D 会透视缩短）。
-
-前/侧平举动作已整套删除：信号层只出 `point_dir_*`，方向分类（前/侧）不再单独出布尔。
 
 ### 操作设备（`operating`）
 
@@ -321,14 +324,15 @@ near_equipment 3/3/2），证明多边形接线没有改变旧语义；`refuel-s
 
 | 层 | 条件 | 参数 |
 |---|---|---|
-| 信号（瞬时） | 腕到鼻尖 < `maxHeadDist` 躯干长、腕不明显低于肩、**手在身体前方**（`azimuth_body` 的 \|az\| ≤ `maxAzimuth`；无人体朝向时退回相机方位角） | `signals.arm.sampling.{maxHeadDist,maxAzimuth}`，默认 0.55 / 60° |
+| 信号（瞬时） | 腕到鼻尖 < `maxHeadDist` 躯干长、腕不明显低于肩（不要求鼻尖高于肩线：`noseAboveShoulder` 门只作用于 `hand_head`）、**手在身体前方**（`azimuth_body` 的 \|az\| ≤ `maxAzimuth`；无人体朝向时退回相机方位角） | `signals.arm.sampling.{maxHeadDist,maxAzimuth}`，默认 0.55 / 60° |
 | 动作（保持窗） | 上面这条持续 1000ms | `actions.holds.oilSample`，默认 1000 |
 
-和 `hand_head` 的关系：共用「腕靠近鼻尖」的距离判据，区别只有两点——多一道「手在身体前方」
-（摸头/扶眼镜是从侧后方靠近，方位角大；看样瓶是对着光，手在面前），以及更长的保持窗
-（350ms → 1000ms，避免抬手擦汗/扶眼镜命中）。「身前」用 `azimuth_body`（见 §三·八·七）：
+和 `hand_head` 的关系：共用「腕靠近鼻尖」的距离判据，区别有三点——多一道「手在身体前方」
+（摸头/扶眼镜是从侧后方靠近，方位角大；看样瓶是对着光，手在面前）；更长的保持窗
+（350ms → 1000ms，避免抬手擦汗/扶眼镜命中）；不要求鼻尖高于肩线（`hand_head` 自 2026-12-18
+起要求 `arm.head.noseAboveShoulder`，低头凑手不算「手在头部」）。「身前」用 `azimuth_body`（见 §三·八·七）：
 背对相机时身体前方是相机 ±180°，侧对时是 ±90°，只看相机方位角会把这些姿势判成「手在身后」。
-**没有 3D / 没有可信人体朝向时方位角是 NaN，退化成纯距离判据**，此时它和 `hand_head` 只差保持窗。
+**没有 3D / 没有可信人体朝向时方位角是 NaN，退化成纯距离判据**，此时它和 `hand_head` 只差保持窗和鼻尖门。
 
 **实测（2026-11-13，`eval-data/airport-refuel/` 的 4 段公开取样素材，共 150s）：召回 0/4。**
 不是判据写错，是姿态层在这些画面上看不到动作：
@@ -502,14 +506,11 @@ UI 上要显示这一点，否则用户会怀疑「为什么我蹲了他没数�
    否则「3D 丢一帧退回 2D」会变成台阶；3D 侧不保持旧值。
 5. **滞回**：下阈/上阈必须分开（保持窗 300ms / 遮挡容忍 150ms 这类成对参数）。共用一条线会在阈值附近连发。
 6. **最短持续**：`Hold` 默认 300~500ms；姿态还要求连续命中 4~5 帧（`streak`），防止标签闪烁。
-7. **计数周期**：`RepCounter`（下阈/上阈 + 自适应半程）已随鼓掌计数删除，
-   现在没有周期计数；唯一的计数是拿取，由 `PhaseSequence` 按阶段顺序维护（见 §二）。
+7. **计数周期**：没有周期计数；唯一的计数是拿取，由 `PhaseSequence` 按阶段顺序维护（见 §二）。
 8. **冷却**：同类事件 500ms 内不重复。
 9. **左右侧选择滞回**：膝角/肘角每帧从左右两侧里挑一侧（选可见性高的）。
    上一帧那一侧仍然有效时，另一侧要高出 `sideHysteresis`(0.15) 才换。
-   不设滞回时，两侧可见性在阈值附近抖动会让角度在两条腿之间来回跳。
-   深蹲/俯卧撑计数下线后**没有基于膝/肘角的计数**，所以不再有「换侧中止半程」，
-   `side_switched` 也不再产出；换侧只影响后续信号选哪一侧。
+   不设滞回时，两侧可见性在阈值附近抖动会让角度在两条腿之间来回跳。换侧只影响后续信号选哪一侧。
 10. **角度突变剔除**：与上一次有效值相比，角速度 > `angleJump.maxRate`(1500°/s)
     且间隔 ≤ `maxDtMs`(250ms) 时，本帧视为坏点：**不给滤波器、也不沿用旧值冒充当前**（返回 NaN）。
     用角速度而不是固定角度，是因为 100ms 内跳 100°（1000°/s，快速下蹲）和
@@ -555,7 +556,7 @@ UI 上要显示这一点，否则用户会怀疑「为什么我蹲了他没数�
 而是输出 **`upper_upright` 上半身直立**（`uprightness > 0.75`）或 **`upper_lean` 上半身前倾**
 （`0 < uprightness ≤ 0.75`）；页面标「仅上半身可见 · 推断」。髋也不可见时 `posture` 保持 `null`，
 页面显示「上半身 · 下半身不可见（出画/遮挡），站/坐无法判定」——这是信息不足，不是识别失败。
-手臂动作（操作设备 / 油样取样 / 伸手 / 持物 / 指向 / 举手）和拿取计数照常工作；已删除动作的底层信号也不再存在（见 §六·五）。
+手臂动作（操作设备 / 油样取样 / 伸手 / 持物 / 指向 / 举手）和拿取计数照常工作。
 
 **宽框（2026-11-27 修订）**：以前要求上半身框「高/宽 ≥ 0.9」，否则 `upper_body=false`。
 实测发现这条会误杀真实上半身：手臂张开、背身手肘外张、伏在设备/发动机上作业都会让
@@ -758,7 +759,7 @@ MediaPipe 把背身者的左右肩按「正对镜头」标了，2D 与 3D 一起
 |---|---|---|
 | `armPose.azimuth_L/R` | 相机方位角：肩→腕，0°=朝镜头，±180°=远离镜头 | 诊断/旧口径 |
 | `armPose.azimuth_body_L/R` | **受试者自身**方位角 = `azimuth − body.yaw_smooth`（无平滑值时用 `body.yaw`；归一到 ±180°）；没有可信 yaw 时为 `NaN` | 油样取样「手在身体前方」、背身的前伸/指向 |
-| `armPose.point_dir_L/R` | 方向判据：手臂接近水平 + 腕在肩高附近 + 基本伸直 + 方位角朝前（相机或身体口径）或侧方 | 指向（前/侧平举已删除） |
+| `armPose.point_dir_L/R` | 方向判据：手臂接近水平 + 腕在肩高附近 + 基本伸直 + 方位角朝前（相机或身体口径）或侧方 | 指向 |
 | `arm.sample_L/R` | 油样取样的瞬时判据；「手在身体前方」**优先用 `azimuth_body`**，无人体朝向时退回相机方位角 | oil_sample |
 
 为什么必须换算：背对相机时「身体前方」在相机坐标里是 ±180°。不换算会把「手在身前」判成
@@ -901,10 +902,7 @@ node web/test/evaluate.mjs --input runs/b787-jar-demo-2026-11-26-r2/b787-jar.fra
 | 膝角 站立 | > 150° | 解剖学伸直约 175~180°，留抖动余量 | `actions.posture.stand.kneeGt` |
 | 膝角 蹲下 | 20°~135° | 深蹲底部约 40~100°，半蹲约 100~135°；3D 优先（背身 2D 会被压扁） | `actions.posture.crouch.knee*` |
 | 膝角 坐 | 55~135° | 坐姿膝屈约 90° | `actions.posture.sit.knee*` |
-| 肘角 俯卧撑底（已删除） | < 90° | 肘屈到底约 60~90° | 信号仍导出，不再驱动判定 |
-| 肘角 伸直（已删除） | > 150° | | 信号仍导出，不再驱动判定 |
 | `uprightness` 站立 | > 0.8 | cos 值；0.8≈36° 以内 | `actions.posture.stand.uprightnessGt` |
-| `uprightness` 躺卧（已删除） | < 0.45 | 躯干近水平 | 上半身构图里仍用于判「站/坐都不可判」 |
 | `uprightness` 上半身直立 | > 0.75 | 躯干偏离竖直 < ≈41° | `actions.posture.upper.uprightGt` |
 | `uprightness` 上半身前倾 | 0 ~ 0.75 | 前倾；≤0（躯干水平/倒置）不判，可能是躺卧或髋点漂移 | `actions.posture.upper.leanGt` |
 | 上半身框高宽比 | 高/宽 ≥ 0.9，**或** `uprightness > 0.2` | 手臂张开/伏身作业会把真实上半身撑宽；宽框只在躯干接近水平/倒置时才继续当伪人。两条都不过才 `upper_body=false`。`near_equipment` 仍只用严格的高/宽比 | `signals.upperBody.minAspect` / `wideMinUpright` |
@@ -918,7 +916,6 @@ node web/test/evaluate.mjs --input runs/b787-jar-demo-2026-11-26-r2/b787-jar.fra
 | `leg_vertical_pick` 蹲下 | < 0.8 | 深蹲/半蹲时髋明显下沉（0~0.7）；坐椅约 0.9~1.0、站立 1.3+ | 与坐的分界；低凳坐着是已知歧义 |
 | `hip_knee_drop` 蹲下 | > -0.8 | 髋比膝高出太多是单膝跪地/弓步，不是蹲下；3D 优先 | `actions.posture.crouch.hipKneeDropGt` |
 | `knee_above_hip_pick` 腿证据可信 | ≤ 0.3 | 膝在髋上方超过 0.3 个躯干长多半是「腿被折进躯干」的伪骨架（实测伪 0.33~0.58、真蹲 ≤0）；超限时 `legs_trusted=false`，蹲下/站/坐弃权且不画腿 | `signals.legs.kneeAboveHipMax` |
-| `leg_vertical` 躺卧（已删除） | < 0.8 且 `uprightness` < 0.45 | 两个条件必须同时满足 | — |
 | 骨骼长度偏离 | > 20% 判不可靠 | 模型估计值的正常波动约 5~10%；20% 已明显是漂移 | `signals.world.boneCheck.tolerance` |
 | 骨骼样本数 | ≥ 10 帧才启用 | 太少的中位数本身不可信 | `signals.world.boneCheck.minSamples` |
 | 遮挡外推 | ≤ 300 ms | 超过 0.3 s 的常速度假设不成立 | `signals.occlusion.maxExtrapMs` |
@@ -932,11 +929,14 @@ node web/test/evaluate.mjs --input runs/b787-jar-demo-2026-11-26-r2/b787-jar.fra
 | 人物有效性门 | bbox 宽/高 ≥0.12、躯干/框高 ≤1.4、锚点可见性 ≥0.4、手框覆盖全身；骨架另要求髋不低于肩 | 低清晰度特写里「手+取样管」被补成人的几何特征；真实人物 0% 误杀（4 段本机素材；2026-11-18 机场素材复核：站立/坐/蹲 0.75~1.0，误检多为负值） | `perception.personGate.*` / `drawMinTorsoDrop` |
 | 指向保持 | 250 ms | 走路摆臂的瞬时命中只持续 ~250 ms | `actions.holds.point` |
 | 指向方向门伸直度 | 3D 腕-肩距离 / 躯干长 > 0.85 | 弯臂横在胸前约 0.5~0.8，必须基本伸直才算指向 | `signals.arm.azimuth.minReach` |
+| 举手 2D 物理门 | 腕高于肩 > 0.15×scale | 3D 说举起时仍要过；蹲/伏身时躯干前倾，`elev_torso` 像举手但腕在肩下 0.3~0.7 躯干长（2026-12-18，真实素材 18/28 帧误报） | `signals.arm.raisedMargin` |
+| 张开双臂 腕高门 | 腕低于肩 ≤ 0.25×scale（两侧都要） | 蹲姿双手在膝前时抬臂角/伸展距离同样命中，误报帧腕低于肩 0.27~0.88 躯干长（2026-12-18，94/95 帧） | `signals.arm.openWide.maxWristDrop` |
+| 手在头部 鼻尖门 | 鼻尖高于肩中点（默认开） | 低头看手里的东西时腕-鼻距同样很近（2026-12-18，xfmr 10.9–12.3s） | `signals.arm.head.noseAboveShoulder` |
 | 腕部 ROI | 1.8 × 躯干长（64~480 px） | 全身构图手只有几十像素，放大后再检；中心归属另行判定 | `signals.hand.roi.mul` / `minPx` / `maxPx` |
 
 ## 五、姿态互斥规则
 
-**当前有蹲下 / 坐 / 站 / 上半身直立 / 上半身前倾五个姿态**（躺卧已删除，见 README 能力清单的说明）。
+**当前有蹲下 / 坐 / 站 / 上半身直立 / 上半身前倾五个姿态**。
 命中时按优先级取一个；上半身姿态只在膝/踝不可用时参与竞争，所以不会盖掉站/坐/蹲：
 
 ```
@@ -953,8 +953,7 @@ node web/test/evaluate.mjs --input runs/b787-jar-demo-2026-11-26-r2/b787-jar.fra
 
 ## 六、计数与门控（为什么计数要加门）
 
-> 鼓掌/深蹲/俯卧撑计数已整套删除（`RepCounter` 类、`actions.reps` 参数、`gates`/`countBlocked` 都不再存在）。
-> 现在唯一的计数是**拿取**（`grasp`），由 `PhaseSequence(['reach','grasp'])` 维护，见 §三·七。
+> 计数只有**拿取**（`grasp`），由 `PhaseSequence(['reach','grasp'])` 维护，见 §三·七。
 
 - **拿取要「先伸手再合手」**：单独一次合手不算拿取，防止「手本来就握着东西」被计数。
 - **完成后要连续张开 `signals.grasp.releaseMs`（默认 200ms）** 才允许下一次，
@@ -969,9 +968,6 @@ node web/test/evaluate.mjs --input runs/b787-jar-demo-2026-11-26-r2/b787-jar.fra
 > 这一节是**信号**（坐标/角度/比值）。动作层的 `reaching` / `carrying` / `pointing` / `grasp`
 > 还需要手部开合状态，手部模型关掉时它们恒为 `false`，见 §三·七。
 >
-> 挥手/抱臂/叉腰/鼓掌/前平举/侧平举已整套删除：`crossed` / `on_hips` / `chest_height` /
-> `arm_front_*` / `arm_side_*` / `wave.*` 都不再由信号层输出，也不要按这些字段做评估。
->
 > 背对/侧对相机时，「前」有两种口径：`azimuth_L/R` 是**相机**口径（0°=朝镜头），
 > `azimuth_body_*` 是**身体**口径（0°=身体前方，由 §三·八·七 的 `body.yaw` 换算）。
 > 动作层用身体口径；没有可信人体朝向时两者相同。
@@ -981,7 +977,13 @@ node web/test/evaluate.mjs --input runs/b787-jar-demo-2026-11-26-r2/b787-jar.fra
 | `elev_L/R` | 肩→腕向量与「上」方向的夹角，0°=手在肩正上方，90°=水平，180°=下垂 | 举手、张开双臂 |
 | `reach_L/R` | 肩到腕的距离 / `scale`（`ratios=true` 时改世界距离 / `scale_world`） | 区分「手贴身体」和「手伸出去」 |
 | `hands_close` | 两腕距离 / `scale`（同上可切 3D） | 放油取样「双手靠拢」的判据；`drain_sample` 仍然在用 |
-| `open_wide` | 两侧 elev ∈ [55°,125°] 且 reach > 0.9（`ratios=true` 时 elev 用 3D 抬臂角） | 张开双臂（隐藏动作，可评估/标注） |
+| `open_wide` | 两侧 elev ∈ [55°,125°] 且 reach > 0.9，且两侧腕低于肩不超过 `openWide.maxWristDrop`(0.25)×scale（`ratios=true` 时 elev 用 3D 抬臂角） | 张开双臂（隐藏动作，可评估/标注） |
+
+**人体证据门（2026-12-22）**：`body_evidence`（见 §一诊断字段）为 `false` 时，动作层不判
+`handAtHead` / `armRaised` / `bothHandsUp` / `armsOpen` / `oilSample`。手/设备特写被 Pose
+补成的人（a320 193.5–207.5s 实测：宽扁框 388×153、躯干近水平 `uprightness≈0.08`）可能凑出
+腕贴鼻/腕高于肩的比值，但没有可信躯干几何。信号层原始值（`head_near` / `raised_sel` /
+`open_wide` / `sample`）不改，由动作层拦；缺 `body_evidence` 的旧导出/手搓信号 fail-open。
 
 ### 手部（MediaPipe HandLandmarker，每只手 21 点）
 
@@ -1113,15 +1115,15 @@ PCK@α / 归一化 MPJPE（真值格式见 `docs/frame-schema.md`「handkp-gt v0
 | 信号 | 定义 | 用途 |
 |---|---|---|
 | `elev_torso_L/R` | **3D** 抬臂角：肩→腕向量与世界坐标躯干轴（髋中点→肩中点）的夹角 | 抗机位俯仰 |
-| `reach_head_L/R` | 腕到鼻尖距离 / scale | 手在头部附近 |
-| `both_hands_up` | 两侧都举起（3D 可用时用 3D 判定） | 双手高举，与单臂举手区分 |
+| `reach_head_L/R` | 腕到鼻尖距离 / scale < `arm.head.maxDist`(0.55)，腕不明显低于肩（`aboveShoulder` 0.5×scale），且鼻尖高于肩线（`noseAboveShoulder` 默认开：蹲着低头看手里的东西不算「手在头部」） | 手在头部附近 |
+| `both_hands_up` | 两侧都举手（逐侧按 `raised_sel_*`：3D 有效时需 3D 与 2D 同时成立，否则退回 2D） | 双手高举，与单臂举手区分 |
 
 **为什么要有 3D 抬臂角**：2D 的 `elev` 把「俯拍时的手臂前伸」和「真实抬臂」混为一谈——
 俯拍时手向前伸，投影里腕也在肩上方，2D 判成举手。
 `elev_torso` 用 `worldLandmarks`（米制、原点在髋中心、y 负方向为上）算相对躯干的夹角，
 把摄像机姿态抵消掉。**只有 `has_world=true` 时有效**，否则给 NaN，动作层自动退回 2D。
 
-阈值：`elev_torso < 75°` 记为举起（`arm.elevTorso.raised`）。
+阈值：`elev_torso < 75°` 记为举起（`arm.elevTorso.raised`），且同时要过 2D 举手门（腕高于肩 `raisedMargin`×scale）——见 §一·五。
 
 ### 3D 比值的双份导出
 

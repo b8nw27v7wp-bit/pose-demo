@@ -1663,7 +1663,7 @@ R12-2 的遗留：ROI 预算按「人数」而非推理次数计（2 人各缺�
 | 手臂 | 11 个 `ARM_ACTIONS`：面板 7（operating / oil_sample / **drain_sample** / reach / carry / point / arm_raised）+ 上下文 1（near_equipment）+ 隐藏可标注 3（arms_open / both_up / hand_head）；已无 retired 条目（挥手/抱臂/叉腰/前平举/侧平举已整套删除，见 §22.8） |
 | 计数 | 1 个 `REP_ACTIONS`：grasp（clap 已整套删除，见 §22.8） |
 | 手势 | 8 种 + unknown 弃权（`web/js/handshape.js` 的 `SHAPE_LABELS`） |
-| 回归 | `npm test` **1772 项全绿**（23 个套件，2026-12-07 实测；历史上的 1152 项 / 16 套件是 §19 快照值，1777/1779 是 12-03 的值，别再当现状） |
+| 回归 | `npm test` **1784 项全绿**（23 个套件，2026-12-22 实测；历史上的 1152 项 / 16 套件是 §19 快照值，1777/1779 是 12-03、1772 是 12-07、1775 是 12-18 的值，别再当现状） |
 | 页面级 | `headless-check` / `headless-multi`（23 项）/ `headless-pose-switch`（11 项）需要 serve.py；`runs/`、`eval-data/`、`web/models/` 不进 git |
 
 ### 19.2 11-09 ~ 11-17 已落地
@@ -2432,8 +2432,9 @@ replay 的对照）；UI 视觉与交互；PPE/头部/手部关键点的精度�
 ## 22. 2026-12-03 全景评估（多智能体并行）
 
 > **口径基准日 2026-12-03**：本章表格与数字（含「1779 项测试」「16 个注册动作」）是当天的快照；
-> 之后 2026-12-07 删除了五个已下线动作与鼓掌计数，最新口径见 §22.8（`npm test` 1772、
-> `ARM_ACTIONS` 11、`REP_ACTIONS` 1）。读本章时请按日期理解，不要当现状。
+> 之后 2026-12-07 删除了五个已下线动作与鼓掌计数、2026-12-18 加了三条手臂信号门、
+> 2026-12-22 加了人体证据门与 profile 机位绑定，最新口径见 §22.8/§22.9/§22.10
+> （`npm test` 1784、`ARM_ACTIONS` 11、`REP_ACTIONS` 1）。读本章时请按日期理解，不要当现状。
 
 ### 22.1 方法与证据分级
 
@@ -2634,6 +2635,83 @@ MOT17/公开视频从验收证据链里拿掉。
   bodyfacing 76→75）；`node scripts/check-docs.mjs` 7/7 通过。
 - 文档：README 能力清单/测试数字、`docs/signals.md`（§三·六/三·七/三·八/四/六/六·五）、
   `docs/eval.md`（labels 示例/计数口径/拟合映射）、`docs/frame-schema.md` 同步。
+
+### 22.9 真实素材回归集与动作范围收窄（2026-12-18，A 路线第 1 轮）
+
+用户反馈「基本所有素材跑出来都有问题」。实测：把 `eval-data/incoming` 里 9 段真实导出用当前 main 重放——
+默认档下 operating/near 因 `roi=null` 不判（0/4、0/5），其余几乎不出；换 `refuel` 档（从 58s 演示片搬的
+ROI）后大片误报（walk / b787 转身 / 蹲姿持管段都判 operating）。结论：不是关键点模型的问题（骨架贴合
+良好），是阈值贴着 58s 演示片拟合 + 一道门接一道门砍召回。
+
+**新建真实素材回归集** `eval-data/real-eval/`（AI 看抽帧接触表人工标注，5 段 765 帧；带骨架接触表
+`skel-sheet.jpg` 在 `eval-data/incoming/_inspect/lbl-*`，核对页 `review.html`）：
+
+| clip | 源视频段 | 标注 |
+|---|---|---|
+| real-b787 | b787_jar 340–360s | operating 正例 2 段（背身面板）、`!operating` 1 段（转身交谈）、near 2 段 |
+| real-xfmr | transformer_sample 0–60s | crouch/drain_sample/operating/near_equipment 全程正例；`!stand`、`!arms_open/!arm_raised/!hand_head/!point` |
+| transformer-crouch-seg2 | 同片 75–115s | 75–105s 同上；105–115s 持管看/盖塞 → crouch 正例、`!operating`/`!drain_sample`、`!arm_raised`/`!hand_head` 只标到 105s |
+| real-a320 | a320_box 190–220s | near 正例 1 段；`!operating`；hands-only 段 `abstain`（handsonly+occluded） |
+| real-walk | pose-test-vp8 0–3s | 负例对照：`noArm`、`!operating`、`!near_equipment` |
+
+**基线（`--dir eval-data/real-eval`，refuel 档 / 默认档）：**
+
+| | operating | near_equipment | drain_sample | crouch | 杂散手臂 FP 段 |
+|---|---|---|---|---|---|
+| 默认档（改动前后同） | 0/4（不判） | 0/5（不判） | 1/2 | 2/2 | 改前 armsOpen 2、armRaised 1、handAtHead 2 → **改后 0** |
+| refuel 档（改动前） | 4/4 recall、4/8 精确率 0.50 | 3/5 | 1/2 | 2/2 | 同上 |
+| refuel 档（改动后） | 4/4、0.50（未变） | 3/5（未变） | 1/2（未变） | 2/2 | **0** |
+
+**本轮改动（只加门，未动既有阈值）：**
+
+1. `signals.js` `armsOpen`：两侧腕 2D 高度须在肩高附近（`signals.arm.openWide.maxWristDrop=0.25`）——
+   蹲姿双手在膝前时 2D 抬臂角/伸展距离同样命中，误报帧腕低于肩 0.27~0.88 躯干长（94/95 帧）。
+2. `signals.js` `armRaised`：3D `elev_torso<75°` 之外还要求 2D 举手（腕高于肩 `raisedMargin`×scale）——
+   蹲/伏身时躯干前倾造成的假抬手（18/28 帧）。
+3. `signals.js` `handAtHead`：要求鼻尖高于肩线（`signals.arm.head.noseAboveShoulder=true`）——
+   低头凑手（xfmr 10.9–12.3s，4 帧）不算「手在头部」。
+4. 标注复核修订：seg2 105–115s 持管对光看/盖塞时手在脸侧，「手在头部/举手」可为真，`!arm_raised`/`!hand_head`
+   由 75–115s 收到 75–105s（原标注过断言）。
+5. 测试：`logic-test` 335→**338**（新增 3 条：低腕不算张开双臂、3D 举手但 2D 腕在肩下不算、鼻尖低于肩线不算手在头部）；
+   `npm test` 1772→**1775**，23 套件全绿；`node scripts/check-docs.mjs` 8/8。
+6. 文档：`docs/signals.md`（`open_wide`、`reach_head`、`raised_sel`、`both_hands_up`、`elev_torso` 与 §四阈值行，补 2026-12-18 三道门；§一·五与 §三·六「手在头部/油样取样」口径对齐）、README（测试数，以及举手/张开双臂/手在头部的两道 2D 门说明）。同时按 §22.8 清理了其他文档中已删动作的残留（README、`docs/eval.md`、`docs/frame-schema.md`、`docs/data-collection.md`、`docs/signals.md`、`IDEA.md`；删除记录只留在 §22.8），并修正 `eval-data/real-eval/README.md` 的章节引用（§23 → §22.9）。
+
+**未修 / 边界（下一轮）：** operating 精确率 0.50 的 4 次误报全部来自「把 58s 的 ROI 套到别的机位」
+（b787 转身、walk、seg2 持管）——结论是默认档不判 operating/near（`roi=null` 已如此，页面 hint 有「没有 ROI 不判」），
+要判必须按机位重画 ROI/重标定；near_equipment 漏 2 段（a320 导出 190.1–191.1 未检出人、b787 354.5s 后 overlap 0.2–0.7 未达 0.3）；
+drain_sample 漏 xfmr 0–60（腿证据不可信 → `drainCrouched` 恒 false）；a320 hands-only 段硬判 handAtHead（特写被 Pose
+脑补成「人」，§19.16 的已知边界，需要外观/人体检测证据）。`--fit` 只覆盖 stand/sit/armRaised/reaching，本数据集
+产不出 operating/near/drain 的自动阈值（报告会警告 68 个分位桶不在映射表），本轮 3 个新阈值按实测分布人工定。
+
+### 22.10 P0：人体证据门与 profile 机位绑定（2026-12-22）
+
+针对 §22.9 剩余误差先做 P0（不改 12-18 的三个阈值）：
+
+1. **人体证据门**：`signals.js` 新增 `body_evidence`——肩点可见且非外推、躯干轴可用
+   （`torso`/`head`）、`uprightness > 0`（躯干不水平/倒置）、框形状过 `upper_body` 同一放宽门、
+   躯干轴用到的髋点非外推。`actions.js` 在 `body_evidence === false` 时不判 `handAtHead` /
+   `armRaised` / `bothHandsUp` / `armsOpen` / `oilSample`（缺字段的旧信号 fail-open）。
+   针对手/设备特写被 Pose 补成的人（a320 193.5–207.5s：bbox 388×153、`uprightness≈0.08`）；
+   信号层原始值不变，由动作层拦截。
+2. **profile 机位绑定**：`readProfile` 读可选 `camera`（字符串/数组）；`evaluate.mjs`
+   对**含正例段**的素材在 `labels.camera` 与 profile `camera` 不匹配时默认报错退出（`--compare` 同样），
+   仅 `--allow-camera-mismatch` 可继续诊断重放（报告头写警告 + `profileCamera` 回显）；
+   **只有反例段**的素材（如 `incoming/neg-eq` 的跨机位硬负例）只写告警放行（不误拦
+   `npm run eval` / `npm run accuracy`）；机位检查在 `--resample` 之前。`refuel*.json` 与
+   `pilot-panel.json` 绑定 `camera: "refuel-demo"`（58s 演示片机位），拦住把其它机位素材套
+   `refuel` ROI 的用法（§22.9 的 4 次 operating 误报来源）。
+3. **real-eval 复跑**：a320 弃权段由「通过 0/1、误断言 handAtHead 1 帧」变为 **通过 1/1、0 帧误断言**；
+   默认档/`refuel` 档的 operating / near_equipment / drain_sample / crouch 指标与 §22.9 相同
+   （默认档仍 0/4、0/5 不判；`refuel` 档跨机位报告头带警告，复跑需 `--allow-camera-mismatch`）。
+4. **测试与文档**：`logic-test` 338→**343**（+5：伪人 `body_evidence=false`、原始 `head_near`
+   仍真、动作层 5 个手臂动作全不成立、直立人 `body_evidence=true`、旧信号 fail-open）；
+   `eval-test` 507→**511**（+4：camera 匹配通过、含正例段不匹配默认报错、`--allow-camera-mismatch` 写警告、纯反例不匹配放行并写软警告）；
+   `npm test` 1775→**1784**，23 套件全绿；`docs/signals.md`（`body_evidence`、人体证据门）、
+   `docs/frame-schema.md`、`docs/eval.md`（profile `camera` 字段）、`README` 同步；`check-docs` 8/8。
+
+**未做（P1/依赖数据）**：`near_equipment` 的 `minOverlap` 0.3→0.2 + `uprightBoxRelaxed`
+需要 b787 机位的 ROI/设备框标注后逐档标定，本轮不盲改默认；drain_sample 腿证据降级路径、
+新阈值 `--fit` 映射与阈值扫描表留待下一轮。
 
 ---
 

@@ -267,6 +267,12 @@ console.log('\n[10] 手臂信号');
   const se5 = new SignalEngine();
   const wide = se5.update(person(base([-20, 100, 1], [220, 100, 1])), 1000);
   check('两臂平举外伸 → 张开双臂', wide.armPose.open_wide === true, `elev=${wide.armPose.elev_L.toFixed(0)} reach=${wide.armPose.reach_L.toFixed(2)}`);
+
+  // 2026-12-18：蹲姿双手在膝前（腕低于肩 0.5 躯干长）抬臂角/伸展距离同样满足，但腕高门应挡掉
+  const se6 = new SignalEngine();
+  const low = se6.update(person(base([-20, 160, 1], [220, 160, 1])), 1000);
+  check('腕低于肩超过 maxWristDrop → 不算张开双臂', low.armPose.open_wide === false,
+    `open=${low.armPose.open_wide} reach=${low.armPose.reach_L.toFixed(2)}`);
 }
 
 // —— 11. 手势分类（合成 21 点手）——
@@ -493,6 +499,10 @@ console.log('\n[17] 3D 信号');
   const sValid = new SignalEngine().update(withWorld(raisedKp, mkW()), 1000);
   check('3D 有效且判定未举起 → 以 3D 为准（不退回 2D）',
     sValid.arm.raised_sel_L === false, `sel=${sValid.arm.raised_sel_L} 3d=${sValid.arm.raised3d_L}`);
+  // 2026-12-18：3D 说举起、但 2D 里腕仍在肩下（躯干前倾时的假抬手）→ 不算举手
+  check('3D 举手但 2D 腕在肩下 → 不算举手',
+    s.arm.raised3d_R === true && s.arm.raised_R === false && s.arm.raised_sel_R === false,
+    `sel=${s.arm.raised_sel_R} 3d=${s.arm.raised3d_R} 2d=${s.arm.raised_R}`);
 
   // 没有 world 时不崩，has_world=false，下游退回 2D
   const se2 = new SignalEngine();
@@ -529,6 +539,14 @@ console.log('\n[18] 手在头部');
   const swing = se3.update(person(base([105, 150, 1], [95, 210, 1])), 1000);
   check('走路前摆（腕低于肩）→ 不算手在头部', swing.arm.head_near_R === false,
     `reach=${swing.armPose.reach_head_R?.toFixed(2)}`);
+
+  // 2026-12-18：低头凑手（鼻尖落到肩线以下）→ 不算手在头部
+  const se4 = new SignalEngine();
+  const bentKp = base([120, 60, 1], [110, 210, 1]);
+  bentKp[0] = [100, 115, 1];
+  const bent = se4.update(person(bentKp), 1000);
+  check('鼻尖低于肩线 → 不算手在头部', bent.arm.head_near_L === false,
+    `reach=${bent.armPose.reach_head_L?.toFixed(2)}`);
 }
 
 // —— 18b. 双手高举 ——
@@ -1844,6 +1862,51 @@ console.log('\n[34] 遮挡恢复与上半身尺度');
     },
     perception: { handsOnly: { enabled: false } },
   }));
+}
+
+// —— 35. 人体证据门（P0，2026-12-22）——
+console.log('\n[35] 人体证据门');
+{
+  // 手/设备特写被 Pose 补成的人：wide flat bbox + 躯干接近水平（uprightness≈0.11 < wideMinUpright 0.2）
+  const fakeKp = [
+    [270, 20, 1],                      // 鼻尖
+    [250, 50, 1], [310, 60, 1],        // 双肩
+    [240, 90, 1], [330, 95, 1],        // 双肘
+    [275, 10, 1], [380, 60, 1],        // 腕：左腕贴近鼻尖且高于肩
+    [80, 70, 1], [120, 80, 1],         // 双髋：远离双肩 → 躯干长≈181，躯干近水平
+    [70, 120, 1], [130, 130, 1],
+    [60, 150, 1], [140, 150, 1],
+  ];
+  const fake = { kp: fakeKp, kp_raw: [], bbox: [0, 0, 400, 150], scale: 180, score: 0.75, track_id: 0 };
+  const sigFake = new SignalEngine().update(fake, 1000);
+  check('宽扁框 + 躯干近水平 → body_evidence=false', sigFake.body_evidence === false,
+    `up=${sigFake.uprightness?.toFixed(2)}`);
+  check('伪人原始 head_near 仍为真（证明是动作层在拦）', sigFake.arm.head_near_L === true,
+    `head_near_L=${sigFake.arm.head_near_L}`);
+  const ae = new ActionEngine();
+  let out = null;
+  for (let ts = 0; ts <= 2000; ts += 100) out = ae.update(sigFake, ts);
+  check('body_evidence=false → handAtHead/armRaised/armsOpen/oilSample 全不成立',
+    !out.flags.handAtHead && !out.flags.armRaised && !out.flags.armsOpen && !out.flags.oilSample,
+    JSON.stringify({ hah: out.flags.handAtHead, ar: out.flags.armRaised, ao: out.flags.armsOpen, os: out.flags.oilSample }));
+
+  const sigReal = new SignalEngine().update(person(standKp), 1000);
+  check('正常直立人 → body_evidence=true', sigReal.body_evidence === true,
+    `up=${sigReal.uprightness?.toFixed(2)}`);
+
+  // 兼容旧信号对象（无 body_evidence 字段）：按旧行为放行
+  const aeOld = new ActionEngine();
+  let outOld = null;
+  for (let i = 0; i < 8; i++) {
+    outOld = aeOld.update({
+      ok: true, knee_pick: 170, elbow_pick: 170, uprightness: 0.95, leg_vertical: 1.3,
+      arm: { raised_sel_L: true, raised_sel_R: false, head_near_L: true, head_near_R: false },
+      armPose: { open_wide: true, has_world: false, elev_L: 10, elev_R: 170, reach_L: 0.6, reach_R: 0.6, hands_close: 2 },
+    }, i * 100);
+  }
+  check('旧信号缺少 body_evidence → fail-open（保持旧行为）',
+    outOld.flags.armRaised === true && outOld.flags.handAtHead === true && outOld.flags.armsOpen === true,
+    JSON.stringify({ ar: outOld.flags.armRaised, hah: outOld.flags.handAtHead, ao: outOld.flags.armsOpen }));
 }
 
 console.log(`\n结果：${pass} 通过，${fail} 失败`);

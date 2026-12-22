@@ -291,7 +291,7 @@ node web/test/evaluate.mjs --input eval-data/a.jsonl --autolabel --out eval-data
 | `tol` | 仅计数类：允许误差，正例默认 1；反例默认 0 |
 | `camera` / `subject` / `lighting` / `note` | 可选。报告逐段回显；`camera`/`subject` 是后续分组统计与留一人验证的键 |
 | `track` | 可选。多人素材指定这段属于哪个 track（**优先 `track_uid`**，跨 id 稳定；找不到再按 `track_id`）。手势段同样支持。缺省时取段起点处**面积最大的主目标** |
-| `side` | 可选。`L` / `R` / `any`（也接受 `left` / `right`；`any` 或不写 = 聚合口径）。只看该侧 flag，汇总表按 `(动作, 侧)` 单独出行（`armRaised/L`）。只对注册表里 `sides: true` 的动作有效：`operating` / `oil_sample` / `reach` / `carry` / `point` / `arm_raised` / `hand_head` / `wave`。`drain_sample` 不在其中：它的 `drainSampleL/R` 只是「该侧腕当时低于肩」的**诊断量**，不是逐侧动作判定，评估器不再接受 `drain_sample` 的 `side` 标注（action 注册表已去掉它的 `sides` 标记）。写在姿态、`both_up`、`grab` 等没有逐侧输出的段上会明确报错，不会静默按聚合算。手势段用 `hand`，不要用 `side` |
+| `side` | 可选。`L` / `R` / `any`（也接受 `left` / `right`；`any` 或不写 = 聚合口径）。只看该侧 flag，汇总表按 `(动作, 侧)` 单独出行（`armRaised/L`）。只对注册表里 `sides: true` 的动作有效：`operating` / `oil_sample` / `reach` / `carry` / `point` / `arm_raised` / `hand_head`。`drain_sample` 不在其中：它的 `drainSampleL/R` 只是「该侧腕当时低于肩」的**诊断量**，不是逐侧动作判定，评估器不再接受 `drain_sample` 的 `side` 标注（action 注册表已去掉它的 `sides` 标记）。写在姿态、`both_up`、`grab` 等没有逐侧输出的段上会明确报错，不会静默按聚合算。手势段用 `hand`，不要用 `side` |
 | `scene` | 可选。场景标签，字符串或数组（`"back"` / `["back","occluded"]`）。可写在素材级或段级；段级 = 素材级 ∪ 段级（只能补充，不能删素材级标签）。归一化：小写、空格/连字符 → 下划线（`upper-body` → `upper_body`）。见下文「场景标签」 |
 
 三种时间写法按 `startSec` → `start` → `startFrame` 的优先级取。**起点必须不晚于终点**：
@@ -334,11 +334,11 @@ node web/test/evaluate.mjs --input eval-data/a.jsonl --autolabel --out eval-data
 
 | 类别 | 取值 |
 |---|---|
-| 姿态 | `stand` / `sit` / `crouch` / `upper_upright` / `upper_lean`（`squat_static` / `lying` 已删除，写了会被当成「未知动作名」判失败段并退出码 2）。`crouch` 需要膝/踝可见的全身机位，背对相机时靠 3D 膝角；腿被设备挡住/膝落到髋上方
+| 姿态 | `stand` / `sit` / `crouch` / `upper_upright` / `upper_lean`（写错动作名会被当成「未知动作名」判失败段并退出码 2）。`crouch` 需要膝/踝可见的全身机位，背对相机时靠 3D 膝角；腿被设备挡住/膝落到髋上方
 （`legs_trusted=false`）时弃权，不会硬判。坐与蹲只能靠腿竖直比分，标注时要互配反例。后两个只用于上半身构图，标注时按「躯干直立/前倾」标，不要拿它们当站/坐 |
-| 手臂 | `armRaised` / `armsOpen` / `bothHandsUp` / `handAtHead` / `oilSample` / `drainSample` / `reaching` / `carrying` / `operating` / `near_equipment` / `pointing`（也接受 id `drain_sample`；挥手/抱臂/叉腰/前平举/侧平举已删除，写了会报未知动作） |
+| 手臂 | `armRaised` / `armsOpen` / `bothHandsUp` / `handAtHead` / `oilSample` / `drainSample` / `reaching` / `carrying` / `operating` / `near_equipment` / `pointing`（也接受 id `drain_sample`） |
 | 上下文 | `near_equipment` 是上下文事件（人在设备旁），**不能**和 `operating` 互相替代 |
-| 计数 | `grasp`（`clap` / `squat` / `pushup` 都已整套删除，不再接受这些标签）|
+| 计数 | `grasp` |
 | 手势 | `gesture` —— 另给 `hand`（`L` / `R` / `any`）与 `shape`（`fist` / `open` / `victory` / `pointing` / `thumbs_up` / `ok` / `gun` / `rock`） |
 | 复合反例 | `none` —— 姿态和手臂都不得出现（人不在场 / 完全无动作） |
 | 手臂反例 | `noArm` —— 姿态不限，但不得出现任何手臂动作 |
@@ -552,7 +552,7 @@ node web/test/manifest-check.mjs --init --dir eval-data   # 扫帧文件生成�
 字段与完成标准见 `docs/data-collection.md` §一/§八。退出码可直接进 CI：
 **1 = 文件有错**（清单校验失败，或 labels 读不出/JSON 语法错误/出现未知动作名——截断或拼错的
 文件不会按 0 样本静默统计），**2 = 覆盖度未达标**（清单没错，只是样本量/人物/机位不够），0 = 达标。
-`gesture` / `abstain` 不参与覆盖度统计，但不会报成未知动作；已删除的旧动作（挥手/抱臂/叉腰/前平举/侧平举/鼓掌）会被当成未知动作并让退出码为 1。
+`gesture` / `abstain` 不参与覆盖度统计，但不会报成未知动作；不在动作清单里的标签会被当成未知动作并让退出码为 1。
 
 ## 指标口径
 
@@ -665,8 +665,7 @@ node web/test/evaluate.mjs --dir eval-data --fit --report eval-data/report.md
 - 按动作查 `evaluate.mjs` 的 `SIGNALS_FOR`：例如举手看 `elev_torso_*` 的分位，
   操作设备看 `reach_*` 与设备 ROI/检测框的命中率。
 - 阈值不要贴着分位写，按比例留 10% 余量，否则滤波器稍慢一点就漏。
-- 已删除动作（鼓掌/前平举/侧平举/叉腰/抱臂/挥手）的分位桶不再生成；它们的标签会被当成未知动作。
-- 深蹲/俯卧撑/鼓掌的阈值拟合已随动作删除（`actions.reps.*` 不再存在）
+- 未注册动作的标签不生成分位桶，并会被当成未知动作。
 - **蹲下（`crouch`）的阈值仍手动定**：`--fit-out` 还没有 `crouch.kneeLt / legVerticalLt` 的映射
   （蹲/坐/跪的分位互相重叠，背身 2D 膝角又会被压扁）；先补全身蹲姿标注，再按
   `crouch` 段的 `knee / leg_vertical_pick / hip_knee_drop` 分位人工写 profile。
@@ -696,7 +695,6 @@ node web/test/evaluate.mjs --dir eval-data --fit --fit-out /tmp/fitness-fit.json
 | `sit.kneeLt` / `sit.legVerticalLt` | 对应 `p95` | P95 + margin |
 | `stand/sit.uprightnessGt`、`stand.legVerticalGt` | 对应 `p5` | P5 − margin |
 | ~~`crouch.*`~~ | — | 暂不自动拟合，见上面「蹲下的阈值仍手动定」 |
-| ~~`reps.*` / `gates.*`~~ | — | 周期计数已删除，不再拟合 |
 | `signals.arm.elevTorso.raised` | `armRaised/elev_torso_L/R.p95` | 取两侧**较低** P95 + margin（上限型） |
 | `signals.arm.extend.minReach` | `reaching/reach_L/R.p5` | 取两侧**较高** P5 − margin（下限型） |
 
@@ -756,6 +754,22 @@ profile 可以声明这套阈值是在哪个姿态模型档位下校准的：
 - 页面加载后，若 profile 声明与实际运行的模型不一致，工具条上的 profile 标签会标黄并在状态栏提示。
 - 评估时若数据 meta 里的 `model` 与 profile 的 `model` 不一致，报告头部会给出警告。
   这不是错误（仍然能跑），但此时报告里的数字不能当成"这套阈值在目标档位上的表现"。
+
+### profile 的 camera 字段
+
+profile 可以声明这套 ROI/阈值绑定的机位（字符串或数组，与 labels 的 `camera` 同口径，不区分大小写）：
+
+```json
+{ "name": "refuel", "camera": "refuel-demo", "params": { ... } }
+```
+
+- 评估时若素材 `labels.camera` 与 profile 的 `camera` 对不上，`evaluate.mjs` 对**含正例段**的素材
+  默认报错并拒绝运行（ROI/阈值跨机位复用会放大误报）；只在诊断重放时加 `--allow-camera-mismatch`，
+  报告头会写警告。**只有反例段**的素材（如 `incoming/neg-eq` 的跨机位硬负例）只写入告警、放行，
+  否则 `npm run eval` / `npm run accuracy` 的混合机位负例对照会被误拦。
+- `--compare` 对两份 profile 做同样检查（可同时加 `--allow-camera-mismatch`）。
+- profile 没写 `camera`，或素材没写 `labels.camera` 时不拦（保持旧行为）。
+- 现有 `refuel*.json` 与 `pilot-panel.json` 都绑定 `refuel-demo`（58s 演示片机位）。
 
 ## 门槛（可直接进 CI）
 
@@ -934,8 +948,7 @@ node scripts/replay-consistency.mjs xxx.jsonl --profile web/profiles/pilot-panel
 这几条是跑合成数据时暴露出来的，直接影响你怎么录、怎么标：
 
 1. **反例必须成对**。正例动作（举手/伸手/持物/指向/操作设备/拿取）都要配
-   「没做这个动作」的反例段，否则 precision 永远是 1。已删除动作（叉腰/抱臂/挥手/
-   前平举/侧平举/鼓掌）的判定、信号与阈值都不再存在，旧标签会被当成未知动作。
+   「没做这个动作」的反例段，否则 precision 永远是 1。
 2. **`--timeline` 是你标注时的主工具**，不是评估工具。录完先跑：
    ```bash
    node web/test/evaluate.mjs --input eval-data/a.jsonl --timeline --every 5
