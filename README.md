@@ -78,7 +78,7 @@ serve.py        本地静态服务器
 ## 验证
 
 ```bash
-npm test                        # 23 个纯 Node 测试文件，合计 1784 项，约 22–25s
+npm test                        # 23 个纯 Node 测试文件，合计 1787 项，约 22–25s
 node scripts/check-docs.mjs     # 文档/代码/实测数字一致性（8 项；--skip-tests 时「测试总数」为 SKIP）
 ```
 

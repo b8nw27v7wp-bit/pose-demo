@@ -1349,4 +1349,36 @@ CI 只跑 `npm test` + `check-docs --skip-tests`，而 `check-docs` 只核对文
 
 ---
 
+## 23. 2026-12-22 背身上半身检人召回（整理后的修复）
+
+**现象**：`eval-data/incoming/b787-vcheck-4s.mp4`（b787 取样罐目视检查末 4s，20 帧 @5fps，`refuel` 档）「没有任何一帧识别准确」：
+20 帧只有 9 帧检出人（`person_count` 0/1/2 抖动）、`posture` 全 null、`operating` 只在 #19（3.9s）成立一帧。
+
+**定位（实测）**：
+
+- 不是人物门、也不是 12-22 新加的人体证据门：`personGate.enabled=false` 只多 1 帧（#12）；`personGate.hand.enabled=false`
+  导出的 sha256 与基线逐字节相同；有人帧的 `body_evidence` 全为 true、`upper_body` 全为 true。
+  是 **MediaPipe PoseLandmarker（full，VIDEO 模式，detConf/presenceConf/trackingConf=0.5）在这段背身上半身构图下召回 ~45%**
+  （IMAGE 模式 detConf 0.3 也只有 10/20；0.1 时 15/20，但漏的帧集合与 VIDEO 不同）。
+- 漏检帧让 `upper_*` 的 `streak: 4` 与 `operating` 的 `Hold(1500ms, maxGap 600)` 一直重置：9 个有人帧的
+  `operating_gate` 全是 ok（`operating_any=true`），但最长连续只到 4 帧（0.8s）。
+- `oil_sample` 即使人连续在也不会成立：`sample_R` 只在 3.1s 一帧为真；3.3s `reach_head_R=0.47` 过了距离门，
+  但 `azimuth_body_R=165.6°` 被「手在身体前方」门拒——背身时 `body.facing` 被模型判成 `front`，3D 方位角不可靠
+  （已知的背身 180° 歧义，见 docs/signals.md §三·八·七）。
+
+**改动**：
+
+- `perception.single.detConf / presenceConf / trackingConf` 可配（默认仍 0.5/0.5/0.5，不改全局行为）；
+  `app.js initEstimator()` 传给 `createEstimator`；`validateParams` 校验 (0,1]。
+- 新增实验档 `web/profiles/experiments/b787-vcheck.json`：`refuel` 档参数 + single 0.3/0.3/0.3 +
+  单人漏检回退（IMAGE 模式复用多人估计器）0.1/0.1（`perception.multi.detConf/presenceConf`）。ROI 未按本机位重画。
+- 实测（`deterministic-replay --fps=5`，同一 4s 片段）：检出人 **9→16/20**（缺 #4/#5/#9/#10，1.7s 起连续），
+  `operating` **1→10 帧**（1.7s 起），`upper_upright` **0→4 帧**（0.7s、3.5s 起）；`oil_sample` 仍不成立（方位角门未动）。
+- 测试：`logic-test` 343→**346**（+3：值域、类型、默认值/可覆盖），`npm test` 1784→**1787**；README 数字同步。
+
+**未做**：`oil_sample` 背身方位角门、`posture.upper.uprightGt=0.75` 的抖动（这段 uprightness 在 0.31–0.85 之间跳，
+streak 4 很难连上）——应等在 4s 片段上完成人工标注后用 `--fit` 标定；既有导出不重跑。
+
+---
+
 *文档维护：每完成一个阶段，更新本文件对应阶段的状态与实测数据，不另建文档。§13 的状态列随 R0~R10 推进更新；§16/§17 的 R12/R13 与 R11 状态随两线推进更新；§20 的审查发现修复后并入 §19，不保留临时审核报告；§21 的独立评估器走读结论并入本节，不在 §19 重复；§22 是 2026-12-03 的全景评估基线，后续按 22.6 的路线更新状态。*

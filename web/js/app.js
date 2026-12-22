@@ -542,7 +542,10 @@ async function initEstimator() {
     let lastErr = null;
     for (const delegate of candidates) {
       try {
-        await createEstimator({ model, delegate, runningMode: 'VIDEO', numPoses });
+        await createEstimator({
+          model, delegate, runningMode: 'VIDEO', numPoses,
+          detConf: singleCfg.detConf, presenceConf: singleCfg.presenceConf, trackingConf: singleCfg.trackingConf,
+        });
         estimatorReady = true;
         activeModel = model;
         activeDelegate = delegate;

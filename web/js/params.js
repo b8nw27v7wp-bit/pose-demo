@@ -406,6 +406,14 @@ export const DEFAULT_PARAMS = {
     single: {
       fallback: true,
       fallbackMinScore: 0.45,
+      // NULL：VIDEO 模式姿态模型的三道置信度门（MediaPipe 默认都 0.5）。背身上半身/被设备
+      // 挡住一半的工人实测得分贴在 0.5 边上，整帧漏检会把 Hold / posture streak 一直重置
+      // （2026-12-22 b787 取样罐目视检查 4s：20 帧只检出 9 帧、upper_body 每帧都是 true 但
+      // streak 到不了 4 → 无姿态、operating 只成 1 帧）。需要放宽时在 profile 里改这里；
+      // 改低会让设备/特写更容易被凑成「人」，先确认 personGate 能挡住（见 docs/signals.md）。
+      detConf: 0.5,
+      presenceConf: 0.5,
+      trackingConf: 0.5,
       // 单人道主目标：largest（默认，面积最大）| torso（躯干长最大）| upright（优先高宽比正常）
       // 近景/特写里「面积最大的人」可能是被凑成人的手和设备；换机位前不要凭感觉改。
       target: 'largest',
@@ -1014,6 +1022,15 @@ export function validateParams(overrides = {}) {
       `参数组合非法：perception.handsOnly=${JSON.stringify(handsOnly)} 必须是 `
       + '{ enabled: boolean }（写 null/字符串会在主循环里静默失效）。',
     );
+  }
+  const singleGate = resolved.perception?.single || {};
+  for (const k of ['detConf', 'presenceConf', 'trackingConf']) {
+    const v = singleGate[k];
+    if (typeof v !== 'number' || !(v > 0 && v <= 1)) {
+      throw new Error(
+        `参数组合非法：perception.single.${k}=${JSON.stringify(v)} 必须是 (0, 1] 的数字（MediaPipe 置信度门槛）。`,
+      );
+    }
   }
   validateCrouchParams(resolved.actions?.posture?.crouch);
   validateArmStructure(resolved.signals?.arm);

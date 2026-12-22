@@ -1846,6 +1846,13 @@ console.log('\n[34] 遮挡恢复与上半身尺度');
   check('handsOnly.enabled 非布尔 → 报错', throws({ perception: { handsOnly: { enabled: 'yes' } } }));
   check('handsOnly 被写成 null → 报错', throws({ perception: { handsOnly: null } }));
   check('handsOnly 默认开启', resolveParams({}).perception.handsOnly.enabled === true);
+  check('single.detConf 越界（0）→ 报错', throws({ perception: { single: { detConf: 0 } } }));
+  check('single.presenceConf 写成字符串 → 报错', throws({ perception: { single: { presenceConf: '0.3' } } }));
+  check('single 检测置信门默认 0.5 / 可被 profile 覆盖',
+    resolveParams({}).perception.single.detConf === 0.5
+    && resolveParams({}).perception.single.presenceConf === 0.5
+    && resolveParams({}).perception.single.trackingConf === 0.5
+    && resolveParams({ perception: { single: { detConf: 0.3 } } }).perception.single.detConf === 0.3);
   check('wideMinUpright > 1 → 报错', throws({ signals: { upperBody: { wideMinUpright: 1.2 } } }));
   check('wideMinUpright < 0 → 报错', throws({ signals: { upperBody: { wideMinUpright: -0.1 } } }));
   check('upperBody.minAspect <= 0 → 报错', throws({ signals: { upperBody: { minAspect: 0 } } }));
