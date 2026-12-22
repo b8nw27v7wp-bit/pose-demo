@@ -16,4 +16,4 @@ jobs:
       - name: Unit tests
         run: npm test
       - name: Docs consistency
-        run: node scripts/check-docs.mjs --skip-tests
+        run: node scripts/check-docs.mjs

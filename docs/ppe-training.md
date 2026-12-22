@@ -210,7 +210,7 @@ labels 数对上、检出框非空、`no_helmet` 没被当成 helmet 正例。
 **`linkAcrossIds` 未实现（默认 `false`）。** 目前没有「新 id 在 `reidWindowMs` 内按中心距离/
 外观接回旧 uid」的逻辑。`track_uid` 在同一个轨迹对象生命周期内稳定，是将来 re-id 的锚点；
 跟踪器 `prune()` 丢弃轨迹后重新出现的同一个人会得到新 uid、PPE 计时从 0 开始。
-开启跨 id 继承前必须先做审计日志（把 A 的违规算到 B 头上是责任风险），见 PLAN §18.4 D8。
+开启跨 id 继承前必须先做审计日志（把 A 的违规算到 B 头上是责任风险），见 docs/roadmap.md §18.4 D8。
 
 ### 9.2 `requirePositive` 窗口化
 

@@ -1,6 +1,6 @@
 # 评估与阈值拟合
 
-PLAN §12.3 的 A（评估集）与 B（阈值拟合）落地在这份文档 + `web/test/evaluate.mjs`
+CHANGELOG §12.3 的 A（评估集）与 B（阈值拟合）落地在这份文档 + `web/test/evaluate.mjs`
 （CLI 与公共 re-export）及其实现模块 `web/test/eval/*`（input / replay / metrics / fit / gates / report）。
 **没有这一步，"动作不准"永远是感觉，不是数字。**
 
@@ -80,11 +80,11 @@ npm run eval
 > nearEquipment 对「伏身作业的宽框」放宽竖直门（`uprightBoxRelaxed`），当时复跑为 5/1/4；
 > 12-07 的 Hold 语义修正（`maxGap` 断档不再计入保持时长）后，24.4–31.8s 正例段不再达到
 > 1000ms 有效保持（旧 Hold 把 200ms false 帧与 400ms 未检出时间算进了时长），记为 FN →
-> **4/2/4**（见 PLAN §22.11）。
+> **4/2/4**（见 CHANGELOG §22.11）。
 > 仍未通过的失败集中在两处：a) **特写镜头**（只有手/前臂/设备，没有工人躯干）与短暂停顿——
 > 关键点模型会在特写上「脑补」出完整骨架，几何门分不出它和真工人；b) 24.4–31.8s 段的人体
 > 在 5fps 导出里断断续续（37 帧里 18 帧未检出人，最长连续真值 0.8s）。要再提高只能引入
-> 外观/人体检测证据（见 PLAN §19.16）。n<20，页面只显示「样本不足」；
+> 外观/人体检测证据（见 CHANGELOG §19.16）。n<20，页面只显示「样本不足」；
 > 这组数字只说明“规则在这批素材上可用”，不是泛化准确率。
 > （2026-11-20 的旧记录是 near_equipment 4/2/3；labels 未变，11-20 审核修复后行为变了，
 > 以本机复跑为准。）
@@ -114,8 +114,7 @@ node web/test/evaluate.mjs --dir eval-data
 - **跨机位**：labels 写 `camera`（clip 级或段级），报告按机位分组并给跨组退化；
   PPE 用 `ppe-eval.mjs` 的 `target×camera` 分组。换机位必须重画 ROI、重标、重跑。
 - **A/B 与帧率**：一律用 `scripts/deterministic-replay.mjs` 固定 fps 导出后再比；
-  同一段素材 10fps/5fps 的 operating 数字可能差一截（旧 563 帧导出 TP5/FN1/FP3，
-  当前 290 帧 5fps 导出 TP3/FN3/FP3），不能混用。
+同一段素材不同导出口径（旧 563 帧导出 TP5/FN1/FP3、当前 583 帧口径见本节上方的 operating/near 数字）不能混用。
 
 ## 场景 pilot（2026-11-27，代理标注，待人工复核）
 
@@ -560,7 +559,7 @@ node web/test/manifest-check.mjs --init --dir eval-data   # 扫帧文件生成�
 
 ## 指标口径
 
-- **每个动作单独报** recall / precision，不报总体准确率（会被容易的动作稀释，PLAN §12.4）
+- **每个动作单独报** recall / precision，不报总体准确率（会被容易的动作稀释，CHANGELOG §12.4）
 - 计数类报**每 20 次的绝对误差**，不报"准确率"
 - recall 只统计正例段；precision 的 FP 来自反例段（`!动作` / `none` / `noArm`）以及 `none` 窗口内的乱计数
 - **`nPrecision = TP + FP` 是「被打分的判定次数/事件数」，不是一个反例段算一次**：一个反例段
@@ -786,7 +785,7 @@ node web/test/evaluate.mjs --dir eval-data --json > base.json
 node web/test/evaluate.mjs --dir eval-data --baseline base.json --max-drop 0.05
 ```
 
-- `--max-count-err` 的单位是**每 20 次**（PLAN §13.4）：20 次里错 1 次记 1；多算一倍或完全漏数是 20。
+- `--max-count-err` 的单位是**每 20 次**（docs/roadmap.md §13.4）：20 次里错 1 次记 1；多算一倍或完全漏数是 20。
 - `--min-gesture-recall` / `--max-gesture-abstain`：手势门槛。只在**有手势段**的素材上判定；
   配了门槛却没有任何手势标注时直接报「缺少数据」，不会空素材绿灯。只有 `none` 段窗口里
   判出的手势误报**不算**手势标注（它们只进 precision 的 FP），这种数据也会报缺少数据。

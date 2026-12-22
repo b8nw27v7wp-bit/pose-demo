@@ -10,9 +10,11 @@
 //   2. README「合计 N 项」== npm test 输出里行首空白后的 ok 行数（--skip-tests 时跳过）
 //   3. web/accuracy.json 的 operating / near_equipment TP/FN/FP 与 README、docs/eval.md 一致
 //   4. package.json test 脚本引用的每个 web/test/*.mjs 都存在
+//   5. 叙述口径：已删除的动作/字段不得被写成「现役」
+//   6. 文档内 markdown 相对链接不指向不存在的文件
 
 import { spawnSync } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ARM_ACTIONS } from '../web/js/actions.js';
@@ -241,6 +243,37 @@ function checkNumbers(name, doc, re, expected) {
     '0 处',
     bad.length ? bad.slice(0, 6).join('；') : '0 处',
     bad.length ? '这些字段/表述在引擎里已不存在' : '',
+  );
+}
+
+// 6. 文档内 markdown 相对链接不指向不存在的文件
+{
+  const docFiles = readdirSync(path.join(ROOT, 'docs'))
+    .filter((f) => f.endsWith('.md'))
+    .map((f) => `docs/${f}`);
+  const files = ['README.md', 'IDEA.md', 'PLAN.md', 'CHANGELOG.md', ...docFiles];
+  const bad = [];
+  let total = 0;
+  for (const rel of files) {
+    const text = read(rel);
+    const dir = path.dirname(path.join(ROOT, rel));
+    for (const m of text.matchAll(/\[[^\]]*\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g)) {
+      const target = m[1];
+      if (/^(https?:|mailto:|#)/i.test(target) || target.includes('://')) continue;
+      total += 1;
+      const clean = target.split('#')[0].split('?')[0];
+      if (!clean) continue;
+      if (!existsSync(path.resolve(dir, decodeURIComponent(clean)))) {
+        bad.push(`${rel}:${lineOf(text, m.index)} → ${target}`);
+      }
+    }
+  }
+  add(
+    '文档死链检查',
+    bad.length ? 'FAIL' : 'OK',
+    '0 处',
+    bad.length ? bad.slice(0, 6).join('；') : `${total} 条相对链接全部有效`,
+    bad.length ? '链接指向不存在的文件' : '',
   );
 }
 
