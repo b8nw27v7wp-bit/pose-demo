@@ -283,7 +283,7 @@ node web/test/headless-multi.mjs
 - 导出：`web/models/equipment-oilsample.onnx`（320，opset 12）+ sidecar；
   接入档 [`web/profiles/experiments/refuel-equipment-oilsample.json`](../web/profiles/experiments/refuel-equipment-oilsample.json)。
 
-同一段素材整段播放 + 导出评估（`scripts/clip-recognition.mjs` → `evaluate.mjs`）：
+同一段素材整段播放 + 导出评估（`tools/browser/clip-recognition.mjs` → `evaluate.mjs`）：
 
 | 档位 | 设备框命中采样 | operating TP/FN/FP | R / P |
 |---|---|---|---|
@@ -295,7 +295,7 @@ node web/test/headless-multi.mjs
 （同一份导出分别用 ROI/设备档重放）：两份导出上设备框都把 operating 从 4/2/5 提到 5/1/6
 （旧模型）或 5/1/4（新模型），即召回 +1 段、FP 持平或 −1。n=6 段，差异不显著。
 完整报告、切片与截图在本机 `runs/oil-sample-2026-11-11/`（运行产物，不进 git）。
-切片/识别测试工具：`scripts/slice-video.py`、`scripts/clip-recognition.mjs`。
+切片/识别测试工具：`scripts/slice-video.py`、`tools/browser/clip-recognition.mjs`。
 
 ## 8. 局限与下一步
 

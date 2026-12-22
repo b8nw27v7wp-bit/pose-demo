@@ -21,7 +21,7 @@
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { openPage, sleep } from '../web/test/cdp.mjs';
+import { openPage, sleep } from '../../web/test/cdp.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 let base = 'http://127.0.0.1:8765';
@@ -39,7 +39,7 @@ for (let i = 2; i < process.argv.length; i++) {
 }
 base = base.replace(/\/+$/, '');
 const stamp = new Date().toISOString().slice(0, 10);
-const outDir = path.resolve(outArg || path.join(HERE, '..', 'runs', `refuel-sampling-suite-${stamp}`));
+const outDir = path.resolve(outArg || path.join(HERE, '..', '..', 'runs', `refuel-sampling-suite-${stamp}`));
 const shotsRoot = path.join(outDir, 'shots');
 
 const SETTINGS = {

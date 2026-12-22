@@ -24,7 +24,7 @@
 
 import { copyFile, mkdir, readdir, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { openPage, sleep } from '../web/test/cdp.mjs';
+import { openPage, sleep } from '../../web/test/cdp.mjs';
 
 const args = {
   base: 'http://127.0.0.1:8765',

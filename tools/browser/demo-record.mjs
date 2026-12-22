@@ -6,7 +6,7 @@
 // 无头 Chrome 里跑的就是页面真实渲染（骨架、手部、设备框、动作面板都在）。
 //
 // 用法（先 npm run serve）：
-//   node scripts/demo-record.mjs \
+//   node tools/browser/demo-record.mjs \
 //     --base http://127.0.0.1:8799 \
 //     --clip /eval-data/airport-refuel/b787_jar.mp4 \
 //     --profile /eval-data/equipment/airport/airport-profile.json \
@@ -27,7 +27,7 @@
 import { spawn } from 'node:child_process';
 import { mkdir, readdir, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { openPage, sleep } from '../web/test/cdp.mjs';
+import { openPage, sleep } from '../../web/test/cdp.mjs';
 
 const args = {
   base: 'http://127.0.0.1:8765',

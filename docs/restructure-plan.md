@@ -50,12 +50,24 @@
 - 询证：是否删除 4 个已被 main 包含的本地分支、是否 push main 的 4 个领先提交。
 
 ## 验收清单
-- [ ] `npm test` 全绿（1784 项）
-- [ ] `node scripts/check-docs.mjs` 全 OK（含新增死链检查）
-- [ ] README ≤ 200 行，只留契约；PLAN.md 为索引
-- [ ] `npm run eval:real` 可跑并产出报告
-- [ ] 代码分层（第 3 步）逐项提交，每步测试绿
-- [ ] 第 4 步归档/清理完成并记录
+- [x] `npm test` 全绿（1784 项）
+- [x] `node scripts/check-docs.mjs` 全 OK（9 项，含新增死链检查）
+- [x] README ≤ 200 行（117 行），只留契约；PLAN.md 为索引（26 行）
+- [x] `npm run eval:real` 可跑并产出报告
+- [ ] 代码分层（第 3 步）逐项提交，每步测试绿 —— 部分完成（profile 归档 / stats 移动 / design §3），signals.js 与 app.js 拆分未做
+- [x] 第 4 步归档/清理完成并记录（浏览器脚本 → tools/browser/、日志/tmp/pycache 清理）
 
 ## 执行记录
-（执行时更新到本文件底部；每步一条：日期 / 提交 hash / 验证结果）
+
+- **第 1 步 文档收敛**（`e93e1dd`）：`PLAN.md` 拆为 `docs/design.md`（406 行）+ `docs/roadmap.md`（1057 行）+ `CHANGELOG.md`（1352 行）+ `PLAN.md` 索引（26 行）；旧 README 归档 `docs/reference.md`（859 行），新 README 117 行；删 `docs/illustration-prompt.md`；修 `docs/eval.md` 的 290 帧旧句并改 `PLAN §N` 旧引用；`check-docs.mjs` 新增死链检查、CI 改跑全量。验证：`npm test` 1784 项全绿；`check-docs` 9/9 OK。
+- **第 2 步 评估口径**（`cc3cdda`）：`package.json` 新增 `npm run eval:real`（实测 ~0.9s，exit 2 = 基线有已知失败段，属正常）；`docs/eval.md` 新增「两套口径」表。验证：`check-docs` 8 OK / 1 SKIP（`--skip-tests`）。
+- **第 3 步 代码分层（部分）**（`1355a10`）：4 个实验 profile → `web/profiles/experiments/`；`stats.js` → `web/test/lib/stats.js`（改 2 个测试 import）；`docs/design.md` §3 改为现状结构并列出分层待改项。验证：`npm test` 1784 项全绿。
+- **第 4 步 工具与资产（部分）**（本次提交）：4 个一次性浏览器脚本 → `tools/browser/`（`cdp.mjs` import 与 `HERE/../runs` 已改，`package.json` 同步）；删 `eval-data/*.log`、`eval-data/.tmp-long-720p.mp4`（42M）、`runs/*.log`、`__pycache__`。验证：`node --check` 通过、`npm test` 与 `check-docs` 绿。
+
+## 未做与下一步（需确认或后续 session）
+- `signals.js` 抽 `web/js/scenarios/refuel/`、`app.js` 拆 `input/export/ui`：大改，需 1784 项测试 + 页面级 headless 回归全跑；本轮未做，保留在待办。
+- 小模块合并（headpose+bodyfacing → orientation 等）、死导出清理。
+- eval-data labels 去重（24→14 份唯一 14 份）；`manifest.json` 缺失导致 `manifest-check` 空转。
+- 本地分支 `backup/pre-cleanup-2026-12-07`、`backup/pre-merge-main`、`fix/real-eval-thresholds-p0`、`wip/main-draft-2026-1127` 均为 main 祖先，可删；main 领先 origin 若干提交未 push。
+- `.venv-ppe`（1.2G）与根目录 `.pt`（32M）是否删除（仅重训/转换时需要，可重建）。
+- `runs/` 600M 一次性目录（b787 视频约 120M、headpose-probe 三份 60M、pose-test-measure-fix 三连份等）与 `eval-data/` 3.3G（airport-refuel 2.7G 素材库，real-eval 引用，建议留）。

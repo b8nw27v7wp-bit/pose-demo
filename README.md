@@ -67,6 +67,7 @@ web/            浏览器 Demo（纯静态，无构建链）
   test/           纯 Node 单测 + 离线评估器（evaluate.mjs 与 eval/ 子目录）
 docs/           数据契约、信号定义、评估口径、采集与标注、场景文档
 scripts/        评估/回放/采集/素材脚本；check-docs.mjs 文档一致性检查
+tools/browser/  一次性浏览器脚本（整片观察、录屏、截图；需要 serve.py + Chrome，不进 npm test）
 data/           测试素材（样例图/视频）
 eval-data/      评估素材与标注（不进 git）
 serve.py        本地静态服务器

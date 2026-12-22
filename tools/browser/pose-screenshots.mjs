@@ -20,12 +20,12 @@
 import { mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { openPage, sleep } from '../web/test/cdp.mjs';
+import { openPage, sleep } from '../../web/test/cdp.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const base = (process.argv[2] || 'http://127.0.0.1:8765').replace(/\/+$/, '');
 const stamp = new Date().toISOString().slice(0, 10);
-const outDir = path.resolve(process.argv[3] || path.join(HERE, '..', 'runs', `pose-test-${stamp}`));
+const outDir = path.resolve(process.argv[3] || path.join(HERE, '..', '..', 'runs', `pose-test-${stamp}`));
 
 const SETTINGS_KEY = 'pose-demo.settings.v1';
 const BASE_SETTINGS = {

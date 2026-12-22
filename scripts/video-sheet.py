@@ -2,7 +2,7 @@
 
 用途是「让人/AI 先看懂素材」：HEVC（hvc1/hev1）、AV1（av01）、H.264 都走 OpenCV 解码，
 不依赖浏览器能不能播，也不依赖 ffmpeg。识别链路仍然用 Demo（Chrome），素材能不能播
-由 scripts/clip-recognition.mjs 的预检负责。
+由 tools/browser/clip-recognition.mjs 的预检负责。
 
 用法：
   .venv-ppe/Scripts/python.exe scripts/video-sheet.py <video> [outDir]
