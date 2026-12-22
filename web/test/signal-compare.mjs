@@ -19,7 +19,7 @@ import { readFile, writeFile } from 'node:fs/promises';
 import { SignalEngine } from '../js/signals.js';
 import { profileParams } from '../js/params.js';
 import { ARM_ID_TO_FLAG } from '../js/actions.js';
-import { summarize, overlapCoefficient } from '../js/stats.js';
+import { summarize, overlapCoefficient } from './lib/stats.js';
 import {
   loadFrames, loadLabels as readLabels, frameTs, stripBom, videoTimeMonotonic,
 } from './frame-io.mjs';

@@ -156,36 +156,45 @@ L5 输出层      JSONL / 回放叠加 / WebSocket 推送 / 告警回调 / 报�
 
 ---
 
-## 3. 仓库结构
+## 3. 仓库结构（2026-12-22 现状）
 
 ```
 pose-demo/
-  web/                    通用 Demo（纯静态，双击 index.html 即跑）
+  web/                      浏览器端（纯静态，无构建链；web/js 26 个模块约 12.2k 行）
     index.html
-    js/pose.js            感知适配：MediaPipe PoseLandmarker → 统一 kp_format
-    js/signals.js         L2 原语（角度/状态/计数/滞回/滤波）
-    js/actions.js         动作字典（原语组合的实例）
-    js/draw.js            骨架绘制、置信度着色
-    js/ui.js              面板、导出
-    models/*.task         本地模型文件（离线可用）
-  engine/                 通用引擎（Python 3.11+）
-    sources/              camera.py rtsp.py video.py images.py
-    perceive/             mediapipe_adapter.py rtmpose_onnx.py
-    signals/              angle.py state.py rep.py roi.py relation.py track.py
-    rules/                dsl.py evaluator.py loader.py
-    flow/                 fsm.py
-    output/               jsonl.py replay.py ws.py
-  profiles/               场景配置（通用性就体现在这里）
-    fitness/profile.yaml      深蹲/俯卧撑计数、动作纠正
-    fall/profile.yaml         跌倒检测、久坐提醒
-    workstation/profile.yaml  坐姿、离岗、疲劳姿态
-  data/                   样例视频、校准素材
-  docs/                   契约说明、profile 编写指南、评估流程、插图提示词
-  PLAN.md
+    js/                     —— 通用层 ——
+      kpt.js                关键点格式定义（frame-schema 的代码侧）
+      pose.js / hands.js / handroi.js / handformat.js / handshape.js
+                            感知适配：MediaPipe Pose / Hand → 统一 kpt 契约（含腕部 ROI 补检、手势分类）
+      objects.js / objects-onnx.js / ppe.js
+                            物体检测（MediaPipe 后端 / 自训 ONNX）与 PPE 判定
+      track.js / multi.js   多人跟踪与「每人一套流水线」
+      geometry.js / headpose.js / bodyfacing.js / person-scale.js / tiles.js
+                            几何、头部/人体朝向、尺度锚点、平铺推理
+      signals.js            信号层（角度 / 滤波 / Hold / PhaseSequence / 遮挡外推 …）；
+                            ⚠ 加油场景专用的 operating / near_equipment / oil_sample / drain_sample 四段仍写在本文件里（待抽到 scenarios/）
+      actions.js            动作注册表（唯一）与原语组合
+      params.js             阈值默认值（profile 只写差分）
+      armhint.js / hardcase.js / accuracy.js / draw.js / slot.js
+                            提示文案、难例导出、准确率展示、绘制、模型槽位
+      app.js                组装：输入源 → 感知 → 信号 → 动作 → UI / 导出（3448 行，待拆）
+    profiles/               场景 profile（只写与默认值的差异）
+      refuel.json / refuel-equipment.json / pilot-panel.json   加油场景（主线样例）
+      safety.json / safety-ppe.json                            安全 / PPE 场景
+      experiments/          A/B 实验变体：refuel-strict、refuel-equipment-strict、refuel-equipment-oilsample、refuel-polygon
+    test/                   纯 Node 单测（23 个进 npm test）+ 离线评估器 evaluate.mjs + eval/ 子目录 + lib/stats.js
+    vendor/ models/         前端库与模型（不进 git，npm run fetch:assets 拉取）
+  scripts/                  评估 / 回放 / 采集 / 素材脚本；check-docs.mjs 文档一致性检查
+  docs/                     契约与手册（见 PLAN.md 索引）
+  data/                     样例图 / 视频
+  eval-data/                评估素材与标注（不进 git）：incoming（pilot）、real-eval（回归基线）、airport-refuel（素材库）
+  serve.py                  本地静态服务器
+  PLAN.md                   文档索引（2026-12-22 由原 PLAN 拆为 design / roadmap / CHANGELOG）
 ```
 
-**约定**：`web/js/signals.js` 与 `engine/signals/*.py` 是同一批原语的两份实现（前端 JS、服务端 Python）。原语定义以 `docs/signals.md` 为唯一真相，两边都按它实现。**先做前端那份，因为它能立刻看到效果**。
+**现状与蓝图的差距**：原蓝图里的 `engine/`（Python 服务端）、`docs/rules-dsl.md`、`profiles/fitness|fall|workstation` 均**未实现**；动作判定目前是浏览器端 `actions.js` + `params.js` + profile 阈值。动作集合以 `web/js/actions.js` 注册表为准（11 个注册动作 + 5 姿态 + 1 计数 + 8 手势）。
 
+**分层的现状问题（待整理，见 `docs/restructure-plan.md` 第 3 步）**：加油场景专用信号内嵌在 `signals.js` 主流程与 `params.js` 里；`app.js` 仍是 3448 行的单体（输入状态机 / 导出 / 难例 / DOM 全在一起）。
 ---
 
 ## 4. 技术选型

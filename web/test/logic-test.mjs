@@ -10,7 +10,7 @@ import { validateParams, resolveParams } from '../js/params.js';
 import { classifyHand, HandShapeStabilizer } from '../js/handshape.js';
 import { toHands, handOrientation, spreadRatio } from '../js/handformat.js';
 import { wristRoiBox, offsetHand, wristsToRetry, nearestWristSide } from '../js/handroi.js';
-import { summarize, quantile, overlapCoefficient } from '../js/stats.js';
+import { summarize, quantile, overlapCoefficient } from './lib/stats.js';
 
 let pass = 0;
 let fail = 0;

@@ -136,7 +136,7 @@ node scripts/ppe-model-manifest.mjs web/models/equipment.onnx \
 
 `rois` 非空时旧 `roi` 完全不参与；非空但点非法会 fail-closed（不会悄悄退回矩形）。
 多边形坐标同样是归一化 0~1，多 zone 按「任一包含」判 operating、按「最大重叠」判
-near_equipment。示例见 `web/profiles/refuel-polygon.json`。
+near_equipment。示例见 `web/profiles/experiments/refuel-polygon.json`。
 
 判定顺序：
 
@@ -281,7 +281,7 @@ node web/test/headless-multi.mjs
   **valve** P1.0 **R0** mAP50 0——valve 在这段素材上没学到可迁移特征（19 个训练实例、
   分镜框偏粗，把软管排一起圈进去了）。
 - 导出：`web/models/equipment-oilsample.onnx`（320，opset 12）+ sidecar；
-  接入档 [`web/profiles/refuel-equipment-oilsample.json`](../web/profiles/refuel-equipment-oilsample.json)。
+  接入档 [`web/profiles/experiments/refuel-equipment-oilsample.json`](../web/profiles/experiments/refuel-equipment-oilsample.json)。
 
 同一段素材整段播放 + 导出评估（`scripts/clip-recognition.mjs` → `evaluate.mjs`）：
 
@@ -327,7 +327,7 @@ node web/test/headless-multi.mjs
 - **ROI 约束**（`boxRequireInRoi`）：框必须与本工位 ROI 相交，挡背景里别人的阀门。
   refuel 的 159 个框里 105 个中心在 ROI 外，但绝大多数与 ROI 有重叠，所以用相交而不是中心在内。
 - **人形门**（`requireUprightBox` / `requireValidity`）：横着的人体框（手/油枪特写被凑成躯干）
-  不算人；默认关，精度优先档见 `web/profiles/refuel-equipment-strict.json`。
+  不算人；默认关，精度优先档见 `web/profiles/experiments/refuel-equipment-strict.json`。
   `requireValidity` 打开时会**自动启用** `nearEquipment.validity` 那道门并导出
   `operating_validity`（只写 requireValidity 不再静默失效）。
 - **握持/前臂**（`requireGrip` / `useForearm`）：默认关，原因见下表。

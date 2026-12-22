@@ -264,7 +264,7 @@ FN 是「没人/没设备」还是「手没够到」。
 | `elbowFallbackHideWrist=true` | 4/2/3 | 肘-only 的帧本来腕就不可用，等价于旧行为 |
 
 > 结论：时序确认、ROI 约束、前臂/握持门是**零成本或低成本护栏**；人形门是明确的
-> 精度/召回折中（见 `web/profiles/refuel-equipment-strict.json`），默认档不要换。
+> 精度/召回折中（见 `web/profiles/experiments/refuel-equipment-strict.json`），默认档不要换。
 > 手部模型在这段素材上只有 48/290 帧检出、8 次闭合手型检出（同一帧左右手各算一次，
 > 不是 8 帧；`operating` 帧里仅 1 帧带闭合手型），**requireGrip 目前不可用**。
 
@@ -279,7 +279,7 @@ FN 是「没人/没设备」还是「手没够到」。
 `near_equipment` 按「人体框与区域的最大重叠比例」判（不做面积求和）。缺 `frame_w/frame_h`
 时无法换算像素，多边形视为不可用（fail-closed）。诊断字段：`operating_roi_zone`（命中的 zone id）、
 `near_equipment_zone`、`near_equipment_source`（`equipment|rect|polygon`）、
-`armPose.operating_roi_mode/zones`。示例见 `web/profiles/refuel-polygon.json`（与 refuel 矩形等价）。
+`armPose.operating_roi_mode/zones`。示例见 `web/profiles/experiments/refuel-polygon.json`（与 refuel 矩形等价）。
 
 离线评估（`evaluate.mjs`）回放这条判据时，导出的人必须带 `frame_w/frame_h`（已导出）；
 缺这两个字段时 ROI 无法换算像素，`operating` 会弃权为 false。
@@ -310,7 +310,7 @@ refuel 演示片（refuel 档）：自身 TP3/FN3/FP2（段级 R 0.5 / P 0.6）�
 maxHeightRatio / minInFrame / minShoulderVis / minTorsoVis`。关闭时信号逐位不变；开启后
 `sig.arm.near_equipment_validity` 给出 `{enabled, ok, area_ratio, height_ratio, in_frame,
 shoulder_vis, torso_vis, reasons}`，`near_equipment` 额外要求 `ok`。示例见
-`web/profiles/refuel-strict.json`（只用于同输入 A/B，不是新默认）。
+`web/profiles/experiments/refuel-strict.json`（只用于同输入 A/B，不是新默认）。
 
 2026-11-11 同一份 563 帧 refuel 导出上的 A/B：`refuel-polygon.json`（单区多边形＝旧矩形）
 与 `refuel.json` 的 operating/near_equipment TP/FN/FP **完全一致**（operating 5/1/3，

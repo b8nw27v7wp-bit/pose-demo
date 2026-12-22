@@ -63,7 +63,7 @@ npm run serve          # 多线程 + Range 支持，默认 8765
 web/            浏览器 Demo（纯静态，无构建链）
   index.html      界面
   js/             20+ 个模块：kpt / pose / hands / track / geometry / signals / actions / params / draw / app 等
-  profiles/       场景 profile（只写与默认阈值的差异）
+  profiles/       场景 profile（只写与默认阈值的差异）；experiments/ 为 A/B 实验变体
   test/           纯 Node 单测 + 离线评估器（evaluate.mjs 与 eval/ 子目录）
 docs/           数据契约、信号定义、评估口径、采集与标注、场景文档
 scripts/        评估/回放/采集/素材脚本；check-docs.mjs 文档一致性检查

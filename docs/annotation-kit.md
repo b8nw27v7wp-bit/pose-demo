@@ -52,11 +52,11 @@ HEVC（`hvc1`/`hev1`）或 AV1 素材不用先转码：`npm run inspect -- eval-
 
   点按画面顺时针/逆时针写都可以，至少 3 个；`rois` **非空时旧 `roi` 完全不参与**。
   非空但点写错（越界/少于 3 点）会 fail-closed，不会悄悄退回矩形。本轮没有页面画图工具，
-  坐标需要从截图/图像编辑器量（x/宽、y/高）。`web/profiles/refuel-polygon.json` 是一个
+  坐标需要从截图/图像编辑器量（x/宽、y/高）。`web/profiles/experiments/refuel-polygon.json` 是一个
   与 refuel 矩形等价的最小示例。
 - `nearEquipment.minOverlap` 默认 0.3；refuel 档用 0.5。新场景先用默认，评估后再调。
 - 需要挡掉过小/满屏/大半出画的「人框」时，在 profile 里开 `nearEquipment.validity.enabled`；
-  默认关闭，先用同一份导出做 A/B（`web/profiles/refuel-strict.json`）。
+  默认关闭，先用同一份导出做 A/B（`web/profiles/experiments/refuel-strict.json`）。
 - 阈值默认值见 `docs/signals.md`；一次只改一个场景的 profile，不要改全局默认。
 
 ## 三、录成 JSONL（页面逐帧导出）
