@@ -2708,6 +2708,11 @@ drain_sample 漏 xfmr 0–60（腿证据不可信 → `drainCrouched` 恒 false�
    `eval-test` 507→**511**（+4：camera 匹配通过、含正例段不匹配默认报错、`--allow-camera-mismatch` 写警告、纯反例不匹配放行并写软警告）；
    `npm test` 1775→**1784**，23 套件全绿；`docs/signals.md`（`body_evidence`、人体证据门）、
    `docs/frame-schema.md`、`docs/eval.md`（profile `camera` 字段）、`README` 同步；`check-docs` 8/8。
+5. **real-eval 基线只保留 `refuel` 档（2026-12-22 晚）**：默认档（不带 `--profile`）没有 ROI，
+   operating / near_equipment 恒不判（`roi=null`），硬跑只会得到 0/4、0/5 的伪召回；从
+   `eval-data/real-eval/README.md` 基线表删去默认档行、不再产出 `report-default.md`，回归只跑
+   `refuel` 档（`--allow-camera-mismatch`）。默认参数本身不动：它是所有 profile 的差分基线、
+   通用动作（stand/sit/crouch/手臂）与单测的兜底，页面下拉的「默认阈值」也保留。
 
 **未做（P1/依赖数据）**：`near_equipment` 的 `minOverlap` 0.3→0.2 + `uprightBoxRelaxed`
 需要 b787 机位的 ROI/设备框标注后逐档标定，本轮不盲改默认；drain_sample 腿证据降级路径、
