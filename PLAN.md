@@ -2096,6 +2096,7 @@ abstain 不进分位桶、hardcase 窗口内回绕、JSONL 混排（行内数组
 
 结果（583 帧 / 9 段，含 8 段硬负例）：operating 3/3/3 → **5TP/1FN/4FP（R .833 / P .556）**，
 near 3/3/1 → **5/1/2（R .833 / P .714）**；失败段 10 → **8**，硬负例仍全过。
+（2026-12-22 回正：12-07 的 Hold 断档修正后 operating 实为 4/2/4，上面的 5/1/4 是旧 Hold 下的数，见 §22.11。）
 代价：operating 抖动 12 → 17 次（保持窗变短），已写入报告可接受范围。
 
 剩余 8 段的证据（截图取自 `runs/inspect/`，不入 git）：33.5s / 40s / 50s 是试管、阀门、
@@ -2134,7 +2135,7 @@ near 3/3/1 → **5/1/2（R .833 / P .714）**；失败段 10 → **8**，硬负�
 | 实现 | `drainCrouched` 以 `legsTrusted` 收口：腿证据不可信时膝角与直立度两支都不成立；膝/踝完全不可见（`knee_above_hip` 为 NaN）仍保留上半身前倾兜底，维持「没有证据 ≠ 假证据」 |
 | 回归 | `sampling-test` 39→**41**：新增伪骨架用例——膝折到髋上方 0.5 躯干长（超过 0.3 门）、膝角 67° 仍在 60–120° 区间；修复前成立，修复后 `legs_trusted=false` / `drain_crouched=false` / 动作不成立。另加一条「膝角确实在区间内」的区分力断言 |
 | 测试 | `npm test` 1777→**1779** 全绿（23 套件） |
-| 评估 | pilot 没有 `drain_sample` 标注，`npm run eval` 数字不变：operating 5/1/4、near 5/1/2（退出码 2 是门槛未达标，不是回归） |
+| 评估 | pilot 没有 `drain_sample` 标注；同提交的 Hold 修正让 24.4–31.8s 段不再成立：`npm run eval` 的 operating 变为 **4/2/4**（near 5/1/2 不变），退出码 2 是门槛未达标不是回归。原文写「数字不变：5/1/4」有误，2026-12-22 回正（§22.11） |
 | 文档 | `docs/signals.md` 的 drain 信号表加入 `legs_trusted` 与 `signals.legs.kneeAboveHipMax`，并写明 fail-closed 的代价 |
 
 未处理：`drain_sample` 的逐侧字段仍是瞬时「该侧腕低」，与聚合动作的语义不同（§22 P2）；
@@ -2463,7 +2464,7 @@ replay 的对照）；UI 视觉与交互；PPE/头部/手部关键点的精度�
 | 人体朝向 | 可用但非真值 | 背身 12/12 段被判 front | B/C | 纯关键点 180° 歧义，评估以人工 scene 为准 |
 | 头部朝向 | 可用 | 无实拍精度数字 | D | 2D 近似；门控会大量置 null |
 | 手臂动作（举手/伸手/持物/指向） | 可用 | 无实拍 precision | D | 主要靠合成信号单测 |
-| operating / near_equipment | 初步可用 | operating 5TP/1FN/4FP（R .833/P .556）；near 5/1/2（R .833/P .714） | B-（有泄漏） | 1 人 1 机位 1 片、代理标注、5fps、调参同集 |
+| operating / near_equipment | 初步可用 | operating 4TP/2FN/4FP（R .667/P .50）；near 5/1/2（R .833/P .714）（2026-12-22 复跑） | B-（有泄漏） | 1 人 1 机位 1 片、代理标注、5fps、调参同集 |
 | 油样 / 放油取样 | 可用但未验收 | oil 0 命中、drain 0 命中（11-18 观察轮） | C | drain 腿证据门已修（§19.17）；仍无实拍数字 |
 | 8 种手势 | 可用 | 0 个实拍数字 | D | 只有合成帧与度量工具 |
 | 拿取计数 | 可用 | 无实拍数字 | D | 鼓掌计数已下线 |
@@ -2479,6 +2480,7 @@ replay 的对照）；UI 视觉与交互；PPE/头部/手部关键点的精度�
   （`headless-check` / `headless-multi`）与评估复跑不在 `npm test` 内。
 - `npm run eval`（`eval-data/incoming` + `pilot-panel`）：9 段 / 583 帧，operating 5/1/4、
   near 5/1/2，与 §19.16 一致，可复现。失败集中在 `refuel-operating-demo` 的特写与 0.9s 停顿。
+  （12-03 当时的数；2026-12-22 复跑 operating 为 4/2/4，见 §22.11。）
 - 保留意见（按影响排序）：
   1. **标注来源**：pilot labels 自述「代理起草并二次复核」，无人工真值记录；素材为公开二创视频，
      `docs/data-collection.md` 明确仅限内部。
@@ -2717,6 +2719,41 @@ drain_sample 漏 xfmr 0–60（腿证据不可信 → `drainCrouched` 恒 false�
 **未做（P1/依赖数据）**：`near_equipment` 的 `minOverlap` 0.3→0.2 + `uprightBoxRelaxed`
 需要 b787 机位的 ROI/设备框标注后逐档标定，本轮不盲改默认；drain_sample 腿证据降级路径、
 新阈值 `--fit` 映射与阈值扫描表留待下一轮。
+
+### 22.11 pilot 口径回正：Hold 修正后的基线是 4/2/4（2026-12-22）
+
+2026-12-22 在 main 上实跑 `npm run eval` / `npm run accuracy`（`eval-data/incoming` + `pilot-panel`，
+9 段 / 583 帧）：operating **4TP/2FN/4FP（R 0.667 / P 0.50，Wilson 0.300–0.903 / 0.215–0.785）**，
+near_equipment 5/1/2 不变；而 README、`docs/eval.md`、本文件 §19.16/§19.17/§22.2/§22.3 与
+`web/accuracy.json` 仍写着 12-03 的 5TP/1FN/4FP（paramsHash `fnv1a:d5a7625f`，现在 `e6734eb2`）。
+
+**定位**：同一份数据按提交二分（worktree 复跑 `evaluate.mjs`）——`96c137e` = 5/1/4，
+`86d9509`（12-07 Hold 语义修正：`maxGap` 断档不再计入保持时长）起 = 4/2/4，之后
+`d0e4d3a` / `6346a47` / `90d7430` 都是 4/2/4；near 一直是 5/1/2。
+
+**丢的是哪段、为什么算对**：`refuel-operating-demo` 的 24.44–31.74s 正例段（原 TP）。
+逐帧时间线（`pilot-panel`，5fps）该段 pose 检出断续：窗口 37 帧里 18 帧人未检出（EMPTY，
+最长一段 27.3–28.5s 连续 7 帧），`operating_any` 为真的只有 11 帧：24.9/25.1/25.3、
+26.3–27.1（连续 5 帧）、30.3/30.5、31.7。
+- 旧 Hold：从 24.3s 起算 `since`，24.5s 只有 1 帧 false（200ms，在 600ms maxGap 内不断开），
+  24.5→24.9s 的 400ms 断档（含 24.7s EMPTY）照算进时长，25.3s 凑满 1000ms → active；
+- 新 Hold：扣掉 400ms 断档后 25.3s 有效只有 600ms；之后最长连续真值 26.3–27.1s 800ms，
+  27.3–28.5s 连续 7 帧无人检出（27.1→28.7 真实帧间隔 1600ms > 600ms 直接打断）→
+  有效时长始终 < 1000ms，不再成立。
+结论：**4/2/4 是 Hold 语义修正后的正确基线**；丢掉的是旧算法把「不足 1s 的碎片 + 断档」
+凑出来的伪 TP，不是新 bug。不回调阈值（把 1000ms 降回 0.6–0.8s 等于放弃「持续作业」语义）；
+要召回该段只能靠更密的检出/导出（5fps 下断档 0.4–1.4s）。同段 near_equipment 仍成立
+（near 的 5 个 TP 含该段），说明人确实在设备旁，只是 operating 的手臂证据够不到 1s 连续。
+
+**处置**：同步 README（3 处）、`docs/eval.md` 当前口径块、本文件 §19.16 / §19.17 / §22.2 / §22.3；
+重跑 `npm run accuracy` 刷新 `web/accuracy.json`（generatedAt 2026-12-22，paramsHash
+`fnv1a:e6734eb2`，operating 4/2/4、near 5/1/2）；`npm run eval` 失败仍 9 条期望
+（operating 4 FP + 2 FN、near 1 FN + 2 FP），`check-docs` 8/8、`npm test` 1784 不变
+（本轮仅文档 + 本地 accuracy.json，无代码改动）。
+教训：86d9509 改 Hold 语义却在 §19.17 写「pilot 数字不变」，之后一直没人重跑；
+CI 只跑 `npm test` + `check-docs --skip-tests`，而 `check-docs` 只核对文档与 accuracy.json
+互相一致，不会发现「数字过期」——改阈值 / Hold 语义的提交必须把 `npm run eval` +
+`npm run accuracy` 列进检查单。
 
 ---
 

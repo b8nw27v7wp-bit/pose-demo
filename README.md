@@ -131,9 +131,10 @@ minElbowReach 0.315`；563 帧复核导出上 TP5/FN1/FP3，段级 R 0.833 / P 0
 `web/profiles/refuel-polygon.json`（与 refuel 矩形等价的多边形接线示例）。换机位必须重标重校。
 
 > **2026-11-20 起以 `web/accuracy.json` 为准**：`npm run accuracy` 改为读 `eval-data/incoming`
-> （递归）并带 `pilot-panel` profile，用当前 290 帧 5fps 导出 + 8 段硬负例；2026-12-03 复跑
-> operating 5TP/1FN/4FP（R .833 / P .556），near 5/1/2（R .833 / P .714）。上面的 5/1/3 与 3/3/2
-> 都是 563 帧旧导出，两组数字不可混用。
+> （递归）并带 `pilot-panel` profile，用当前 290 帧 5fps 导出 + 8 段硬负例；2026-12-22 复跑
+> operating 4TP/2FN/4FP（R .667 / P .50），near 5/1/2（R .833 / P .714）。12-03 记录的 5/1/4
+> 是旧 Hold（断档计入保持时长）下的数；12-07 Hold 修正后 24.4–31.8s 段不再成立（PLAN §22.11）。
+> 上面的 5/1/3 与 3/3/2 都是 563 帧旧导出，两组数字不可混用。
 
 **在设备旁（`near_equipment`）** 是独立的上下文事件，**不要**把它并进 `operating`：它只回答
 「人在设备区域里」，人体框 ≥50% 落在 ROI/设备框内（refuel 档）、两肩可见、保持 1s。refuel 上它
@@ -290,7 +291,7 @@ MediaPipe 会把「手 + 取样管/瓶子」补成一个完整的人（鼻/肩/�
   valve/gauge 作为主判据、跨机位/换人泛化。引擎仍会算这些信号，但不得写进验收。
 - **当前证据**：`npm run accuracy` / `npm run eval` 固定读 `eval-data/incoming`（递归）并带
   `pilot-panel`；当前 583 帧、9 段（1 段 58s 正例演示 + 8 段硬负例）。operating
-  5TP/1FN/4FP（R .833 / P .556），near 5/1/2（R .833 / P .714），**n<20，页面只显示「样本不足」**。
+  4TP/2FN/4FP（R .667 / P .50），near 5/1/2（R .833 / P .714），**n<20，页面只显示「样本不足」**。
 - **升级条件**：按 [`docs/data-collection.md`](docs/data-collection.md) 补 **2 人 × 2 机位、
   每个动作 ≥40 正/20 反**，带 `camera` / `subject` 字段，用 `deterministic-replay.mjs` 固定 fps
   复跑；头部角度另用 `web/test/headpose-eval.mjs` 报分档/弃权/MAE。达不到就不扩大承诺。
@@ -757,7 +758,7 @@ profile 还可以写 `"model": "lite"` 声明阈值校准所用的姿态模型�
 ## 已知限制（需要实机或实拍才能消除）
 
 - **动作准确率只有一轮开发集自评**：唯一有逐帧标注的是 583 帧 pilot（1 段 58s 演示 + 8 段硬负例，
-  代理标注），operating 5TP/1FN/4FP、near 5TP/1FN/2FP；12-03 的 profile 又按同一批失败段调过，
+  代理标注），operating 4TP/2FN/4FP、near 5TP/1FN/2FP；12-03 的 profile 又按同一批失败段调过，
   **对外不能当验收数字**。举手/伸手/持物/指向/油样取样/放油取样、拿取计数、8 种手势仍只有合成信号
   单测，没有实拍 recall/precision（2026-11-18 的采样观察轮只记录「能输出什么」，不算准确率）。
   页面「准确率」在 n<20 时只显示「未评估 / 样本不足」，跑完 `npm run accuracy` 才显示实测值；
