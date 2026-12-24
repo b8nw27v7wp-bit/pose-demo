@@ -1550,7 +1550,7 @@ README / `docs/eval.md` 的 pilot 数字；全程未 `git commit` / `git push` /
 
 - `npm test`：24 个测试文件 **1879 项**全绿（退出 0）。
 - `node scripts/check-docs.mjs`：9 项全 OK（含 `README` 测试总数 1879 核对）。
-- 分支合并：本地 7 个分支（`backup/pre-cleanup-2026-12-07`、`backup/pre-merge-main`、`backup/pre-restructure-20261222`、`backup/pre-rtmpose-20261223`、`claude/rtmpose-model-replacement-audit-1d2fd3`、`fix/real-eval-thresholds-p0`、`wip/main-draft-2026-1127`）逐一 `git merge` 均为 already up-to-date（全部是 main 祖先）；未删除分支，未 push。
+- 分支合并：本地 7 个分支（`backup/pre-cleanup-2026-12-07`、`backup/pre-merge-main`、`backup/pre-restructure-20261222`、`backup/pre-rtmpose-20261223`、`claude/rtmpose-model-replacement-audit-1d2fd3`、`fix/real-eval-thresholds-p0`、`wip/main-draft-2026-1127`）逐一 `git merge` 均为 already up-to-date（全部是 main 祖先）；随后经用户确认 `git branch -d` 删除全部 7 个空分支，仅保留 `main`；未 push。
 
 ---
 

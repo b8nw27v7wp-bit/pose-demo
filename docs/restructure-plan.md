@@ -47,7 +47,7 @@
 - `clip-recognition` / `demo-record` / `pose-screenshots` / `refuel-sampling-suite` 归档到 `tools/browser/`，同步 `package.json`。
 - `eval-data` 去重 labels、清理 `*.log` / `.tmp-long-720p.mp4`；`runs/` 一次性目录清理（保留文档引用目录）。
 - `.venv-ppe`（1.2G）与根目录 `.pt`：待用户确认后处理（重训/转换时才需要）。
-- 询证：是否删除 4 个已被 main 包含的本地分支、是否 push main 的 4 个领先提交。
+- 询证：是否删除已被 main 包含的本地分支（2026-12-24 已确认并删除全部 7 个）、是否 push main 的领先提交。
 
 ## 验收清单
 - [x] `npm test` 全绿（2026-12-22 整理当时 1784 项；2026-12-24 RTMPose 合入后为 1879 项，见 `CHANGELOG.md` §27）
@@ -68,7 +68,7 @@
 - `signals.js` 抽 `web/js/scenarios/refuel/`、`app.js` 拆 `input/export/ui`：大改，需 1784 项测试 + 页面级 headless 回归全跑；本轮未做，保留在待办。
 - 小模块合并（headpose+bodyfacing → orientation 等）、死导出清理。
 - eval-data labels 去重（24→14 份唯一 14 份）；`manifest.json` 缺失导致 `manifest-check` 空转。
-- 本地分支 `backup/pre-cleanup-2026-12-07`、`backup/pre-merge-main`、`backup/pre-restructure-20261222`、`backup/pre-rtmpose-20261223`、`claude/rtmpose-model-replacement-audit-1d2fd3`、`fix/real-eval-thresholds-p0`、`wip/main-draft-2026-1127` 均已核验为 main 祖先（2026-12-24 逐分支 `git merge` 结果均为 already up-to-date）；main 领先 origin（在 `6346a47`）若干提交，尚未 push。
+- 本地分支 `backup/pre-cleanup-2026-12-07`、`backup/pre-merge-main`、`backup/pre-restructure-20261222`、`backup/pre-rtmpose-20261223`、`claude/rtmpose-model-replacement-audit-1d2fd3`、`fix/real-eval-thresholds-p0`、`wip/main-draft-2026-1127` 均已核验为 main 祖先（2026-12-24 逐分支 `git merge` 结果均为 already up-to-date），并已按用户确认全部删除（`git branch -d`，仅剩 `main`）；main 领先 origin（在 `6346a47`）若干提交，尚未 push。
 - `.venv-ppe`（1.2G）与根目录 `.pt`（32M）是否删除（仅重训/转换时需要，可重建）。
 - `runs/` 600M 一次性目录（b787 视频约 120M、headpose-probe 三份 60M、pose-test-measure-fix 三连份等）与 `eval-data/` 3.3G（airport-refuel 2.7G 素材库，real-eval 引用，建议留）。
 
@@ -79,4 +79,4 @@
   - 安装步骤：`fetch:assets`（模型/MediaPipe WASM，约 173MB）之外需 `npm run fetch:ort`（onnxruntime-web 1.31.1，约 15MB；默认 RTMPose 与 PPE ONNX 需要）。
   - 已知限制/证据口径：pilot 与 real-eval 是两套素材/口径不合并；RTMPose 只有同机位 58s 演示片与 5 段 real-eval A/B，pilot 数字仍以 MediaPipe `full` 为准；头部朝向在 RTMPose 档不可用（`kp_head=null`）；RTMPose `params_hash` 按模型解析、评估报告头按 `profile.model` 解析的区别写进 `docs/frame-schema.md`/`docs/eval.md`。
   - 设计/路线/归档文档标注现状与历史值（`docs/design.md` §4、§8、§11；`docs/roadmap.md` 顶部；`docs/reference.md` 顶部；`IDEA.md` FPS；`docs/multi-and-objects.md` 多人后端与单人道补救；`docs/open-datasets.md` 基线档位；`docs/annotation-kit.md` 素材编码引用）。
-- 分支：本地 7 个分支均为 main 祖先；逐一 `git merge` 均为 already up-to-date，未删除分支（用户未要求删除）。
+- 分支：本地 7 个分支均为 main 祖先；逐一 `git merge` 均为 already up-to-date，经用户确认后已全部用 `git branch -d` 删除（现仅剩 `main`）。
