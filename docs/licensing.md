@@ -4,7 +4,8 @@
 准确率口径、数据采集与验收证据链分别见 [`eval.md`](eval.md)、[`data-collection.md`](data-collection.md)
 和 [`open-datasets.md`](open-datasets.md)。
 
-> 结论先说：**MediaPipe / EfficientDet 资产是 Apache-2.0，可以随产品分发；Ultralytics YOLOv8
+> 结论先说：**MediaPipe / EfficientDet / RTMPose / RTMDet 资产标 Apache-2.0，代码层可随产品分发
+> （RTMPose / RTMDet 权重的训练集条款需另行核对，见下）；Ultralytics YOLOv8
 > 导出的 ONNX 是 AGPL-3.0，不能进闭源交付；MOT17 与公开二创视频只能内部用于开发验证，
 > 不能进验收证据链或发布物。** 许可未处理完之前，不要对外承诺“可商用”。
 
@@ -16,7 +17,13 @@
 | MediaPipe Pose Landmarker（lite / full / heavy） | `web/models/pose_landmarker_*.task` | Apache-2.0 | URL、版本 `/1/`、sha256 锁定在 `scripts/assets.lock.json` |
 | MediaPipe Hand Landmarker | `web/models/hand_landmarker.task` | Apache-2.0 | 同上 |
 | EfficientDet-Lite0 | `web/models/efficientdet_lite0.tflite` | Apache-2.0 | 物体检测底座；GPU delegate 在本机会 trap，默认 CPU |
-| onnxruntime-web | 依赖（PPE/设备 ONNX 后端） | MIT | 随发布物保留版权与许可文本 |
+| RTMPose body7（s / m，SimCC COCO-17，256×192） | `web/models/rtmpose_s_body7.onnx`、`rtmpose_m_body7.onnx`（+ `.onnx.json` sidecar） | Apache-2.0（代码与权重声明） | 默认姿态后端（`rtmpose-m` / `rtmpose-s`）；URL / zip sha256 / 文件 sha256 锁在 `scripts/assets.lock.json`。**训练集混了 AI Challenger (AIC)、CrowdPose、PoseTrack18、MPII、COCO 等公开数据集，闭源商用前需逐个核对数据集条款** |
+| RTMDet-nano 人框（320×320，端到端内置 NMS） | `web/models/rtmdet_nano_person.onnx`（+ `.onnx.json` sidecar） | Apache-2.0（代码与权重声明） | RTMPose 的 top-down 人框检测器（MMPose 官方 CPU 组合）；同上需核对训练集条款（含 COCO 等） |
+| onnxruntime-web | 依赖（PPE ONNX / RTMPose 后端） | MIT | 随发布物保留版权与许可文本 |
+
+RTMPose / RTMDet 的“Apache-2.0”来自 OpenMMLab 仓库与权重发布页的声明；权重是多数据集混训，
+上游没有逐数据集列出条款。对外交付前要拿数据集许可原文逐项核对（至少 COCO、CrowdPose、
+AIC、PoseTrack18、MPII）；没核完之前只能内部研究/演示，不能写进“可商用”承诺。
 
 这些资产的许可文本建议随发布物放进 `THIRD_PARTY_NOTICES`（至少包含 Apache-2.0 全文、
 MediaPipe 版权归属和 onnxruntime-web 的 MIT 文本）。模型本身按“现状”提供，不附带准确率担保。
@@ -56,7 +63,7 @@ AGPL-3.0 的关键约束：
 
 ## 四、许可信息随模型 sidecar / 发布物一起提供
 
-`web/models/*.onnx.json` 目前记录 `labels`、`inputSize`、`sha256` 等推理元数据，但**没有许可字段**。
+`web/models/*.onnx.json` 目前分两类：RTMPose / RTMDet-nano 的 sidecar 由 `scripts/fetch-assets.py` 生成，含 `license`、`sha256`、`sourceUrl`/`archiveSha256` 等来源元数据（仅作来源/许可记录，运行时尚未读取校验）；既有的设备检测 / PPE 模型 sidecar 仍只有 `labels`、`inputSize`、`sha256` 等推理元数据、**没有许可字段**。
 对外交付前，每个模型 sidecar 至少补齐：
 
 ```json
@@ -83,6 +90,7 @@ AGPL-3.0 的关键约束：
 
 - [ ] `web/models/` 与交付包中没有 Ultralytics 导出的 `.onnx` / `.pt`；或已购买 Enterprise 授权并归档凭证。
 - [ ] 新检测器的许可证原文、权重来源、版本、sha256 已核对，并写入 sidecar 与 `THIRD_PARTY_NOTICES`。
+- [ ] RTMPose / RTMDet 权重的训练集条款（AIC / CrowdPose / PoseTrack18 / MPII / COCO 等）已逐项核对并留档；未核完不进闭源商用交付。
 - [ ] MOT17、公开二创视频、`data/` 测试素材没有进入交付包、验收报告、演示视频或 `web/accuracy.json` 的依据链。
 - [ ] 使用 MOT17 负例得到的数字已重跑替换；对外报告只引用自有/授权数据。
 - [ ] 人员影像有书面授权，已去标识/打码，明确保存期、访问权限与删除方式。

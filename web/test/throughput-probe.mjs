@@ -6,6 +6,7 @@
 // 选项：
 //   --src      相对路径（默认 /eval-data/open/mot17/MOT17-05-FRCNN.mp4）
 //   --profile  profile URL（默认不加载，用内置默认参数）
+//   --model    full|heavy|lite|rtmpose-m|rtmpose-s（默认 full，保持历史吞吐基线可比；页面默认档已是 rtmpose-m）
 //   --multi    0|2|3|4（0 = 关多人；默认 3）
 //   --hands    0|1（默认 1）
 //   --objects  0|1（默认 0；onnx/mediapipe 后端由 profile 决定）
@@ -22,7 +23,7 @@ const DEFAULT_SRC = '/eval-data/open/mot17/MOT17-05-FRCNN.mp4';
 
 function parse(argv) {
   const o = {
-    base: DEFAULT_BASE, src: DEFAULT_SRC, profile: '',
+    base: DEFAULT_BASE, src: DEFAULT_SRC, profile: '', model: 'full',
     multi: 3, hands: 1, objects: 0, fps: 0, seconds: 8,
   };
   for (let i = 0; i < argv.length; i++) {
@@ -30,6 +31,7 @@ function parse(argv) {
     const num = (v) => Number(v);
     if (a === '--src') o.src = argv[++i];
     else if (a === '--profile') o.profile = argv[++i] || '';
+    else if (a === '--model') o.model = argv[++i] || 'full';
     else if (a === '--multi') o.multi = num(argv[++i]);
     else if (a === '--hands') o.hands = num(argv[++i]);
     else if (a === '--objects') o.objects = num(argv[++i]);
@@ -70,6 +72,18 @@ async function main() {
   const { cdp, errors, close } = await openPage(url);
   let exitCode = 0;
   try {
+    // 固定默认 full 保持历史吞吐基线可比（页面默认档已改为 rtmpose-m）；--model 可覆盖。
+    const switched = await cdp.eval(`(() => {
+      const el = document.getElementById('modelSel');
+      if (!el) return null;
+      if (![...el.options].some((o) => o.value === ${JSON.stringify(opts.model)})) return null;
+      if (el.value !== ${JSON.stringify(opts.model)}) {
+        el.value = ${JSON.stringify(opts.model)};
+        el.dispatchEvent(new Event('change'));
+      }
+      return el.value;
+    })()`);
+    if (switched !== opts.model) throw new Error(`模型切换失败：${opts.model}（实际 ${switched}）`);
     // 等 profile 真正生效再改开关：否则会先按默认参数把 mediapipe 物体检测建出来，
     // profile 里的 onnx 后端就再也不会生效（ensureObjectDetector 看到 objectReady 直接返回）。
     for (let i = 0; i < 40; i++) {
@@ -141,6 +155,7 @@ async function main() {
     const elapsed = (Date.now() - t0) / 1000;
     const tm = (k) => median(samples.map((x) => x.timing?.[k] ?? 0));
     const out = {
+      model: opts.model,
       fps_cap: Number(ui?.fps) || 0,
       multi: opts.multi, hands: opts.hands, objects: opts.objects,
       // 应用自报 fps（0.5s 窗口）与按帧增量算的实测处理速率

@@ -31,7 +31,8 @@ export function torsoScalePx(kp) {
  * 可见点太少（人体大部分出画）时退回画面内点，再不行退回全量，保证 bbox 永远有效。
  */
 export function visibleBBox(raw, w, h, minVis) {
-  const pts = raw.map((p) => ({ x: p.x * w, y: p.y * h, v: p.visibility ?? 0 }))
+  // RTMPose 等 COCO-17 后端把 17 点放进 33 槽位，非 COCO 槽为 null，这里跳过空槽
+  const pts = (raw || []).filter(Boolean).map((p) => ({ x: p.x * w, y: p.y * h, v: p.visibility ?? 0 }))
     .filter((p) => Number.isFinite(p.x) && Number.isFinite(p.y));
   const inFrame = pts.filter((p) => p.x >= -0.02 * w && p.x <= 1.02 * w
     && p.y >= -0.02 * h && p.y <= 1.02 * h);

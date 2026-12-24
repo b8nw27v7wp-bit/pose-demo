@@ -99,6 +99,12 @@ class RangeHandler(SimpleHTTPRequestHandler):
 
     def end_headers(self):
         self.send_header("Cache-Control", "no-store")
+        # 跨源隔离（crossOriginIsolated=true）→ onnxruntime-web 才能用多线程 WASM（SharedArrayBuffer 必需）。
+        # 实测 RTMPose-m 浏览器 pose 阶段：单线程 ~530ms/帧 → 4 线程 ~215ms/帧（RTMDet 人检 180→68ms）。
+        # 页面所有资源都同源（无外网字体/脚本/图片），加这两个头不会拦到自己的请求；
+        # 若以后引入跨域资源，需要对方带 CORS/CORP 或改回。eval-data 里的测试页脚本都走同一 base URL。
+        self.send_header("Cross-Origin-Opener-Policy", "same-origin")
+        self.send_header("Cross-Origin-Embedder-Policy", "require-corp")
         super().end_headers()
 
     def log_message(self, fmt, *args):

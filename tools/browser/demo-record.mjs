@@ -108,8 +108,10 @@ const record = {
 
 try {
   // 与截图/识别脚本同一套固定设置：不镜像、骨架/手部/关键点全开、单人。
+  // model 固定 MediaPipe full 对照档（页面默认已改为 rtmpose-m）；settingsVersion=2 让页面
+  // 采纳存进去的 model，否则无版本号设置里的 model 会被页面忽略、静默跑成 rtmpose-m。
   await cdp.eval(`localStorage.setItem('pose-demo.settings.v1', ${JSON.stringify(JSON.stringify({
-    model: 'full', delegate: 'GPU', fps: '30',
+    model: 'full', delegate: 'GPU', fps: '30', settingsVersion: 2,
     skeleton: true, hands: true, points: true, mirror: false, loop: false,
     multi: false, profile: { id: 'default', url: null },
   }))}); true`);

@@ -3,13 +3,14 @@
 > 2026-12-22 自 `PLAN.md` 拆出，保留原 § 编号。以下是 2026-10-29 ~ 12-01 期间写的计划原文，
 > 部分已完成或已过时：**现状看 `README.md`，落地记录看 `CHANGELOG.md`**。
 
-## 当前未完成（2026-12-22 摘要）
+## 当前未完成（2026-12-24 摘要）
 
-- **引擎侧**：Python 服务端引擎、YAML 规则 DSL、模型 adapter 均未实现；当前动作判定是 `web/js/actions.js` 的代码规则 + profile 阈值（`web/profiles/*.json`）。
-- **数据**：按 `docs/data-collection.md` 补 2 人 × 2 机位、每动作 ≥40 正 / 20 反；手势、头姿、油样取样、放油取样仍无实拍准确率。
+- **引擎侧**：Python 服务端引擎、YAML 规则 DSL、服务端模型 adapter 均未实现；当前动作判定是 `web/js/actions.js` 的代码规则 + profile 阈值（`web/profiles/*.json`）。
+- **感知现状**：浏览器默认姿态后端已由 MediaPipe `full` 换为 RTMPose（`rtmpose-m` / `rtmpose-s`，RTMDet-nano 人框 + body7 SimCC COCO-17，onnxruntime-web WASM，纯 2D 无 `worldLandmarks`）；MediaPipe `full`/`heavy`/`lite` 保留对照，手部/物体/PPE 仍是 MediaPipe 或自训 ONNX。RTMPose 只在一段同机位 58s 演示片与 5 段 real-eval 上做过 A/B，跨机位/换人未校准；`pilot-panel` 数字仍以 MediaPipe `full` 为准（`CHANGELOG.md` §24–§27、`docs/eval.md`）。
+- **数据**：按 `docs/data-collection.md` 补 2 人 × 2 机位、每动作 ≥40 正 / 20 反；手势、头姿、油样取样、放油取样仍无实拍准确率；`arm_raised` / `arms_open` / `hand_head` / `point` / `oil_sample` 在 RTMPose 下没有实拍正例段。
 - **评估**：`eval-data/real-eval`（5 段人工标注 / 765 帧）作真实素材回归基线（`npm run eval:real`），样本仍少（n<20），未进 CI；多人 PPE 事件未接主报告。
-- **页面/设备**：摄像头实时路径无自动化；3 人以上 / 交叉遮挡的跟踪稳定性无数据；PPE 冒烟模型与设备检测器精度不足以考核。
-- **文档**：`docs/reference.md` 是旧 README 全文归档（数字为历史值）；对外口径以 `README.md` 为准。
+- **页面/设备**：摄像头实时路径无自动化；RTMPose 浏览器播放仅约 3.4（m）/ 6.4（s）FPS，远低于 MediaPipe `full` ≈26 FPS；3 人以上 / 交叉遮挡的跟踪稳定性无数据；PPE 冒烟模型与设备检测器精度不足以考核。
+- **文档**：`docs/reference.md` 是旧 README 全文归档（数字与路径为历史值）；对外口径以 `README.md` 为准。
 
 ---
 

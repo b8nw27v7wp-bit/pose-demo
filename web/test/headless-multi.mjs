@@ -47,7 +47,15 @@ async function waitFor(cdp, expr, { timeout = 25000, label = '' } = {}) {
 const { cdp, errors, close } = await openPage(url);
 
 try {
-  console.log(`\n[1] 默认（单人）路径 — ${url}`);
+  // 本脚本的原职责是 MediaPipe 链路（默认档已改为 rtmpose-m：3 秒素材按 3 FPS 根本跑不满
+  // 下面 [1] 的 20 帧）。显式切回 full 保持原断言口径；RTMPose 的页面级回归见
+  // eval-data/incoming/_inspect/rtmpose-cdp-smoke.mjs 与 deterministic-replay。
+  await cdp.eval(`(() => {
+    const el = document.getElementById('modelSel');
+    if (el) { el.value = 'full'; el.dispatchEvent(new Event('change')); }
+    return true;
+  })()`);
+  console.log(`\n[1] 默认（单人）路径 — ${url}（模型 full）`);
   const ready = await waitFor(cdp, 'window.__pose && window.__pose.state.frames > 20', {
     label: '模型就绪并跑满 20 帧',
   });

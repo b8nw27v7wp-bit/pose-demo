@@ -145,8 +145,10 @@ try {
 
   // 截图用固定设置：不镜像、骨架/关键点/手部全开。localStorage 是页面级设置，
   // 不写的话默认 mirror=true，截图里的面板文字是反的。
+  // model 固定 MediaPipe full 对照档（页面默认已改为 rtmpose-m）；settingsVersion=2 让页面
+  // 采纳存进去的 model，否则无版本号设置里的 model 会被页面忽略、静默跑成 rtmpose-m。
   await cdp.eval(`localStorage.setItem('pose-demo.settings.v1', ${JSON.stringify(JSON.stringify({
-    model: 'full', delegate: 'GPU', fps: '30',
+    model: 'full', delegate: 'GPU', fps: '30', settingsVersion: 2,
     skeleton: true, hands: true, points: true, mirror: false, loop: false,
     multi: false, profile: { id: 'default', url: null },
   }))}); true`);

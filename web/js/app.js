@@ -1,7 +1,8 @@
 // app.js — 组装层：输入源 → 感知（姿态 + 手部）→ 信号 → 动作 → 可视化/导出
 import {
-  createEstimator, detectVideo, toPersons, closeEstimator, isSuperseded,
+  createEstimator, detectVideo, detectImage, toPersons, closeEstimator, isSuperseded,
   createMultiEstimator, detectMultiImage, detectMultiTiled, closeMultiEstimator, multiEstimatorInfo,
+  isRtmposeModel, resetPoseState, DEFAULT_RTMPOSE_MODEL,
 } from './pose.js';
 import { createHandEstimator, detectHandsVideo, detectHandsNearWrists, toHands, handsReady, closeHandEstimator } from './hands.js';
 import { wristsToRetry } from './handroi.js';
@@ -14,9 +15,10 @@ import { explainArmActions, DEFAULT_HINT } from './armhint.js';
 import { bodyFacingText, bodyFacingSourceText } from './bodyfacing.js';
 import { loadAccuracyReport, accuracyFor, formatAccuracy, accuracyStale } from './accuracy.js';
 import {
-  resolveParams, validateParams, profileParams, profileName as profileNameOf, paramsHash,
+  resolveParams, resolveParamsForModel, validateParams, profileParams, profileName as profileNameOf, paramsHash,
 } from './params.js';
 import { hasRegionConfig, personPlausibility, personDisplayable, personCoveredByHand } from './geometry.js';
+import { resolvePersonGateForModel } from './pose-rtmpose.js';
 import { buildHardcase, HARDCASE_ACTIONS, HARDCASE_AFTER_MS, HARDCASE_BEFORE_MS } from './hardcase.js';
 import { drawSkeleton, drawHand, drawBoxes, drawTrackLabel, clearCanvas } from './draw.js';
 import { Tracker, area } from './track.js';
@@ -104,8 +106,8 @@ const profileUrl = new URLSearchParams(location.search).get('profile');
 const detReplay = new URLSearchParams(location.search).get('det') === '1';
 let activeParams = {};
 let profileName = 'default';
-// profile 可以声明它是在哪个模型档位下校准的（lite/full）。阈值与档位是绑定的：
-// full 的关键点更稳，用 full 拟合的阈值拿到 lite 上可能就漏计（PLAN §13 R0）。
+// profile 可以声明它是在哪个模型档位下校准的（MediaPipe full/heavy/lite 或 RTMPose rtmpose-m/s）。
+// 阈值与档位是绑定的：各档关键点噪声/分数分布不同，混用可能漏计或误报（PLAN §13 R0）。
 let profileModel = null;
 // 实际跑起来的模型/后端：导出时写进 meta，否则事后无法判断数据出自哪一档
 let activeModel = null;
@@ -122,8 +124,46 @@ let ppeMonitor = new PpeMonitor(resolveParams(activeParams).signals.ppe);
 let multiCfg = resolveParams(activeParams).perception.multi;
 // 单人道漏检补救参数（见 params.js perception.single）
 let singleCfg = resolveParams(activeParams).perception.single;
+// RTMPose 参数（见 params.js perception.rtmpose）
+let rtmposeCfg = resolveParams(activeParams).perception.rtmpose;
 // 人物有效性门（见 params.js perception.personGate）：低清晰度特写里的「手+取样管」误检
-let personGateCfg = resolveParams(activeParams).perception.personGate;
+let personGateBaseCfg = resolveParams(activeParams).perception.personGate;
+// 按当前档位解析后的门限：MediaPipe 档位 = 上面的原值；RTMPose 档位用 perception.rtmpose 的 gateMin*
+// （除非 profile 显式写了 perception.personGate.minScore / minAnchorVis）。
+let personGateCfg = personGateBaseCfg;
+
+/**
+ * 按当前模型档位刷新「依赖分数分布/维度的判定参数」：
+ *   - personGate 的 minScore/minAnchorVis（resolvePersonGateForModel）；
+ *   - signals/actions 的模型专属阈值（resolveParamsForModel：RTMPose 用 perception.rtmpose.thresholds，
+ *     MediaPipe 用 DEFAULT_PARAMS 原值），并重建 PersonPipelines（里面的 SignalEngine/ActionEngine
+ *     构造时固化阈值，只改引用不重建会继续用旧门）；
+ *   - 同步 scaleCfg / handVisMin / armhint tooltip 读的 signalsCfg/operatingCfg/holdsCfg，
+ *     保证界面 tooltip 写的阈值与引擎实际执行的一致。
+ * 注意：profile 的 minScore 等显式覆盖优先级最高（resolveParamsForModel 内保证）。
+ */
+function refreshModelScopedParams(model) {
+  const m = model || $('modelSel')?.value || activeModel || DEFAULT_RTMPOSE_MODEL;
+  personGateCfg = resolvePersonGateForModel(
+    { perception: { personGate: personGateBaseCfg, rtmpose: rtmposeCfg } }, activeParams, m,
+  );
+  const mp = resolveParamsForModel(activeParams, m);
+  activeParamsHash = paramsHash(activeParams, m);
+  pipelines = new PersonPipelines(mp);
+  signalsCfg = mp.signals;
+  holdsCfg = mp.actions.holds;
+  operatingCfg = mp.signals.arm.operating;
+  operatingHolds = mp.actions.holds;
+  nearEquipmentCfg = mp.signals.arm.nearEquipment;
+  nearEquipmentHolds = mp.actions.holds;
+  operatingRoi = hasRegionConfig(operatingCfg);
+  handVisMin = mp.signals.visMin;
+  scaleCfg = {
+    minHipVis: signalsCfg.minTorsoVis,
+    minShoulderVis: signalsCfg.minTorsoVis,
+    shoulderToTorso: signalsCfg.shoulderToTorso,
+  };
+}
 // 无人体时仍识别手（只显示手势，不判身体动作）；见 params.js perception.handsOnly
 let handsOnlyCfg = resolveParams(activeParams).perception.handsOnly;
 // operating 的 profile 配置：ROI 是静态配置，没有画面时也要能告诉用户不可用，
@@ -194,35 +234,38 @@ function applyParams(params, name = 'default') {
   // 先校验再落地：非法组合（如 boxMaxAgeMs 覆盖不了 objects.intervalMs）直接抛给调用方，
   // loadProfile 会显示错误并保留上一个 profile。不能先改 activeParams 再报错——
   // 那时引擎已经按半套参数重建，界面上的 profile 名与真实阈值对不上。
-  const resolved = validateParams(params || {});
+  const resolved = validateParams(params || {}, $('modelSel')?.value);
   activeParams = params || {};
   profileName = name;
   // 换参数必须重建：滤波器和计数器持有状态，只改字段会让它们停在上一次的参数上
-  pipelines = new PersonPipelines(activeParams);
+  // （PersonPipelines 由下方 refreshModelScopedParams 按模型档位解析阈值后统一重建）
   tracker = new Tracker(resolved.signals.track);
   ppeMonitor = new PpeMonitor(resolved.signals.ppe);
   multiCfg = resolved.perception.multi;
   singleCfg = resolved.perception.single;
-  personGateCfg = resolved.perception.personGate;
+  rtmposeCfg = resolved.perception.rtmpose;
+  personGateBaseCfg = resolved.perception.personGate;
   handsOnlyCfg = resolved.perception.handsOnly;
-  operatingCfg = resolved.signals.arm.operating;
-  operatingHolds = resolved.actions.holds;
-  nearEquipmentCfg = resolved.signals.arm.nearEquipment;
-  nearEquipmentHolds = resolved.actions.holds;
+  // 先填一遍未按模型覆盖的基线值，随后 refreshModelScopedParams 覆盖为当前模型实际执行值
   signalsCfg = resolved.signals;
   holdsCfg = resolved.actions.holds;
+  operatingCfg = signalsCfg.arm.operating;
+  operatingHolds = holdsCfg;
+  nearEquipmentCfg = signalsCfg.arm.nearEquipment;
+  nearEquipmentHolds = holdsCfg;
   scaleCfg = {
     minHipVis: signalsCfg.minTorsoVis,
     minShoulderVis: signalsCfg.minTorsoVis,
     shoulderToTorso: signalsCfg.shoulderToTorso,
   };
-  operatingRoi = hasRegionConfig(operatingCfg);
+  handVisMin = signalsCfg.visMin;
+  refreshModelScopedParams();
   objectCfg = resolved.perception.objects;
   // 换参数/模型后允许补救路径重新尝试建 IMAGE 估计器
   fallbackPoseFailed = false;
   shapeStable = makeShapeStable(activeParams);
   handsOnlyStable = makeShapeStable(activeParams);
-  activeParamsHash = paramsHash(activeParams);
+  // activeParamsHash 由 refreshModelScopedParams 按当前档位（含 RTMPose 专属阈值）写入
   // 场景档可以声明"这个场景需要多人/物体检测"：profile 里写 perception.multi.enabled
   // 就直接把开关带上，否则每一次换场景都要人工记得勾两个复选框。
   //
@@ -260,7 +303,6 @@ function applyParams(params, name = 'default') {
   $('chkObjects').checked = objectOn;
   $('multiSel').hidden = !multiOn;
   handRoiCfg = resolved.signals.hand.roi;
-  handVisMin = resolved.signals.visMin;
   resetRuntime();
   // 阈值变了，准确率报告可能过期：重算提示文案里的参数指纹比对
   refreshAccuracy();
@@ -463,6 +505,8 @@ function saveSettings() {
       points: $('chkPoints').checked,
       mirror: $('chkMirror').checked,
       loop: $('chkLoop').checked,
+      // 2 = 默认姿态模型切到 RTMPose 后的版本标记（老 localStorage 里的 full 不再覆盖新默认）
+      settingsVersion: 2,
       profile: { id: $('profileSel').value, url: customProfileUrl },
       cameraFacing,
       cameraDeviceId,
@@ -479,7 +523,9 @@ function applyStoredSettings() {
     const val = String(v);
     if ([...el.options].some((o) => o.value === val)) el.value = val;
   };
-  pick('modelSel', s.model);
+  // 老设置（无 settingsVersion=2）里存的 model 是 MediaPipe 档：首次升级让位给新默认 RTMPose，
+  // 之后用户在页面手动切模型会写 settingsVersion=2，正常记忆用户选择。其余 fps/profile 等设置照常恢复。
+  pick('modelSel', s.settingsVersion === 2 ? s.model : DEFAULT_RTMPOSE_MODEL);
   pick('delegateSel', s.delegate);
   pick('fpsCapSel', s.fps);
   if (typeof s.skeleton === 'boolean') show.skeleton = s.skeleton;
@@ -525,7 +571,8 @@ async function ensureEstimator() {
 
 async function initEstimator() {
   const model = $('modelSel').value;
-  const want = $('delegateSel').value;
+  const rtmpose = isRtmposeModel(model);
+  const want = rtmpose ? 'wasm' : $('delegateSel').value;
   // 注：MediaPipe PoseLandmarker 在 VIDEO 模式下只返回 1 个人（实测 max_persons=1，
   // 即使 numPoses=2；IMAGE 模式能返回多人）。真多人需要先跑 person detector 再逐框推理。
   const numPoses = 1;
@@ -536,19 +583,24 @@ async function initEstimator() {
   const delegateSel = $('delegateSel');
   modelSel.disabled = true;
   delegateSel.disabled = true;
+  delegateSel.title = rtmpose
+    ? 'RTMPose 固定走 onnxruntime-web（WASM）；此下拉只影响手部模型（与 MediaPipe 姿势档）的 GPU/CPU 后端'
+    : '推理后端';
 
   try {
-    const candidates = want === 'GPU' ? ['GPU', 'CPU'] : ['CPU'];
+    const candidates = rtmpose ? ['wasm'] : (want === 'GPU' ? ['GPU', 'CPU'] : ['CPU']);
     let lastErr = null;
     for (const delegate of candidates) {
       try {
         await createEstimator({
-          model, delegate, runningMode: 'VIDEO', numPoses,
+          model, delegate, runningMode: rtmpose ? 'IMAGE' : 'VIDEO', numPoses,
           detConf: singleCfg.detConf, presenceConf: singleCfg.presenceConf, trackingConf: singleCfg.trackingConf,
         });
         estimatorReady = true;
         activeModel = model;
         activeDelegate = delegate;
+        // 切模型后人物门和信号/动作阈值都要换：RTMPose 用 SimCC 分布与纯 2D 标定的门限，MediaPipe 用原默认
+        refreshModelScopedParams(model);
         updateModelInfo();
         const mismatch = !!(profileModel && profileModel !== model);
         setStatus(
@@ -557,7 +609,9 @@ async function initEstimator() {
         );
         updateProfileTag();
         resetRuntime();
-        await initHands(delegate);
+        // 手部仍是 MediaPipe HandLandmarker，只认 'GPU'|'CPU'，不能传 'wasm'
+        const handWant = $('delegateSel').value === 'GPU' ? 'GPU' : 'CPU';
+        await initHands(handWant);
         if (autoSrc && !autoLoaded) {
           autoLoaded = true;
           // ?src= 也可以指向图片（用于自检 / 分享单张素材）
@@ -673,7 +727,7 @@ async function ensureMultiEstimator({ quiet = false, keepForFallback = false } =
     const cfg = resolveParams(activeParams).perception.multi;
     const numPoses = Number($('multiSel')?.value) || cfg.maxPersons;
     multiNumPoses = Math.max(1, Math.min(4, numPoses | 0));
-    for (const delegate of (want === 'GPU' ? ['GPU', 'CPU'] : ['CPU'])) {
+    for (const delegate of (isRtmposeModel(model) ? ['wasm'] : (want === 'GPU' ? ['GPU', 'CPU'] : ['CPU']))) {
       try {
         await createMultiEstimator({
           model, delegate, numPoses,
@@ -732,6 +786,8 @@ async function ensureMultiEstimator({ quiet = false, keepForFallback = false } =
  * @returns {Array} toPersons 结构；失败/未就绪时为空数组
  */
 function fallbackPersons(v, w, h) {
+  // RTMPose 每帧本来就是独立的全帧 YOLOX 人框检测，没有 MediaPipe VIDEO 跟踪锁丢失问题，无需二次补检
+  if (isRtmposeModel(activeModel)) return [];
   if (!singleCfg.fallback || fallbackPoseFailed) return [];
   if (!multiReady) {
     if (!multiInitPromise) {
@@ -811,6 +867,7 @@ function resetRuntime() {
   // 上一段在途的异步推理（物体检测）属于旧输入/旧参数：代次 +1 后结果不再写回
   // （只推代次、不关检测器：切输入/重播可以继续用同一个模型实例）。
   ++runtimeGen;
+  resetPoseState();
   cancelHardcase();
   pipelines.reset();
   tracker.reset();
@@ -1434,13 +1491,27 @@ async function analyzeStill(img) {
   $('badgeRes').hidden = false;
 
   const ts = performance.now();
-  const multiRes = multiOn
+  const rawPose = multiOn
     ? (multiCfg.tiles > 1
       ? detectMultiTiled(img, w, h, {
         tiles: multiCfg.tiles, overlap: multiCfg.tileOverlap, maxPoses: multiNumPoses,
+        numPoses: multiNumPoses, rtmposeCfg,
       })
-      : detectMultiImage(img))
-    : detectVideo(img, ts);
+      : detectMultiImage(img, { numPoses: multiNumPoses, rtmposeCfg }))
+    // 不能走 detectImage：单人道 MediaPipe 估计器建在 VIDEO 模式，detect() 会抛
+    // 「runningMode 必须是 IMAGE」；detectVideo 对 MediaPipe 走 detectForVideo、对
+    // RTMPose 走 detectRegion（同样接受 <img>），两条后端都适用。
+    : detectVideo(img, ts, { numPoses: 1, rtmposeCfg });
+  // 异步推理途中切模型/关多人同样会让估计器关闭：这是正常取消，静默放弃这张图
+  let multiRes;
+  try {
+    multiRes = (rawPose && typeof rawPose.then === 'function') ? await rawPose : rawPose;
+  } catch (e) {
+    if (isSuperseded(e)) return;
+    throw e;
+  }
+  // 异步姿态推理期间可能切了模型/输入/profile：旧结果不能画到新画面上
+  if (stale()) return;
   let persons = toPersons(multiRes, w, h, scaleCfg)
     .map((p, i) => ({ ...p, track_id: i, track_age_ms: 0 }));
   persons = gatePersonsByPose(persons, w, h);
@@ -1758,6 +1829,20 @@ function mayLogFrame() {
 async function loop() {
   // detReplay 下不自己排下一帧（见 ensureLoop），返回值只用于驱动脚本判断有没有推进
   if (!detReplay) rafId = requestAnimationFrame(loopSafe);
+  // 异步姿态（RTMPose ONNX）推理未返回时，下一次 rAF 到了直接跳过本轮，不并发重入；
+  // 下一帧仍由上面已排好的 rAF 接力，实时循环链不会断。
+  if (loopBusy || !estimatorReady) return false;
+  loopBusy = true;
+  try {
+    return await loopFrame();
+  } finally {
+    loopBusy = false;
+  }
+}
+
+let loopBusy = false;
+
+async function loopFrame() {
   if (!estimatorReady) return false;
 
   const v = videoEl;
@@ -1801,20 +1886,28 @@ async function loop() {
 
   let res;
   const tPose = performance.now();
+  const poseRunGen = runtimeGen;
   try {
-    // 多人走 IMAGE 模式：VIDEO 模式的跟踪器只会锁定一个人（实测 numPoses=2 也没用）
-    res = multi
+    // 多人走 IMAGE 模式（MediaPipe 同步）；RTMPose 返回 Promise，这里统一 await 到本帧结果再进判定层
+    const rawPose = multi
       ? (multiCfg.tiles > 1
         ? detectMultiTiled(v, w, h, {
           tiles: multiCfg.tiles, overlap: multiCfg.tileOverlap, maxPoses: multiNumPoses,
+          numPoses: multiNumPoses, rtmposeCfg,
         })
-        : detectMultiImage(v))
-      : detectVideo(v, ts);
+        : detectMultiImage(v, { numPoses: multiNumPoses, rtmposeCfg }))
+      : detectVideo(v, ts, { numPoses: 1, rtmposeCfg });
+    res = (rawPose && typeof rawPose.then === 'function') ? await rawPose : rawPose;
   } catch (e) {
+    // 异步推理期间估计器被关闭/取代（切模型、关多人、换输入）是正常取消：
+    // 本帧结果作废即可，不能 stopLoop——否则 rAF 主循环永久停摆（RTMPose 引入的异步路径）。
+    if (isSuperseded(e)) return false;
     setStatus(`推理错误：${e.message}`, 'err');
     stopLoop();
     return false;
   }
+  // 异步推理期间用户切了 profile / 换了输入 / 点了重播：旧帧结果不能写进重置后的新记录
+  if (poseRunGen !== runtimeGen) return false;
   let poseMs = performance.now() - tPose;
 
   if (canvas.width !== w || canvas.height !== h) {
@@ -2432,7 +2525,7 @@ function baseExportMeta() {
     schema: 'frame.jsonl v0',
     kp_format: 'mediapipe33',
     hand_kp_format: 'mediapipe21',
-    // 模型档位与后端：lite 和 full 的关键点噪声不同，阈值不能混用（PLAN §13 R0）。
+    // 模型档位与后端：各档关键点噪声/分数分布不同，阈值不能混用（PLAN §13 R0）。
     // 事后想回答"这份数据是哪套模型跑出来的"，只能靠这两行。
     model: activeModel,
     delegate: activeDelegate,
@@ -2444,7 +2537,7 @@ function baseExportMeta() {
     profile: profileName,
     profile_model: profileModel,
     // 参数指纹：比较两份数据是否同一套阈值，不需要 diff 整份 params
-    params_hash: paramsHash(activeParams),
+    params_hash: paramsHash(activeParams, activeModel),
     params: activeParams,
     frame_count: frameLog.length,
     // 多人口径的帧数上限与本次导出走的是哪条判定路径（PLAN §18.5 D3）。
@@ -2679,6 +2772,8 @@ function replayVideo() {
       if (seq !== replaySeq) return;
       setStatus(`播放被拒（${e.name}）`, 'err');
     });
+    // 之前推理出错 stopLoop() 停过 rAF 时，重播要能把主循环重新拉起来（否则画面停住不再出帧）
+    ensureLoop();
     setStatus('已清空记录，从头播放', 'busy');
     syncPlayer();
   };
@@ -2878,12 +2973,14 @@ function renderAccuracy(items) {
     + `<span class="av ${f.level}">${esc(f.short)}</span></div>`).join('');
   const src = accuracyReport?.source;
   // 参数改过（阈值/手型分组）而报告没重跑：数字仍能看，但必须标明不是当前规则测的。
-  const stale = accuracyStale(accuracyReport, activeParamsHash);
+  const stale = accuracyStale(accuracyReport, activeParamsHash, activeModel);
   const sourceNote = !accuracyReport
     ? '没有准确率报告：运行 npm run accuracy 生成 web/accuracy.json（读取 eval-data 的标注素材）。'
     : `${src?.dir || 'eval-data'} · ${src?.totalFrames ?? 0} 帧 · ${src?.note || ''}`
       + (accuracyReport?.profile ? ` · profile：${accuracyReport.profile}` : '')
-      + (stale ? ` · 注意：报告参数 ${accuracyReport.paramsHash} 与当前 ${activeParamsHash} 不一致，改阈值后要重跑 npm run accuracy` : '');
+      + (stale ? ` · 注意：报告（参数 ${accuracyReport.paramsHash || '—'}`
+        + ` · 模型 ${(accuracyReport.models || []).join('、') || '—'}）与当前（${activeParamsHash}`
+        + ` · ${activeModel || '—'}）不一致，改阈值/换模型后要重跑 npm run accuracy` : '');
   box.innerHTML = rows
     + `<div class="acc-note">${esc(sourceNote)}</div>`
     + '<div class="acc-note">口径：手臂动作为段级（每个标注段是否命中，TP/FN/FP 按段计）；'
@@ -3163,24 +3260,35 @@ seek.addEventListener('pointerup', endSeek);
 seek.addEventListener('pointercancel', endSeek);
 seek.addEventListener('change', endSeek);
 
-$('modelSel').addEventListener('change', () => {
+$('modelSel').addEventListener('change', (e) => {
+  // 切模型下拉不走 applyParams，这里必须先按新档位刷新人物门与信号/动作阈值（MediaPipe ↔ RTMPose 不同）
+  refreshModelScopedParams(e.target.value);
   saveSettings();
   // 换档后其它实例也是旧档位的：一起放掉，下次用到时按新档重建
   closeMultiEstimator();
   multiReady = false;
   fallbackPoseFailed = false;
-  if (mode !== 'idle') {
+  // 必须把「模型正在加载（initPromise 在途）/ 已就绪」也算进来：页面带 ?src= 启动时
+  // 默认档在后台加载，此刻 mode 还是 idle——只看 mode 会跳过重建，旧模型加载完后
+  // 继续用旧模型，下拉框却显示新档位（实测 full 切不动，headless-multi [1] 超时）。
+  if (mode !== 'idle' || estimatorReady || initPromise) {
     initEstimator();
     if (multiOn) ensureMultiEstimator();
   }
 });
-$('delegateSel').addEventListener('change', () => {
+$('delegateSel').addEventListener('change', async () => {
   saveSettings();
+  // RTMPose 固定走 wasm，不受此下拉影响：只重建手部模型（GPU/CPU），
+  // 不要走 initEstimator/resetRuntime——那会清空已录帧与计数，还会无谓重建物体检测器。
+  if (isRtmposeModel($('modelSel').value)) {
+    if (show.hands) initHands($('delegateSel').value === 'GPU' ? 'GPU' : 'CPU').catch(() => {});
+    return;
+  }
   closeMultiEstimator();
   invalidateObjectDetector();
   multiReady = false;
   fallbackPoseFailed = false;
-  if (mode !== 'idle') {
+  if (mode !== 'idle' || estimatorReady || initPromise) {
     initEstimator();
     if (multiOn) ensureMultiEstimator();
     if (objectOn) ensureObjectDetector();

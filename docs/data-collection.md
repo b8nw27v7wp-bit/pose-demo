@@ -17,14 +17,14 @@
 | 人物 | ≥ 2 人 | 必须有一个**没有参与调参**的人（留一验证）；labels 顶层写 `subject` |
 | 机位 | ≥ 2 个 | 至少正面 + 侧面；labels 顶层写 `camera`，跨机位分组/留出靠它 |
 | 头部角度（pilot） | 每个分档 ≥20 段 | yaw/pitch/roll 各分档；背身/帽檐/口罩另建弃权集，不混进正档 |
-| 模型档位 | 记录 `full` / `heavy` / `lite` | 录制用 full + 30fps；量化时另跑 lite/15fps；heavy 可选 |
+| 模型档位 | 记录 `full` / `heavy` / `lite` / `rtmpose-m` / `rtmpose-s` | 当前页面默认 `rtmpose-m`；与既有 `full` 基线对比时用 `full` + 30fps（量化另跑 `lite`/15fps；`heavy` 可选） |
 
 低于这个量，报告里的百分比没有统计意义。**反例不够时，precision 恒为 1，等于没测。**
 
 ## 二、设备与录制设置
 
 - 手机或摄像头均可；固定机位（三脚架/靠墙），**不要手持**。
-- 分辨率 1080p，帧率 30fps；录制时 Demo 选 `full` + `30 fps`。
+- 分辨率 1080p，帧率 30fps；录制时 Demo 用当前默认 `rtmpose-m`（如要与既有 `full` 基线数字比较则显式选 `full`）+ `30 fps`，并在清单里如实记录 `model`。
 - 人必须**完整入画**：头顶留一点空间，脚不能出画；距离见下表。
 - 一次只录一个动作序列，动作之间留 **1~2 秒纯站姿**。
 - 整段一口气录完，中途不要点「停止」：停止会重置滤波，后续帧的起止时间会偏（`docs/eval.md`）。
@@ -182,7 +182,7 @@ eval-data/
       "camera": "side",                        // front|side|oblique|close
       "subject": "A",                          // 受试者编号，不是姓名
       "lighting": "front",                     // front|back|low|side|mixed|unknown
-      "model": "full",                         // full|heavy|lite
+      "model": "full",                         // full|heavy|lite|rtmpose-m|rtmpose-s（默认 rtmpose-m；本示例为 full 对照）
       "fps": 30,
       "note": "拿取 12 次，含 3 次只伸手没合手"
     }

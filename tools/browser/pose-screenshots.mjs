@@ -28,8 +28,11 @@ const stamp = new Date().toISOString().slice(0, 10);
 const outDir = path.resolve(process.argv[3] || path.join(HERE, '..', '..', 'runs', `pose-test-${stamp}`));
 
 const SETTINGS_KEY = 'pose-demo.settings.v1';
+// 固定用 MediaPipe full 基线：3 秒素材要跑满 20 帧，RTMPose 默认档在浏览器 WASM 下只有几 FPS。
+// settingsVersion=2 是必需的：页面自 rtmpose-m 起会忽略无版本号设置里存的旧 model。
 const BASE_SETTINGS = {
   model: 'full', delegate: 'GPU', fps: '30',
+  settingsVersion: 2,
   skeleton: true, hands: true, points: true, mirror: false, loop: false,
   profile: { id: 'default', url: null },
 };
@@ -239,7 +242,7 @@ function mdReport(results, meta) {
   lines.push(`# 姿态识别测试结果`, '');
   lines.push(`- 时间：${meta.startedAt}`);
   lines.push(`- 服务：${meta.base}`);
-  lines.push(`- 模型：full / GPU（默认），截图 1440×900 整页`);
+  lines.push(`- 模型：full / GPU（MediaPipe 对照档，显式设置；页面默认已为 rtmpose-m），截图 1440×900 整页`);
   lines.push(`- 通过：${results.filter((r) => r.pass).length} / ${results.length}`, '');
   lines.push('| 用例 | 素材 | 结果 | 关键判定 |', '| --- | --- | --- | --- |');
   for (const r of results) {

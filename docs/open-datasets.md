@@ -113,6 +113,7 @@ node web/test/headless-open-data.mjs "http://127.0.0.1:8799/web/"   # 自动跑�
 
 `headless-open-data.mjs` 对每段素材报：采样到的最大/中位人数、轨迹数、物体框数、fps、JS 错误。
 它验证的是"链路能跑 + 画面里真的有多人"，**不产出 recall/precision**。
+脚本开头会把模型固定为 MediaPipe `full`（与本节历史数字同口径；页面默认档现已为 `rtmpose-m`）。
 
 数据配没配齐、类别名有没有、每类多少框，用只读脚本单独看：
 
@@ -152,6 +153,10 @@ npm run report:ppe                               # 本机子集的图片/label/�
    几十到几百毫秒，按帧对齐 gt 会系统性错位。改成用推理开始前记下的 `lastVideoTime`。
 
 ### MOT17 gt 帧级评测（`npm run eval:mot17`）
+
+> **模型档位口径**：页面默认档已改为 RTMPose `rtmpose-m`；本节的历史基线数字全部是 MediaPipe `full`
+> 口径，`headless-open-data.mjs` / `eval:mot17` 默认固定 `full` 以保持可比；测 RTMPose 用
+> `npm run eval:mot17 -- --model rtmpose-m`（或 `rtmpose-s`）。
 
 现在可以把 MOT17 的 gt 接进来，出帧级人框指标。它不是动作准确率，但能回答
 "姿态模型 + 跟踪器在真实多人画面上到底检出多少人、id 稳不稳"，也是调 `detConf` / 平铺 / 跟踪阈值的依据。

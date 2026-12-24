@@ -170,8 +170,9 @@ node scripts/fetch-ort.mjs          # 固定 1.31.1，复制 wasm 运行时到 w
 ```
 
 固定版本而不是 CDN：14MB wasm 走同源更快，也避免跨域与离线问题。
-没有 COOP/COEP 头时没有 `SharedArrayBuffer`，`objects-onnx.js` 自动退回单线程 wasm
-（`numThreads=1`）。
+`serve.py` 已带 COOP/COEP 头（`crossOriginIsolated=true`），`objects-onnx.js` / `pose-rtmpose.js`
+都会按 `Math.min(4, hardwareConcurrency)` 开多线程 wasm；换不带这两个头的服务器时没有
+`SharedArrayBuffer`，自动退回单线程 wasm（`numThreads=1`）。
 
 ## 8. 页面接入
 

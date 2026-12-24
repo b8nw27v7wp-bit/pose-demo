@@ -4,7 +4,7 @@
 //
 // 纯函数单测（slot-test.mjs）验证代次逻辑本身；这里验证 pose.js 真的接上了：
 // 连续两次 createEstimator / createMultiEstimator，先发的必须自我释放并报 superseded，
-// 最终槽位是最后一次请求的模型，且没有 JS 异常。
+// 最终槽位是最后一次请求的模型，且没有 JS 异常。MediaPipe 与 RTMPose（ORT WASM）两条后端都要验。
 
 import { openPage } from './cdp.mjs';
 
@@ -68,6 +68,32 @@ try {
   check('后发多人请求创建成功', multi.second === 'fulfilled');
   check('最终多人槽位是 lite', /^lite\|CPU\|/.test(multi.info.key), `key=${multi.info.key}`);
   check('closeMultiEstimator 后槽位为空', multi.closedReady === false);
+
+  console.log('\n[2b] 单人估计器：RTMPose m → s 并发创建');
+  const rt = await cdp.eval(`(async () => {
+    const m = await import('/web/js/pose.js');
+    m.closeEstimator();
+    const t0 = performance.now();
+    const p1 = m.createEstimator({ model: 'rtmpose-m' });
+    const p2 = m.createEstimator({ model: 'rtmpose-s' });
+    const [r1, r2] = await Promise.allSettled([p1, p2]);
+    const info = m.estimatorInfo();
+    m.closeEstimator();
+    return {
+      ms: Math.round(performance.now() - t0),
+      first: r1.status === 'rejected' ? {
+        superseded: m.isSuperseded(r1.reason), message: r1.reason && r1.reason.message,
+      } : { superseded: false },
+      second: r2.status,
+      info,
+      closedReady: m.estimatorInfo().ready,
+    };
+  })()`);
+  check('RTMPose 先发请求被取代（superseded，不是加载失败）', rt.first.superseded, rt.first.message);
+  check('RTMPose 后发请求创建成功', rt.second === 'fulfilled');
+  check('RTMPose 最终槽位是后发模型 rtmpose-s', rt.info.key === 'rtmpose|rtmpose-s', `key=${rt.info.key}`);
+  check('closeEstimator 后 RTMPose 槽位为空', rt.closedReady === false);
+  console.log(`  ..  用时 ${rt.ms}ms`);
 
   console.log('\n[3] 在途创建时关闭：不能再安装到槽位');
   const closed = await cdp.eval(`(async () => {

@@ -3,6 +3,11 @@
 > 本文件是 2026-12-22 整理时归档的旧版 `README.md` 全文，仅作**详细机制与操作参考**。
 > 其中的数字、动作清单与文件路径是当时的历史值，**不代表当前口径**——以 `README.md` 为准。
 > 文中出现的 `PLAN.md` / `PLAN §N` 指拆分前的原文件，对照见 `PLAN.md` 索引。
+>
+> **2026-12-23 起的变化（本文未同步）**：页面默认姿态模型由 MediaPipe `full` 改为 RTMPose `rtmpose-m`
+> （`rtmpose-s` 可选；MediaPipe 三档保留对照）；`npm run fetch:assets` 之外还需 `npm run fetch:ort`；
+> 浏览器脚本已移到 `tools/browser/`。模型/耗时/默认档相关段落（如「性能与资源」默认 full）均为历史值，
+> 现状见 `README.md` 与 `CHANGELOG.md` §24–§27。
 
 # pose-demo
 

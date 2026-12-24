@@ -1106,12 +1106,20 @@ export class SignalEngine {
 
     // 举手：腕高于肩（按尺度归一，不按像素），腕不可见或该臂骨骼不可靠就不算
     const raisedMargin = C.arm.raisedMargin;
-    const armUsableL = !armBlocked('L') && visWristL >= VIS_MIN;
-    const armUsableR = !armBlocked('R') && visWristR >= VIS_MIN;
-    const raisedL = armUsableL && P('wrist_L')[1] < P('shoulder_L')[1] - raisedMargin * scale;
-    const raisedR = armUsableR && P('wrist_R')[1] < P('shoulder_R')[1] - raisedMargin * scale;
-
-    // （挥手已删除：腕部往返次数/幅度的历史窗口计算已移除）
+    // 腕-肩距物理上限（signals.arm.maxReach）：纯 2D Top-down 模型在两人手臂交叠时可能把腕点
+    // 放到旁边的人/工具上，SimCC 分还不低；腕离肩超过 maxReach 倍躯干长（实测串腕 2.3~3.7）时，
+    // 该点不可能是这只手腕 → 该侧腕整组判不可用（举/伸/张开/手在头边/操作都不用）。
+    // 默认 null 关闭，MediaPipe 行为逐位不变。
+    const maxReachCfg = C.arm.maxReach;
+    const reachBound = Number.isFinite(maxReachCfg) && maxReachCfg > 0 ? maxReachCfg : null;
+    const shoulderWristDist = (s) => {
+      const sh = P(`shoulder_${s}`), wr = P(`wrist_${s}`);
+      return Math.hypot(wr[0] - sh[0], wr[1] - sh[1]) / (scale > 1e-6 ? scale : 1);
+    };
+    const reachPlausibleL = reachBound == null || shoulderWristDist('L') <= reachBound;
+    const reachPlausibleR = reachBound == null || shoulderWristDist('R') <= reachBound;
+    const armUsableL = !armBlocked('L') && visWristL >= VIS_MIN && reachPlausibleL;
+    const armUsableR = !armBlocked('R') && visWristR >= VIS_MIN && reachPlausibleR;
 
     // —— 手臂信号：肩→腕的方向与相对位置，全部尺度归一
     const wristL = P('wrist_L'), wristR = P('wrist_R');
@@ -1128,6 +1136,13 @@ export class SignalEngine {
     };
     const elevL = armUsableL ? elev(shL, wristL) : NaN;
     const elevR = armUsableR ? elev(shR, wristR) : NaN;
+    // 2D 举手抬臂角上限（raisedElevMax2d，默认 null 关闭 = 原行为）：无 3D elevTorso 时举手只靠
+    // 「腕高于肩 raisedMargin」会把「手臂侧平伸略高过肩」（elev 78~92°）当成举手；加 2D elev < 上限可挡。
+    const raisedElevMax2d = Number.isFinite(C.arm.raisedElevMax2d) ? C.arm.raisedElevMax2d : null;
+    const elevOk2dL = raisedElevMax2d == null || (Number.isFinite(elevL) && elevL < raisedElevMax2d);
+    const elevOk2dR = raisedElevMax2d == null || (Number.isFinite(elevR) && elevR < raisedElevMax2d);
+    const raisedL = armUsableL && elevOk2dL && wristL[1] < shL[1] - raisedMargin * scale;
+    const raisedR = armUsableR && elevOk2dR && wristR[1] < shR[1] - raisedMargin * scale;
     const reach2dL = armUsableL ? d2(wristL, shL) / scale : NaN;
     const reach2dR = armUsableR ? d2(wristR, shR) / scale : NaN;
     const handsClose2d = (armUsableL && armUsableR) ? d2(wristL, wristR) / scale : NaN;
@@ -1187,7 +1202,16 @@ export class SignalEngine {
     const drainCrouched = legsTrusted && (kneesSeen
       ? (drainKneeOk(angles.knee_L) || drainKneeOk(angles.knee_R))
       : (Number.isFinite(uprightness) && uprightness <= drainCfg.maxUpright));
-    const drainSample = drainLowL && drainLowR && drainHandsClose && drainCrouched;
+    // 双腕相对髋线高度上限（drain.wristHipMax，默认 null 关闭）：图像 y 向下为正，
+    // (wristY − hipY)/scale <= wristHipMax；RTMPose 配 −0.1，即双腕须在画面髋线上方至少 0.1 躯干长。
+    // 放宽 2D 膝角后，走路垂臂双腕落到髋线下方（比值约 +0.4）会在 noArm 段凑出「低手+屈膝」假放油，
+    // 此门主要拦这一类；注意它是画面相对高度而非 3D 高度，受机位俯仰影响，跨机位须重标。
+    const wristHipMax = drainCfg.wristHipMax;
+    const drainWristHipOk = !Number.isFinite(wristHipMax)
+      || (armUsableL && armUsableR
+        && (wristL[1] - hipL[1]) / scale <= wristHipMax
+        && (wristR[1] - hipR[1]) / scale <= wristHipMax);
+    const drainSample = drainLowL && drainLowR && drainHandsClose && drainCrouched && drainWristHipOk;
 
     // —— 3D 信号（worldLandmarks，米制）：抗机位俯仰
     // 2D 抬臂角把「俯拍时的前伸」和「真实抬臂」混在一起；3D 相对躯干就分得开。
@@ -1491,13 +1515,21 @@ export class SignalEngine {
     // 前/侧平举已下线，原先导出的 arm_front_* / arm_side_* 四个布尔不再产出。
     const azimFrontL = azimForBody(azimL, azimBodyL);
     const azimFrontR = azimForBody(azimR, azimBodyR);
-    const pointDir = (elevT, azim, azimBody, sh, wr, straight) => horizontal(elevT)
-      && wristAtShoulder(sh, wr) && straight
-      && (Math.abs(azim) < azimCfg.frontMax
+    // fallback2d=false（默认，MediaPipe 口径）：elevT 直接用 3D elevTorso，无 3D 时 horizontal(NaN)=false，逐位同旧版。
+    // fallback2d=true（RTMPose 档）：无 3D elevTorso 时退回 2D elev（肩→腕相对竖直方向的抬臂角），
+    // 无 3D 方位角时方向项不否决（仍受腕在肩高附近 wristMaxDrop、臂伸直 minReach、腕物理上限 maxReach 约束；
+    // 且动作层 point 另要求手部模型判出 pointing/gun，不是只靠骨架方位）。
+    const point2dFallback = azimCfg.fallback2d === true;
+    const pointDir = (elevT, elev2, azim, azimBody, sh, wr, straight) => {
+      const elevUse = Number.isFinite(elevT) ? elevT : (point2dFallback ? elev2 : NaN);
+      if (!horizontal(elevUse) || !wristAtShoulder(sh, wr) || !straight) return false;
+      if (!Number.isFinite(azim)) return point2dFallback;
+      return Math.abs(azim) < azimCfg.frontMax
         || (Number.isFinite(azimBody) && Math.abs(azimBody) < azimCfg.frontMax)
-        || Math.abs(azim) > azimCfg.sideMin);
-    const pointDirL = pointDir(elevTorsoL, azimL, azimFrontL, shL, wristL, armStraight('L'));
-    const pointDirR = pointDir(elevTorsoR, azimR, azimFrontR, shR, wristR, armStraight('R'));
+        || Math.abs(azim) > azimCfg.sideMin;
+    };
+    const pointDirL = pointDir(elevTorsoL, elevL, azimL, azimFrontL, shL, wristL, armStraight('L'));
+    const pointDirR = pointDir(elevTorsoR, elevR, azimR, azimFrontR, shR, wristR, armStraight('R'));
 
     // （抱臂 / 叉腰已删除：crossed / on_hips 及其肘外张几何都不再计算）
     // 张开双臂：两侧都接近水平且伸得够远。
@@ -1750,6 +1782,7 @@ export class SignalEngine {
         drain_low_R: drainLowR,
         drain_hands_close: drainHandsClose,
         drain_crouched: drainCrouched,
+        drain_wrist_hip_ok: drainWristHipOk,
         // 操作设备：手在设备 ROI 内，或肘在 ROI 内（手被设备挡住时的兜底）
         operating_L: operatingL,
         operating_R: operatingR,

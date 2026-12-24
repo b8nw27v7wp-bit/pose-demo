@@ -1,6 +1,8 @@
-"""下载 demo 需要的二进制资产（MediaPipe 的 js/wasm 与模型权重）。
+"""下载 demo 需要的二进制资产（MediaPipe 的 js/wasm 与模型权重、RTMPose / RTMDet-nano ONNX）。
 
-这些文件共约 95MB（含可选的 heavy 姿态模型），不进 git；克隆后跑一次本脚本即可：
+这些文件共约 173MB（含 RTMPose / RTMDet-nano 与可选的 heavy 姿态模型），不进 git；
+onnxruntime-web 运行时由 `node scripts/fetch-ort.mjs`（`npm run fetch:ort`）单独下载（约 15MB），
+默认 RTMPose 档与 PPE ONNX 后端需要它。
 
     python scripts/fetch-assets.py
 
@@ -16,6 +18,7 @@ import os
 import sys
 import tarfile
 import urllib.request
+import zipfile
 
 TASKS_VISION_VERSION = "1.2.0"
 NPM_TGZ = (
@@ -115,6 +118,48 @@ def fetch_vendor(dest, force):
                 log(f"  → vendor/wasm/{safe}")
 
 
+def download_with_mirror(url, timeout=180):
+    """下载 URL；OpenMMLab 源失败时自动回退到 HuggingFace 镜像（rtmlib 官方镜像仓）。"""
+    urls = [url]
+    prefix = "https://download.openmmlab.com/"
+    if url.startswith(prefix):
+        urls.append("https://huggingface.co/Tau-J/RTMPose/resolve/main/" + url[len(prefix):])
+    last_err = None
+    for u in urls:
+        try:
+            log(f"  尝试 {u}")
+            return download(u, timeout=timeout)
+        except Exception as e:  # 网络超时/404/被墙时换镜像
+            last_err = e
+            log(f"  下载失败（{type(e).__name__}: {e}），尝试下一个源…")
+    raise RuntimeError(f"所有下载源均失败，最后一个错误：{last_err}")
+
+
+def extract_member(data, suffix):
+    """从 zip 字节里挑出以 suffix 结尾的成员（防路径穿越，只读内容不落临时目录）。"""
+    with zipfile.ZipFile(io.BytesIO(data)) as zf:
+        cand = [n for n in zf.namelist() if n.endswith(suffix) and not n.startswith("/") and ".." not in n.split("/")]
+        if not cand:
+            raise RuntimeError(f"zip 里没有以 {suffix} 结尾的文件：{zf.namelist()[:10]}")
+        cand.sort(key=len)  # 多个时取路径最短的主模型
+        return zf.read(cand[0])
+
+
+def write_sidecar(out, asset, data):
+    side = asset.get("sidecar")
+    if not isinstance(side, dict):
+        return
+    doc = dict(side)
+    doc["sha256"] = sha256_bytes(data)
+    doc["bytes"] = len(data)
+    doc["sourceUrl"] = asset["url"]
+    if asset.get("archive_sha256"):
+        doc["archiveSha256"] = asset["archive_sha256"]
+    with open(out + ".json", "w", encoding="utf-8") as f:
+        json.dump(doc, f, ensure_ascii=False, indent=2)
+        f.write("\n")
+
+
 def fetch_models(dest, force):
     models = os.path.join(dest, "models")
     for asset in load_assets():
@@ -122,6 +167,7 @@ def fetch_models(dest, force):
         url = asset["url"]
         expected = asset["sha256"]
         out = os.path.join(models, name)
+        suffix = asset.get("archive_member_suffix")
 
         if not force and os.path.isfile(out):
             size = os.path.getsize(out) / 1024 / 1024
@@ -130,11 +176,24 @@ def fetch_models(dest, force):
                 out, expected,
                 "  本地文件损坏或来源已变；确认后加 --force 重新下载。",
             )
+            write_sidecar(out, asset, open(out, "rb").read())
             log(f"[skip] models/{name} sha256 一致")
             continue
 
         log(f"下载 {name} …")
-        data = download(url)
+        raw = download_with_mirror(url) if suffix else download(url)
+        if suffix:
+            if asset.get("archive_sha256"):
+                zsha = sha256_bytes(raw)
+                if zsha != asset["archive_sha256"]:
+                    raise RuntimeError(
+                        f"{name} 压缩包 sha256 不匹配：\n"
+                        f"  期望 {asset['archive_sha256']}\n  实际 {zsha}\n"
+                        "  确认 URL/网络代理后加 --force 重试。"
+                    )
+            data = extract_member(raw, suffix)
+        else:
+            data = raw
         actual = sha256_bytes(data)
         if actual != expected:
             raise RuntimeError(
@@ -143,6 +202,7 @@ def fetch_models(dest, force):
                 "  确认 URL/网络代理后加 --force 重试。"
             )
         write_bytes(out, data)
+        write_sidecar(out, asset, data)
         log(f"  → models/{name}  {len(data) / 1024 / 1024:.1f} MB  "
             f"sha256 一致  license={asset.get('license', '?')}")
 

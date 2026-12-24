@@ -2,6 +2,7 @@
 // 从 evaluate.mjs 拆出（PLAN §19.9）；行为不变。
 import { SignalEngine } from '../../js/signals.js';
 import { ActionEngine } from '../../js/actions.js';
+import { resolveParamsForModel } from '../../js/params.js';
 import { assignHands, PersonPipelines } from '../../js/multi.js';
 import { videoTimeMonotonic } from '../frame-io.mjs';
 
@@ -115,6 +116,10 @@ function emptyRow(ts) {
  * evaluateClip 按 label.track 取对应 track 的时间线。
  */
 export function replay(frames, params = {}) {
+  // 按导出 meta.model 解析模型专属阈值（RTMPose 用 perception.rtmpose.thresholds）；
+  // 与页面 app.js 的 refreshModelScopedParams 走同一个纯函数，保证离线复算 == 页面当场判定。
+  // 注意 frames.meta 由 loadFrames 挂在数组非索引属性上（或调用方手动附 meta），JSON 数组本身不受影响。
+  const effParams = resolveParamsForModel(params, frames?.meta?.model);
   const personsByFrame = (frames || []).map(personsFromFrame);
   const trackIds = new Set();
   let multiTrack = false;
@@ -125,8 +130,8 @@ export function replay(frames, params = {}) {
   // 旧导出没有 meta：只有「某帧真的出现多个人」才按多人回放，保证旧单人数据逐位不变。
   // 新导出显式写 export_mode，即使整段素材从没同时检出两个人也能按 multi 处理。
   if (frames && frames.meta && frames.meta.export_mode === 'multi') multiTrack = true;
-  if (!multiTrack) return replaySingle(frames, params);
-  return replayMulti(frames, personsByFrame, trackIds, params);
+  if (!multiTrack) return replaySingle(frames, effParams);
+  return replayMulti(frames, personsByFrame, trackIds, effParams);
 }
 
 /** 旧单人路径：逐字保留，避免任何指标漂移（含不做 gap 重置）。 */

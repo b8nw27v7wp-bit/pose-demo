@@ -10,11 +10,11 @@
 
 **通用姿态 Demo（浏览器，零安装）**
 - 摄像头 / 上传视频 / 上传图片 / 内置样例 四种输入（图片为单帧判定，无时间窗）
-- 实时骨架叠加（33 关键点 + 肢体连接），按置信度着色
+- 实时骨架叠加（33 槽位契约：MediaPipe 33 点；RTMPose 填 17 个 COCO 槽位，其余为 null），按置信度着色
 - 关节角度面板 + 动作识别结果 + 关键点 JSON 导出
 - 动作集：现役清单以 `web/js/actions.js` 的注册表为准（`README.md`「能识别什么」有摘要）
-- 多人实时跟踪、物体/PPE 检测、头部/人体朝向（见 `docs/multi-and-objects.md`）
-- 20+ FPS，全本地推理，不上传任何画面
+- 多人实时跟踪、物体/PPE 检测、人体朝向（头部朝向需 MediaPipe 档：RTMPose 默认档缺眼角点，`kp_head=null` 时不可用；见 `docs/multi-and-objects.md`）
+- 全本地推理，不上传任何画面；实测浏览器播放 FPS：MediaPipe `full` ≈ 26 FPS，默认 RTMPose `rtmpose-m` ≈ 3.4 FPS、`rtmpose-s` ≈ 6.4 FPS（本机 4 线程 WASM，`README.md`「已知限制」）
 
 **通用动作识别引擎（Python，路线，尚未实现）**
 - 感知层可换（MediaPipe / RTMPose-ONNX），输出同一份 frame.jsonl

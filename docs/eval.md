@@ -99,6 +99,86 @@ npm run eval
 > real-eval 的逐段标注说明与基线表见 `eval-data/real-eval/README.md`（数据目录不进 git）。
 > 只跑 `refuel` 档：默认档没有 ROI，`operating` / `near_equipment` 恒不判；`pilot-panel` 需要物体检测框，这批导出没有 `objects`。
 
+### RTMPose 感知层 A/B（2026-12-23，实验记录，不改 pilot 口径）
+
+#### 阈值重写前（12:14 导出）
+
+同一批原视频、同一 `scripts/deterministic-replay.mjs --fps=5` 网格（5 段人工标注 / 765 帧，`refuel` 档 +
+`--allow-camera-mismatch`，当时报告头 `paramsHash fnv1a:2bf4e5ac`）分别用 MediaPipe `full` / `rtmpose-m` / `rtmpose-s`
+重新导出再评估（报告在 `eval-data/rtmpose-eval/report-*.md`，不进 git；表格为 TP/FN/FP）：
+
+| 模型 | operating | near_equipment | crouch | drainSample | 杂散手臂 flag（FP） |
+|---|---|---|---|---|---|
+| MediaPipe `full` | 4/0/4 | 4/1/0 | 2/0/0 | 1/1/0 | 0 |
+| `rtmpose-m`（默认档，重写前） | 4/0/4 | 4/1/0 | 2/0/0 | 0/2/0 | armRaised 1、armsOpen 1、handAtHead 1（均在 `real-xfmr`） |
+| `rtmpose-s`（重写前） | 4/0/4 | 4/1/0 | 2/0/0 | 1/1/0 | 同上 |
+
+- 重写前结论只到「同批素材上 operating / near / crouch 持平」：`rtmpose-m` 在 `real-a320` 150 帧全 0 检出（手部/设备特写
+  不造伪人；near_equipment 正例 190.1–191.5s 与 MediaPipe 一样漏）、`drainSample` 0/2、`real-xfmr` 多 3 个杂散 flag。
+- `b787-vcheck-4s`（4s 背身上半身 20 帧）同网格：MediaPipe `full` 人 5/20、operating 0；`rtmpose-m/s` 人 20/20、operating 12/20
+  （`npm run check:rtmpose` 固化了 RTMPose 这一侧；阈值重写后本机复跑仍为 20/20、12/20、`poseEMA` ≈257ms）。
+
+#### 分数校准与专属阈值重写后（本轮重导，2026-12-23 晚）
+
+机制：`scoreScale 1.6 / scoreOffset -0.1` 线性校准 SimCC 分数，`personGate` 按档位用 `0.42 / 0.25`，
+`resolveParamsForModel` 给 RTMPose 合并 `perception.rtmpose.thresholds`（`maxReach 1.8`、`raisedElevMax2d 70`、
+收紧 `head` 门、2D `drain` 膝角区间 + `wristHipMax -0.1`、`pointDir` `fallback2d` 等；MediaPipe 默认逐位不变）。
+阈值重写后 RTMPose 导出放在 `eval-data/rtm-thresholds/`（不进 git），页面当场 `actions` 快照与离线 `evaluate.mjs`
+`replay` 两套口径用 `eval-data/incoming/_inspect/compare-page-vs-replay.mjs` 汇总（结果 JSON：
+`eval-data/rtm-thresholds/page-vs-replay-metrics.json`）。下面表格数值均为 `evaluate.mjs`「按动作汇总」的**段级 TP/FN/FP**（末三行只列 FP 计数）。
+
+**A. 跨机位 5 段 real-eval**（765 帧、5fps 同网格，`refuel` 档 + `--allow-camera-mismatch`；报告头参数指纹 `fnv1a:d0e92c75`）：
+
+| 动作 | MP `full`（页面 = 离线 replay） | RTMPose-m 页面当场 | RTMPose-m 离线 replay | RTMPose-s（页面 = 离线 replay） |
+|---|---|---|---|---|
+| `crouch` | 2/0/0 | 2/0/0 | 2/0/0 | 2/0/0 |
+| `drainSample` | 1/1/0 | 2/0/0 | 2/0/1 | 2/0/0 |
+| `nearEquipment` | 4/1/0 | 4/1/0 | 4/1/0 | 4/1/0 |
+| `operating` | 4/0/4 | 4/0/4 | 4/0/4 | 4/0/4 |
+| `armRaised` | 0 | 0 | 0 | 0 |
+| `armsOpen`（FP） | 0 | 0 | 0 | 1 |
+| `handAtHead`（FP） | 0 | 0 | 0 | 0 |
+
+（报告：`eval-data/rtm-thresholds/report-mp-full.md`、`report-rt-m.md`、`report-rt-s.md`，exit 2 为有未通过段的正常返回。）
+
+> 这批导出早于「`paramsHash` 按模型解析」的收口修复（`CHANGELOG.md` §26），所以导出 meta 与报告头都是旧口径 `fnv1a:d0e92c75`。
+> 当前代码下同一 `refuel` 档：`full` 为 `fnv1a:d0e92c75`、`rtmpose-m` 为 `fnv1a:217a2d70`；用当前代码重导/重评时报告头按 profile 声明解析（`refuel.json` 未声明 `model`，评估报告头仍为 `d0e92c75`；页面导出按 activeModel，`rtmpose-m` 为 `217a2d70`），离线 `replay()` 则按导出 `meta.model` 套 RTMPose 阈值。
+
+- **页面实际效果**：`rtmpose-m` 与 MP `full` 相比没有一项变差，`drainSample` 两段正例全召回（MP 漏 `real-xfmr`），
+  且重写前的 3 个杂散手臂 flag FP 全部清零（`real-xfmr` 页面判定 9/9 通过）。
+  `rtmpose-m` 页面未通过 5 段：`real-a320:nearEquipment`、`real-b787:operating`、`real-walk:noArm`、
+  `real-walk:operating`、`transformer-crouch-seg2:operating`——与 MP `full` 6 个未通过段中的 5 段完全一致
+  （MP 多出的那段 `real-xfmr:drainSample` 在 RTMPose-m 上通过了）。
+- **`rtmpose-s` 的剩余误报**：`real-xfmr` 的 `!arms_open` 反例窗口在 video_time 30.1s、30.3s 共 2 帧亮 `armsOpen`
+  （页面与离线 replay 一致）；`armsOpen` 是双臂平展信号，不受只作用于举手的 `raisedElevMax2d` 约束。
+- **为什么离线 `replay` 多出 1 个 `drainSample` FP（2/0/1）而不是页面误报**：多出的 FP 在 `seg2` 105.1–114.9s 窗口内
+  的 106.5s 单帧。`seg2` 在帧 149–156 有约 1.6s 无人断档，页面 `PersonPipelines`（`gapMs=1000`）在人回来时重置了
+  状态机，而离线 `replaySingle` 保留旧「不做 1s 断档重置」逻辑（为不改 MediaPipe 既有离线指标，未改它），残留状态在
+  106.5s 凑亮了 `drainSample` 与 `grasp+1`。已用 `eval-data/incoming/_inspect/verify-pipelines-replay.mjs` 把同一导出
+  改走 `PersonPipelines` 验证：`seg2` 与页面 `actions` 不一致帧从 49 降到 0，`real-b787` 保持 0。因此不要为消这个离线
+  FP 去收紧 `drain` 阈值。
+
+**B. 同机位 `refuel58` A/B**（`oil-sample-demo.mp4` 0–58s、5fps 共 290 帧，标签 `refuel-operating.labels.json`，
+`refuel` 原生相机 `refuel-demo`，**不加 `--allow-camera-mismatch`**）：
+
+| 动作 | MP `full` 页面（= 离线 replay） | RTMPose-m 页面（= 离线 replay） |
+|---|---|---|
+| `operating` | 3/3/3 | 3/3/0 |
+| `nearEquipment` | 4/2/3 | 3/3/0 |
+
+（报告：`eval-data/rtm-thresholds/report-refuel58-mp-full.md`、`report-refuel58-rt-m.md`，各 290 帧、`skipped=0`。）
+
+- RTMPose-m 在这组同机位下 **7 个 `!operating` / `!near_equipment` 反例段全部通过（0 FP）**，两组口径与离线 `replay`
+  完全一致；漏掉的 3 段正例相同（`20.389–23.936s`、`37.1–39.263s`、`46.995–48.876s`），评估详情显示这些窗口里
+  `reach_L/R` 均为 `null`、`observed: []`（手腕不可用/未形成手臂信号，属漏检方向而非阈值误放行）。其中
+  `20.4–23.9s` 与 `37.1–39.3s` MP `full` 也漏；MP 漏的 `24.4–31.7s` RTMPose-m 收到了，但 MP 收到的 `47.0–48.9s`
+  RTMPose-m 漏了（该段 MP 在 `wrist:missing` 下靠肘部信号成立，见报告条件分桶，RTMPose 侧未逐帧展开归因，不作推断）。
+- 这组数据说明同机位 ROI 下 RTMPose 的误报显著少于 MP `full`（各 3 个 FP 降为 0），代价是 `nearEquipment` 少收 1 个正例段；
+  样本只有 1 段 58s 片（6 正 / 7 反），不能当泛化精度。
+
+- **pilot 数字（README / 本节上方 / `web/accuracy.json`）仍以 MediaPipe `full` 为准**；RTMPose 尚未在 `pilot-panel`
+  口径（含设备物体框）重跑或标定，不替换 pilot 口径。完整记录见 `CHANGELOG.md` §24、§25。
+
 想先确认工具本身是好的，用合成样例（**不是实拍，不能用来定阈值**）：
 
 ```bash
@@ -202,8 +282,10 @@ npm run accuracy
 - 合成样例（clip 名/备注含「合成」或 `make-sample`）会标 `source.synthetic=true`，
   页面写「合成样例自检，不代表实拍准确率」；实拍与合成混跑时 `source.realClips` /
   `syntheticClips` 分开列，不会把整份报告标成合成。
-- `paramsHash` 来自评估器使用的 profile。页面选同一个 profile 时指纹一致；换 profile 或改阈值后
-  不重跑，页面会提示「报告参数与当前不一致」。
+- `paramsHash` 来自评估器使用的 profile（`paramsHash(profile.params, profile.model)`）；报告里的 `models` 记数据实际模型/后端。页面当前指纹按 `paramsHash(activeParams, activeModel)` 计算：
+  - profile 声明了 `model` 且与页面实际模型一致时（如 `pilot-panel` + MediaPipe `full`）两者一致；
+  - `refuel.json` 未声明 `model`，页面在 `rtmpose-m` 下的指纹（`217a2d70`）与评估报告头（`d0e92c75`，按未声明模型的默认口径）不同，页面同时靠报告里的 `models` 判过期：报告是 `full` 而当前是 `rtmpose-m` → 提示「报告过期，要重跑」。
+  - 换 profile / 改阈值后不重跑同样提示。
 - `--dir` 可重复、可加 `--recursive`。默认不用 `--dir eval-data` 一把抓：那样只会扫到顶层的
   合成样例，真实标注在 `incoming/neg-eq`、`refuel/eval` 等子目录里。
 - 当前 `eval-data/incoming/eq-check-2026-11-16.labels.json` 是 58s 演示片 labels 的副本
@@ -762,8 +844,12 @@ profile 可以声明这套阈值是在哪个姿态模型档位下校准的：
 { "name": "refuel", "model": "full", "params": { ... } }
 ```
 
-- 各档（`full` / `heavy` / `lite`）的关键点噪声不同，**用一个档位拟合的阈值拿到另一个档位可能漏计**。
+- 各档（MediaPipe `full` / `heavy` / `lite`，以及 RTMPose `rtmpose-m` / `rtmpose-s`）的关键点噪声与分数分布不同，**用一个档位拟合的阈值拿到另一个档位可能漏计或误报**。
   `heavy` 更慢、可见性输出更保守，默认不用；只有 `full` 仍不够时才考虑。
+- 页面默认档已从 `full` 改为 `rtmpose-m`；RTMPose 档用 `perception.rtmpose.thresholds` 的模型专属阈值（MediaPipe 档仍用 `DEFAULT_PARAMS` 原值；profile 顶层显式写的 `signals/actions` 覆盖优先）。
+- `pilot-panel` / `refuel-equipment` / `safety` / `safety-ppe` 及 `experiments/` 目前仍声明 `model: "full"`（阈值按 MediaPipe 校准，pilot 口径数字也仍以 `full` 为准）；在默认 `rtmpose-m` 下加载它们会标黄提示模型不一致，但**不会自动切模型**，需要显式切到 `full`。
+- `refuel.json` 不声明 `model`（同一档给 MediaPipe `full` 与 RTMPose 做 A/B，阈值走各档默认合并）；`refuel.json` 的 `hash` 因此按未声明模型的口径计算：
+  `full` 与未声明等价，`rtmpose-m` 下页面/导出改传 `activeModel`，指纹会不同。
 - 页面加载后，若 profile 声明与实际运行的模型不一致，工具条上的 profile 标签会标黄并在状态栏提示。
 - 评估时若数据 meta 里的 `model` 与 profile 的 `model` 不一致，报告头部会给出警告。
   这不是错误（仍然能跑），但此时报告里的数字不能当成"这套阈值在目标档位上的表现"。
@@ -907,7 +993,10 @@ node scripts/deterministic-replay.mjs \
 
 注意：
 
-- 默认 `--delegate=CPU`：GPU 推理结果可能随驱动/硬件浮动，跨机器不保证一致；
+- `--model` 合法值：`full|heavy|lite|rtmpose-m|rtmpose-s`；**脚本默认仍为 `full`**（保持历史导出/基线可比），
+  页面默认档已改为 `rtmpose-m`。要复现/对比默认档请显式 `--model=rtmpose-m`（RTMPose 固定走 `wasm`，
+  `--delegate` 只对 MediaPipe 档生效）。
+- 默认 `--delegate=CPU`：MediaPipe 下 GPU 推理结果可能随驱动/硬件浮动，跨机器不保证一致；
 - **采样率会改变 Hold 语义**。5fps（200ms/帧）与 10fps（100ms/帧）下的 `operatingMaxGap=600ms`
   放过的丢帧数不同，**不同 fps 的导出不要直接比指标**；同一组 A/B 固定 `--fps`。
 - 它是「固定输入下比较感知/判定」的工具，不测真实播放的吞吐与丢帧；线上表现仍用 `throughput-probe.mjs`。
@@ -946,6 +1035,7 @@ node scripts/replay-consistency.mjs xxx.jsonl --profile web/profiles/pilot-panel
   指标差异不能全算到改动头上。感知层（模型/裁切/检测间隔）的 A/B 用上面的「确定性回放」。
 - 评估复算是**离线**的：滤波与短窗状态跨帧保留，但如果导出时中途「停止」过，滤波会重置，起止时间会偏；
   录素材时一口气录完，中间别停。
+- **模型档位**：离线 `replay()` 按导出 `meta.model` 调 `resolveParamsForModel()`（RTMPose 数据套 `perception.rtmpose.thresholds`，MediaPipe/旧数据走默认），与页面 `refreshModelScopedParams()` 同一纯函数；旧单人 `replaySingle` 不做 1s 无人断档重置，状态保持类动作（如 `drainSample`）在 RTMPose 跨断档导出上可能比页面多 1 个 FP（已实证，见 `CHANGELOG.md` §25 与 `docs/eval.md` 上文 RTMPose A/B）。
 - `replay()` 依赖导出里的 `persons[].kp`（像素坐标）、`kp_world`（3D）与 `hands`（手部开合）；
   多人导出按 `track_id` 逐人回放（见上文「多人素材」）。
   旧导出若没有 `hands`，手部动作按页面「手部未加载」处理（`reaching`/`carrying`/`pointing`/`grasp` 恒为 false）；

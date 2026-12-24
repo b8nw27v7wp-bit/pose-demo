@@ -18,9 +18,9 @@
 | 场景：加油设备检测 / 多人·物体·PPE / PPE 训练 / 开源素材 | [`docs/equipment-detector.md`](docs/equipment-detector.md)、[`docs/multi-and-objects.md`](docs/multi-and-objects.md)、[`docs/ppe-training.md`](docs/ppe-training.md)、[`docs/open-datasets.md`](docs/open-datasets.md) |
 | 本次整理计划与执行记录 | [`docs/restructure-plan.md`](docs/restructure-plan.md) |
 
-## 当前状态（2026-12-22）
+## 当前状态（2026-12-24）
 
 - **主线**：通用姿态 Demo（浏览器，纯静态）+ 机场加油场景样例（`refuel` / `pilot-panel` 档）。
-- **已实现**：浏览器端感知（姿态 / 手部 / 物体 / PPE）、信号层与动作层（`web/js/actions.js` 注册表：11 个注册动作 + 5 姿态 + 1 计数 + 8 手势）、多人跟踪、头部/人体朝向、离线评估与采集工具链（`web/test/`、`scripts/`）。
-- **未实现**：Python 服务端引擎、YAML 规则 DSL、模型 adapter（见 `docs/roadmap.md` 顶部与 `IDEA.md`）。
-- **唯一有标注的证据**：`eval-data/incoming` 583 帧 pilot（`npm run eval`，operating 4/2/4、near 5/1/2，n<20）；真实素材回归基线 `eval-data/real-eval`（5 段，`npm run eval:real`）。对外口径见 `README.md`「试点范围与当前证据」。
+- **已实现**：浏览器端感知（默认姿态后端 RTMPose `rtmpose-m`/`rtmpose-s`，MediaPipe `full`/`heavy`/`lite` 保留对照；手部 / 物体 / PPE）、信号层与动作层（`web/js/actions.js` 注册表：11 个注册动作 + 5 姿态 + 1 计数 + 8 手势）、多人跟踪、头部/人体朝向（头部朝向需 MediaPipe 档；RTMPose 默认档 `kp_head=null` 时为不可用）、离线评估与采集工具链（`web/test/`、`scripts/`）。RTMPose 落地与实测见 `CHANGELOG.md` §24–§27。
+- **未实现**：Python 服务端引擎、YAML 规则 DSL、服务端模型 adapter（见 `docs/roadmap.md` 顶部与 `IDEA.md`；浏览器端 RTMPose 后端已接入）。
+- **标注证据（两套，口径不同不合并）**：`eval-data/incoming` 583 帧 pilot（`npm run eval`，operating 4/2/4、near 5/1/2，n<20，页面准确率口径）；真实素材回归基线 `eval-data/real-eval`（5 段人工标注 / 765 帧，`npm run eval:real`）。pilot 口径数字仍以 MediaPipe `full` 为准，RTMPose A/B 记录见 `CHANGELOG.md` §25；对外口径见 `README.md`「试点范围与当前证据」。

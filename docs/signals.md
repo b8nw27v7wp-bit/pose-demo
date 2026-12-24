@@ -183,6 +183,12 @@
 - **手臂基本伸直**：3D 腕-肩距离 / 躯干长 > `azimuth.minReach`(0.85)。弯臂横在胸前只有 0.5~0.8，
   3D 方位角也会像平举，但伸直度能分开。有 world 时用 3D（前伸在 2D 会透视缩短）。
 
+**无 worldLandmarks 时的 2D 回退（`signals.arm.azimuth.fallback2d`）**：默认 `false`（MediaPipe 口径，
+此时无 3D 抬臂角/方位角，`point_dir` 恒为 `false`）。纯 2D 模型（RTMPose 档默认 `true`）在 `elevTorso`
+为 `NaN` 时退回 **2D 抬臂角 `elev`** 判水平区间 `(minElev, maxElev)`，方位角项在无 3D 方位角时跳过，
+其余门（`wristMaxDrop` 腕高、`minReach` 伸直、`maxReach` 腕物理上限）不变；且动作层 `point` 仍要求
+手部模型判出 `pointing`/`gun` 手势（`extended` 用 `extend.minReach` 1.25），不是只靠骨架就判指向。
+
 ### 操作设备（`operating`）
 
 「人正在操作阀门/仪表」不是瞬时手势，是一个**持续事件**。判据是姿态 + 设备区域
@@ -375,7 +381,7 @@ near_equipment 3/3/2），证明多边形接线没有改变旧语义；`refuel-s
 
 | 层 | 条件 | 参数 |
 |---|---|---|
-| 信号（瞬时） | 双侧腕可见且**低于肩**（抬臂角 ≥100°，0°=向上/180°=下垂）；两腕距离 ≤1.3 躯干长；**腿证据可信**（`legs_trusted`：膝未折到髋上方 >0.3 躯干长）时，**任一条腿**膝角在 **60°–120°**；膝角 110°–120° 时还要上半身前倾（uprightness ≤0.8）；膝不可用时退回明显前倾（≤0.2） | `signals.arm.drain.{minElev,maxHandsClose,minKnee,maxKnee,weakKneeFrom,maxLeanUpright,maxUpright}`，默认 100 / 1.3 / 60 / 120 / 110 / 0.8 / 0.2；`signals.legs.kneeAboveHipMax` 默认 0.3 |
+| 信号（瞬时） | 双侧腕可见且**低于肩**（抬臂角 ≥100°，0°=向上/180°=下垂）；两腕距离 ≤1.3 躯干长；**腿证据可信**（`legs_trusted`：膝未折到髋上方 >0.3 躯干长）时，**任一条腿**膝角在 **60°–120°**；膝角 110°–120° 时还要上半身前倾（uprightness ≤0.8）；膝不可用时退回明显前倾（≤0.2）；若配了 `wristHipMax`（默认 `null` 不查）还要求双腕相对髋线 y 差 `(wristY−hipY)/scale ≤ wristHipMax` | `signals.arm.drain.{minElev,maxHandsClose,minKnee,maxKnee,weakKneeFrom,maxLeanUpright,maxUpright,wristHipMax}`，默认 100 / 1.3 / 60 / 120 / 110 / 0.8 / 0.2 / `null`；`signals.legs.kneeAboveHipMax` 默认 0.3（RTMPose 档覆盖见 §三·十） |
 | 动作（保持窗） | 上面这条持续 1000ms，允许 900ms 内的短暂遮挡 | `actions.holds.{drainSample,drainSampleMaxGap}`，默认 1000 / 900 |
 
 没有加「手在身体前方」的 3D 方位角门：蹲姿+俯拍下双手在体前会被 3D 判成侧向，
@@ -528,6 +534,10 @@ UI 上要显示这一点，否则用户会怀疑「为什么我蹲了他没数�
   上半身构图里髋在画面外，旧口径会让 `ok` 恒为 false，动作层整段冻结。
 - `ok=false` 时动作层**冻结**：保持上一个姿态、不推进计数、不清空状态。
   直接清空会让姿态在遮挡时反复闪；继续判定则会用垃圾坐标把计数打乱。
+- **按模型档位分派（2026-12-23）**：以上 `0.45 / 0.4` 是 MediaPipe 默认。RTMPose 档（`rtmpose-m/s`）
+  在 SimCC 分数先做 `scoreScale/scoreOffset` 校准后，改用 `perception.rtmpose.thresholds` 的
+  `minScore 0.42 / minTorsoVis 0.35`（见 §三·十），由同一个纯函数
+  `resolveParamsForModel(overrides, model)` 在页面与离线 `replay` 同时解析。
 
 ## 三·八、上半身构图（髋/腿在画面外）
 
@@ -890,6 +900,67 @@ node web/test/evaluate.mjs --input runs/b787-jar-demo-2026-11-26-r2/b787-jar.fra
 界面同时显示画面内置信与「下半身不可见」，用来区分「人不可信」和「画面里没有腿」。
 这几项都是**弃权**，不是猜测：宁可这一帧不判，也不让坏点把计数带偏。
 
+## 三·十、RTMPose 档的判定分数与专属阈值（2026-12-23）
+
+RTMPose（`rtmpose-m` / `rtmpose-s`）替换 MediaPipe Pose 后，下游原本有两类不兼容：
+
+1. **分数分布不同**：MediaPipe `visibility` 对可见肩/髋给 ≈0.99~1.0（5 段 real-eval 同网格实测
+   `visShoulder(min)` p10=0.99）；RTMPose 原始 SimCC `min(max_x,max_y)` 对真实可见肩/髋只有 ~0.45~0.60
+   （`rtmpose-m` 原始 `visShoulder(min)` p10=0.39/p50=0.48、`visHip(min)` p10=0.28/p50=0.44，`person.score`
+   中位 0.49），而被挡脚踝仍只有 0.1~0.2。直接套 MediaPipe 的 `minScore 0.45 / minTorsoVis 0.4` 会把
+   **24.1% 的有人帧判 `ok=false` 冻结**，并在冻结期把上一帧的手臂 flags 锁存住（短暂误报被拖成持续 1~2s 的亮灯）；
+   髋可见度 <0.4 还会让 **34.7%** 的帧放弃躯干尺度改用「肩宽×1.4」（受肩线倾角/透视影响，尺度偏离实测躯干长可达 1.4~1.9 倍）。
+2. **纯 2D 无 `worldLandmarks`**：关节角退回 2D 投影角（侧拍半蹲 2D 膝角中位 ~30°，而 3D 膝角 ~77°；
+   2D `uprightness` 量的是「画面里肩中点在髋中点上方多少」——躯干向镜头前后弯腰时也常 ≈0.9，与 3D 重力点积
+   不是同一物理量）；`elev_torso`/`azimuth` 为 `NaN`，导致原 `pointDir` 恒 `false`、`oil_sample` 方位角门退化为纯距离。
+
+### 参数解析入口（唯一口径）
+
+纯函数 `resolveParamsForModel(overrides, model)`（`web/js/params.js`）：
+- MediaPipe 档（或旧导出 `meta.model` 为空/未知）→ 等价 `resolveParams(overrides)`，**MediaPipe 默认一个数字不改**。
+- RTMPose 档合并优先级（后者覆盖前者）：
+  `DEFAULT_PARAMS` → `perception.rtmpose.thresholds`（profile 可用同名字段补充）→ **profile 顶层显式写的 `signals/actions` 覆盖**。
+  函数幂等（对已解析结果再次解析不变）。
+- 生效点：页面 `app.js` 的 `refreshModelScopedParams()`（`applyParams`、`initEstimator` 成功、
+  `#modelSel change` 三处都调用，按新参数重建 `PersonPipelines` 并同步 `scaleCfg`/`handVisMin`/tooltip 读的阈值）；
+  离线 `web/test/eval/replay.mjs` 的 `replay()` 按 `frames.meta.model` 调用同一函数。
+  `personGate` 的 `minScore/minAnchorVis` 继续走 `resolvePersonGateForModel`（profile 显式写 `personGate.*` 优先）。
+
+### 分数校准（SimCC → visibility）
+
+`perception.rtmpose.scoreScale = 1.6`、`scoreOffset = -0.1`（在 `decodeSimcc` 对 `min(max_x,max_y)` 做
+`clamp01(v*scale + offset)`，不套 softmax）：
+- 肩典型 raw 0.60 → **0.86**、普通点 raw 0.50 → **0.70**（肩髋进入下游门能识别的区间）；
+- 真被挡脚踝 raw 0.20 → **0.22 < visMin(0.3)**（遮挡脚踝仍 fail-closed，不被抬高去凑膝角/腿竖直比）。
+- `personGate` 同步用校准后尺度（`gateMinScore 0.42 / gateMinAnchorVis 0.25`，MediaPipe 仍 0.55/0.4）。
+- 实测校准后 `rt-m` 的 `person.score` 中位 ≈0.66~0.71（背身 b787 导出 p5≈0.61），`!ok` 冻结率降到 ~1% 量级。
+
+### RTMPose 专属判定阈值（`DEFAULT_PARAMS.perception.rtmpose.thresholds`）
+
+以下均为**未在 profile 顶层显式覆盖时**的 RTMPose 档生效值；括号内为 MediaPipe 全局默认，保持不变：
+
+| 参数路径 | RTMPose 生效值 | 全局默认（MediaPipe） | 依据与物理含义 |
+|---|---|---|---|
+| `signals.minScore` | `0.42` | `0.45` | 校准后 `person.score` 分布上移后的平均置信门（实测真人中位 ~0.66–0.71，p5 ~0.6） |
+| `signals.minTorsoVis` | `0.35` | `0.4` | 校准后髋/肩锚点门；兼顾躯干尺度锚点占比与防冻结（放宽到 0.3 会在 2D 蹲姿放出 `stand` 误报） |
+| `signals.visMin` | `0.3`（沿用） | `0.3` | 单点可见门：校准后真腕/肩大多 0.5~1.0，被挡踝 0.22 仍 <0.3 |
+| `signals.arm.maxReach` | `1.8` | `null`（不查） | **腕-肩距/scale 物理上限**：真人双臂平展肩腕距约 1.1~1.3 倍躯干长（>25% 余量），RTMPose 两人手臂交叠时把左腕串到旁人手臂/工具上实测 `reach` 2.3~3.7。超上限该侧 `armUsable=false`，举手/平展/伸手/摸头/手操作都不用这根假腕（肘兜底仍可用于被挡手腕） |
+| `signals.arm.raisedElevMax2d` | `70`（度） | `null`（不查） | 无 3D `elevTorso` 时举手退回纯 2D「腕高于肩 0.15」，会把侧平伸略高过肩（`elev` 78~92°）当举手；给 2D 物理门 `raisedL/R` 补 `elev < 上限`（`raisedSel` 在 3D 分支也会带上 `raisedL/R`，不设此参数即完全等价旧行为） |
+| `signals.arm.head.maxDist` | `0.4` | `0.55` | 腕-鼻距/scale ≤0.4（按躯干 0.5m 约合 0.2m，约一个头长半径）。原 0.55≈0.28m 已到颈下/锁骨胸口，弯腰时鼻尖投影贴近操作手会凑出假「手在头部」 |
+| `signals.arm.head.aboveShoulder` | `0.15` | `0.5` | 腕最多低于肩 0.15 躯干长（≈7.5cm），而不是 0.5 躯干长（≈25cm 到胸口） |
+| `signals.arm.drain.minKnee` / `maxKnee` / `weakKneeFrom` | `15` / `165` / `130`（度） | `60` / `120` / `110` | 2D 投影膝角系统性偏小（实测 seg2 半蹲正段 2D 膝角中位 ~30°、3D 中位 ~77°），60° 膝角下限下 `drain_crouched` 在 seg2 正段只过 3/149 帧；放宽作屈膝粗筛，配合下面两道门 |
+| `signals.arm.drain.wristHipMax` | `-0.1` | `null` | 双腕 `(wristY − hipY)/scale ≤ wristHipMax`（**图像 y 向下为正**，−0.1 即双腕不低于画面髋线附近、须略高于髋线 0.1 躯干长）。放宽膝角后，走路摆臂双腕垂在髋线下方（比值约 +0.4）会在 `real-walk` 的 `noArm` 凑出「低手+屈膝」误报，此门可拦。**局限**：是画面相对高度而非 3D 高度，受机位俯仰与髋点估计影响，跨机位须重标 |
+| `signals.arm.azimuth.fallback2d` | `true` | `false` | `pointDir` 无 3D 抬臂角/方位角时的 2D 回退（见 §三·六），动作层 `point` 仍要求手部模型判出 `pointing`/`gun` |
+
+- **RTMPose 档的头朝向与 PPE 头部框**：RTMPose 的输出只有 COCO-17（无内外眼角），`kp_head=null`，
+  `headPose()` 返回 `visible:false`（头朝向不可用，不参与动作判定；不是鼻尖近似）；PPE 的 `headBox()`
+  自动退回鼻尖兜底。人体朝向 `signals.body` 仍可用（肩线/髋线，无 world 时走 2D 路径）。
+- **样本量与正例覆盖提醒**：以上动作几何阈值只在现有 5 段 real-eval（含跨机位借 ROI）+ 同机位 `refuel` 演示片上核过，
+> `arm_raised` / `arms_open` / `hand_head` / `point` / `oil_sample` **没有人工标注的实拍正例段**；它们的正例灵敏性目前由
+> 合成解剖比例骨架单测（`rtmpose-test.mjs` [10][11]）保证，实拍正例召回仍待补标验证。
+> `drain` 的负例参照主要是 `seg2 105–115s`（近景侧拍、头出画，髋/膝点本身有模型推断失真）与 `real-walk`（走路 `noArm`），
+> 不要把这组合直接外推到其它机位。实测 A/B 数字与剩余失败归属见 `docs/eval.md`「RTMPose 感知层 A/B」与 `CHANGELOG.md`。
+
 ## 四、当前阈值（量级参考，必须用自己的校准数据替换）
 
 > **阈值的唯一出处是 `web/js/params.js` 的 `DEFAULT_PARAMS`**，本表只解释「为什么是这些量级」。
@@ -1189,8 +1260,10 @@ node web/test/signal-compare.mjs --a front.frames.json --b side.frames.json --ac
   `upper_upright` / `upper_lean`（页面标「推断」），髋也不可见时为 `null`。坐姿但躯干挺直会命中
   上半身直立——这是「躯干朝向」，不是「站立」。
 - **多人**：MediaPipe PoseLandmarker 在 **VIDEO 模式只返回 1 个人**（实测 `numPoses=2` 时
-  30 帧的 `max_persons` 恒为 1；**IMAGE 模式能返回多人**，同一张双人图 `poses=2` 得到 2 个框）。
-  所以多人判定走 IMAGE 模式逐帧推理 + 自研跟踪器（`track.js`），每人一套独立的信号/动作状态机
-  （`multi.js` 的 `PersonPipelines`），而不是 VIDEO 模式的单人结果。
+  `max_persons` 恒为 1；IMAGE 模式同一张双人图 `poses=2` 得到 2 个框），所以 MediaPipe 档多人走
+  IMAGE 模式逐帧推理 + 自研跟踪器（`track.js`）；RTMPose 档（默认）是逐帧 RTMDet-nano 多人框 +
+  逐框 RTMPose，无跨帧模型跟踪。两种后端都由自研跟踪器维护 track，每人一套独立的信号/动作状态机
+  （`multi.js` 的 `PersonPipelines`，`docs/multi-and-objects.md`）。
   多人画面里的手部按腕点距离归属到各 track；整帧漏检时的腕部 ROI 补检按预算给面积最大的
-  前 N 人做（主目标优先，默认 2 人），避免每多一人就多付一次推理。
+  前 N 人做（主目标优先，默认 2 人），避免每多一人就多付一次推理（该补救是 MediaPipe 档逻辑，
+  RTMPose 档 `fallbackPersons()` 直接返回空）。

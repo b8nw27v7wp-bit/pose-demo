@@ -32,6 +32,7 @@ import { drawSkeleton, drawHand } from '../js/draw.js';
 
 const params = new URLSearchParams(location.search);
 const mode = params.get('mode') || 'image';
+// 开发自检页默认仍用 MediaPipe full 对照档（主入口默认是 rtmpose-m）；自检 RTMPose 传 ?model=rtmpose-m
 const model = params.get('model') || 'full';
 const numPoses = Number(params.get('poses') || 1) || 1;
 const detConf = Number(params.get('conf') || 0.5) || 0.5;
@@ -72,7 +73,7 @@ async function runImage() {
   await img.decode();
 
   await createEstimator({ model, delegate: 'CPU', runningMode: 'IMAGE', numPoses, detConf });
-  const res = detectImage(img);
+  const res = await detectImage(img);
   const persons = toPersons(res, img.naturalWidth, img.naturalHeight);
 
   cv.width = img.naturalWidth; cv.height = img.naturalHeight;
@@ -116,18 +117,18 @@ async function runVideo() {
     function step() {
       if (n >= 30) return resolve();
       const ts = performance.now();
-      const res = detectVideo(vid, ts);
-      const persons = toPersons(res, vid.videoWidth, vid.videoHeight);
-      maxPersons = Math.max(maxPersons, persons.length);
-      if (persons.length) {
-        const sig = se.update(persons[0], ts);
-        const act = ae.update(sig, ts);
-        frames.push({ n, knee: +sig.knee_avg.toFixed(1), up: +sig.uprightness.toFixed(2), posture: act.posture });
-        if (n === 0) { cv.width = vid.videoWidth; cv.height = vid.videoHeight; drawSkeleton(ctx, persons[0].kp_raw, cv.width, cv.height); }
-      }
-      n++;
-      requestAnimationFrame(step);
-    }
+      return Promise.resolve(detectVideo(vid, ts)).then((res) => {
+        const persons = toPersons(res, vid.videoWidth, vid.videoHeight);
+        maxPersons = Math.max(maxPersons, persons.length);
+        if (persons.length) {
+          const sig = se.update(persons[0], ts);
+          const act = ae.update(sig, ts);
+          frames.push({ n, knee: +sig.knee_avg.toFixed(1), up: +sig.uprightness.toFixed(2), posture: act.posture });
+          if (n === 0) { cv.width = vid.videoWidth; cv.height = vid.videoHeight; drawSkeleton(ctx, persons[0].kp_raw, cv.width, cv.height); }
+        }
+        n++;
+        requestAnimationFrame(step);
+      });
     step();
   });
 

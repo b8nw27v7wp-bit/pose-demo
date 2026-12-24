@@ -52,6 +52,12 @@ const probe = `(() => {
 const { cdp, errors, close } = await openPage('http://127.0.0.1:8765/web/');
 let failed = null;
 try {
+  // 固定 MediaPipe full 基线（页面默认档已改为 rtmpose-m；本回归比较的是历史推理节奏/卡顿）
+  await cdp.eval(`(() => {
+    const el = document.getElementById('modelSel');
+    if (el && el.value !== 'full') { el.value = 'full'; el.dispatchEvent(new Event('change')); }
+    return true;
+  })()`);
   await sleep(1500);
   await cdp.send('DOM.enable');
   const { root } = await cdp.send('DOM.getDocument', { depth: -1 });

@@ -44,11 +44,25 @@ export function accuracyFor(report, actionId) {
 }
 
 /**
- * 报告是否和当前参数不是同一套。阈值/hand shape 分组改过之后，
+ * 报告是否和当前参数/模型不是同一套。阈值/hand shape 分组改过、或换了姿态模型之后，
  * 旧报告里的召回/精确率就不再代表当前规则——页面必须提示重跑，而不是继续当真。
+ * models 形如 ["full/GPU"]（model/delegate）；缺 models 的旧报告不据此判过期。
+ *
+ * @param {object|null} report accuracy.json
+ * @param {string|null} currentHash 当前生效参数指纹（paramsHash(activeParams, model)）
+ * @param {string|null} [currentModel] 当前姿态模型档位（activeModel）
  */
-export function accuracyStale(report, currentHash) {
-  return !!(report?.paramsHash && currentHash && report.paramsHash !== currentHash);
+export function accuracyStale(report, currentHash, currentModel = null) {
+  if (!report) return false;
+  if (report.paramsHash && currentHash && report.paramsHash !== currentHash) return true;
+  if (currentModel && Array.isArray(report.models) && report.models.length) {
+    const hit = report.models.some((m) => {
+      const s = String(m ?? '');
+      return s === currentModel || s.startsWith(`${currentModel}/`);
+    });
+    if (!hit) return true;
+  }
+  return false;
 }
 
 /**

@@ -389,10 +389,12 @@
   <button id="btnUpload" class="btn" type="button">上传视频/图片</button>
   <input id="fileInput" type="file" accept="video/*,image/*" hidden>
   <div class="settings">
-    <select id="modelSel" title="姿态模型（full 默认；heavy 最准但更慢；lite 省电）">
-      <option value="full" selected>full</option>
-      <option value="heavy">heavy</option>
-      <option value="lite">lite</option>
+    <select id="modelSel" title="姿态模型（默认 rtmpose-m；rtmpose-s 更轻更快；full/heavy/lite 为 MediaPipe 对照档）">
+      <option value="rtmpose-m" selected>rtmpose-m</option>
+      <option value="rtmpose-s">rtmpose-s</option>
+      <option value="full">full (MediaPipe)</option>
+      <option value="heavy">heavy (MediaPipe)</option>
+      <option value="lite">lite (MediaPipe)</option>
     </select>
     <select id="delegateSel" title="推理后端">
       <option value="GPU">GPU</option>

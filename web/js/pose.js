@@ -8,10 +8,21 @@ import { headPointsFromRaw } from './geometry.js';
 import { PERSON_DEFAULTS, visibleBBox, personScale } from './person-scale.js';
 import { tileRects, mergeTiledPoses } from './tiles.js';
 import { EstimatorSlot, isSuperseded } from './slot.js';
+import {
+  isRtmposeModel, createRtmposeEstimator, DEFAULT_RTMPOSE_MODEL,
+} from './pose-rtmpose.js';
 
 // 关键点格式定义在 kpt.js（纯数据，可被 Node 单测导入），这里只做转出
 export { KPT, MP_INDEX, POSE_CONNECTIONS };
 export { isSuperseded, PERSON_DEFAULTS };
+export { isRtmposeModel, DEFAULT_RTMPOSE_MODEL };
+
+/** source 的原生像素尺寸（<video> 用 videoWidth，<img> 用 naturalWidth，<canvas> 用 width） */
+function sourceSize(source) {
+  const w = source?.videoWidth || source?.naturalWidth || source?.width || 0;
+  const h = source?.videoHeight || source?.naturalHeight || source?.height || 0;
+  return { w, h };
+}
 
 let vision = null;
 let visionPromise = null;
@@ -33,8 +44,9 @@ async function getVision() {
 /**
  * 创建/切换姿态估计器。模型或 delegate 变化时会重建实例。
  * 并发创建由 EstimatorSlot 的代次保护：被新请求取代的那份会自我释放并报 superseded。
- * @param {{model?: 'full'|'heavy'|'lite', delegate?: 'GPU'|'CPU', runningMode?: 'VIDEO'|'IMAGE', numPoses?: number}} opts
+ * @param {{model?: 'full'|'heavy'|'lite'|'rtmpose-m'|'rtmpose-s', delegate?: 'GPU'|'CPU'|'wasm', runningMode?: 'VIDEO'|'IMAGE', numPoses?: number}} opts
  */
+// 函数默认仍为 MediaPipe full（旧调用/工具/测试兼容）；页面默认档由 index.html 设为 rtmpose-m。
 export async function createEstimator(opts = {}) {
   const {
     model = 'full',
@@ -45,6 +57,11 @@ export async function createEstimator(opts = {}) {
     presenceConf = 0.5,
     trackingConf = 0.5,
   } = opts;
+  // RTMPose 走 onnxruntime-web（WASM），无 MediaPipe runningMode/delegate 概念，逐帧独立检测
+  if (isRtmposeModel(model)) {
+    const key = `rtmpose|${model}`;
+    return poseSlot.acquire(key, () => createRtmposeEstimator({ model }));
+  }
   const key = `${model}|${delegate}|${runningMode}|${numPoses}|${detConf}|${presenceConf}|${trackingConf}`;
   return poseSlot.acquire(key, async () => {
     const v = await getVision();
@@ -66,19 +83,51 @@ export function estimatorInfo() {
   return { ready: poseSlot.ready, key: poseSlot.key };
 }
 
+/** 诊断用：当前主估计器后端与各子模型推理耗时 EMA（ms） */
+export function poseBackendInfo() {
+  const inst = poseSlot.current;
+  if (!inst) return { kind: null, ready: false };
+  return inst.kind === 'rtmpose' ? inst.info() : { kind: 'mediapipe', ready: true };
+}
+
 /** 释放 GPU/内存：停止输入或切模型前调用（在途创建会被作废并自我释放） */
 export function closeEstimator() {
   poseSlot.close();
 }
 
-export function detectVideo(video, tsMs) {
-  if (!poseSlot.current) throw new Error('estimator not ready');
-  return poseSlot.current.detectForVideo(video, tsMs);
+/** 重置跨帧缓存（如 RTMPose 单人的人框 EMA 状态），切换输入/重置运行时调用，不重建模型。 */
+export function resetPoseState() {
+  for (const slot of [poseSlot, multiSlot]) {
+    const inst = slot.current;
+    if (inst?.kind !== 'rtmpose') continue;
+    inst.resetState();
+  }
 }
 
-export function detectImage(image) {
-  if (!poseSlot.current) throw new Error('estimator not ready');
-  return poseSlot.current.detect(image);
+export function detectVideo(video, tsMs, opts = {}) {
+  const inst = poseSlot.current;
+  if (!inst) throw new Error('estimator not ready');
+  if (inst.kind === 'rtmpose') {
+    const { w, h } = sourceSize(video);
+    // tsMs（媒体时间）透传给 detectRegion 做 detIntervalMs 人检间隔复用
+    return inst.detectRegion(video, 0, 0, w, h, {
+      frameW: w, frameH: h, numPoses: opts.numPoses || 1, multi: false, cfg: opts.rtmposeCfg, tsMs,
+    });
+  }
+  return inst.detectForVideo(video, tsMs);
+}
+
+export function detectImage(image, opts = {}) {
+  const inst = poseSlot.current;
+  if (!inst) throw new Error('estimator not ready');
+  if (inst.kind === 'rtmpose') {
+    const { w, h } = sourceSize(image);
+    return inst.detectRegion(image, 0, 0, w, h, {
+      frameW: w, frameH: h, numPoses: opts.numPoses || 1, multi: false, cfg: opts.rtmposeCfg,
+      tsMs: opts.tsMs,
+    });
+  }
+  return inst.detect(image);
 }
 
 // —— 多人估计器（IMAGE 模式）—— -------------------------------------------------
@@ -88,6 +137,7 @@ export function detectImage(image) {
 // 不会重复下载。
 const multiSlot = new EstimatorSlot({ supersededMessage: '多人姿态模型加载被新的请求取代' });
 
+// 与 createEstimator 同：API 默认仍为 MediaPipe full，页面默认档见 index.html（rtmpose-m）。
 export async function createMultiEstimator(opts = {}) {
   const {
     model = 'full', delegate = 'GPU', numPoses = 3,
@@ -95,6 +145,10 @@ export async function createMultiEstimator(opts = {}) {
     // 实测同一张双人图 detConf=0.5 只回 1 人、0.3 回 2 人（docs 里记了这一条）。
     detConf = 0.3, presenceConf = 0.3,
   } = opts;
+  if (isRtmposeModel(model)) {
+    const key = `rtmpose-multi|${model}|${numPoses}`;
+    return multiSlot.acquire(key, () => createRtmposeEstimator({ model }));
+  }
   const key = `${model}|${delegate}|${numPoses}|${detConf}|${presenceConf}`;
   return multiSlot.acquire(key, async () => {
     const v = await getVision();
@@ -117,18 +171,55 @@ export function closeMultiEstimator() {
 }
 
 /** IMAGE 模式下 detect() 可以直接吃 HTMLVideoElement / canvas / ImageBitmap，取当前帧 */
-export function detectMultiImage(source) {
-  if (!multiSlot.current) throw new Error('multi estimator not ready');
-  return multiSlot.current.detect(source);
+export function detectMultiImage(source, opts = {}) {
+  const inst = multiSlot.current;
+  if (!inst) throw new Error('multi estimator not ready');
+  if (inst.kind === 'rtmpose') {
+    const { w, h } = sourceSize(source);
+    return inst.detectRegion(source, 0, 0, w, h, {
+      frameW: w, frameH: h, numPoses: opts.numPoses || 3, multi: true, cfg: opts.rtmposeCfg,
+      tsMs: opts.tsMs,
+    });
+  }
+  return inst.detect(source);
+}
+
+/** 由 33 槽 landmarks 算归一化 bbox 与平均分（供平铺 mergeTiledPoses 用，忽略 null 槽） */
+function summaryOfLandmarks(lm) {
+  const pts = (lm || []).filter(Boolean);
+  if (!pts.length) return { bbox: [0, 0, 0, 0], score: 0 };
+  const xs = pts.map((p) => p.x);
+  const ys = pts.map((p) => p.y);
+  const score = pts.reduce((s, p) => s + (p.visibility ?? 0), 0) / pts.length;
+  return { bbox: [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)], score };
 }
 
 /**
- * 平铺版多人检测（IMAGE 模式）。块内检测 → 坐标映射回整帧 → 去重。
- * 成本是 n² 次推理：tiles=2 约 4 倍耗时，只在"远/小目标多人"场景打开。
- * 切块/去重几何在 tiles.js（纯函数，Node 可单测）。
+ * 平铺版多人检测。返回 Promise（MediaPipe 分支内部同步跑完立即 resolve；RTMPose 分支逐块 await）。
+ * 调用方必须 await（app.js 已全部 await）。
  */
-export function detectMultiTiled(source, w, h, { tiles = 2, overlap = 0.2, maxPoses = 3 } = {}) {
-  if (!multiSlot.current) throw new Error('multi estimator not ready');
+export async function detectMultiTiled(source, w, h, { tiles = 2, overlap = 0.2, maxPoses = 3, numPoses, rtmposeCfg } = {}) {
+  const inst = multiSlot.current;
+  if (!inst) throw new Error('multi estimator not ready');
+  if (inst.kind === 'rtmpose') {
+    const rects = tileRects(w, h, tiles, overlap);
+    const poses = [];
+    for (const r of rects) {
+      const res = await inst.detectRegion(source, r.x, r.y, r.w, r.h, {
+        frameW: w, frameH: h, numPoses: numPoses || maxPoses, multi: true, cfg: rtmposeCfg,
+      });
+      for (const lm of (res?.landmarks || [])) {
+        if (!lm || !lm.some(Boolean)) continue;
+        poses.push({ landmarks: lm, worldLandmarks: [], ...summaryOfLandmarks(lm) });
+      }
+    }
+    const kept = mergeTiledPoses(poses, Math.max(1, maxPoses));
+    return {
+      landmarks: kept.map((p) => p.landmarks),
+      worldLandmarks: kept.map(() => []),
+    };
+  }
+
   const rects = tileRects(w, h, tiles, overlap);
   if (rects.length === 1) return multiSlot.current.detect(source);
 
@@ -187,6 +278,7 @@ export function toPersons(result, w, h, opts = {}) {
 
     const kp = KPT.map((name) => {
       const p = raw[MP_INDEX[name]];
+      if (!p) return [0, 0, 0];
       return [p.x * w, p.y * h, p.visibility ?? 0];
     });
 
@@ -199,8 +291,11 @@ export function toPersons(result, w, h, opts = {}) {
     // 平均置信度只统计**画面内**的点：上半身构图里，画面外的腿/脚本来就没有可见度，
     // 用 33 点全量平均会把整帧判成低置信（实测头~胸构图 0.63 → ok=false → 动作全冻结）。
     // 画面内点太少（<5，人体大部分出画）时退回全量平均，避免用一两个点代表整个人。
-    const inFrame = raw.filter((p) => p.x >= -0.02 && p.x <= 1.02 && p.y >= -0.02 && p.y <= 1.02);
-    const meanVis = (pts) => pts.reduce((s, p) => s + (p.visibility ?? 0), 0) / pts.length;
+    const inFrame = raw.filter((p) => p && p.x >= -0.02 && p.x <= 1.02 && p.y >= -0.02 && p.y <= 1.02);
+    const meanVis = (pts) => {
+      const list = pts.filter(Boolean);
+      return list.length ? list.reduce((s, p) => s + (p.visibility ?? 0), 0) / list.length : 0;
+    };
     const vis = meanVis(inFrame.length >= 5 ? inFrame : raw);
     const { scale, source } = personScale(kp, raw, cfg);
 

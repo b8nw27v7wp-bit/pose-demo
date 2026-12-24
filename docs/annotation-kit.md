@@ -17,7 +17,7 @@ eval-data/incoming/<scene>.mp4
 
 HEVC（`hvc1`/`hev1`）或 AV1 素材不用先转码：`npm run inspect -- eval-data/incoming/<scene>.mp4`
 先用 OpenCV 抽帧拼接触表（任何编码都能解）；识别链路走 Chrome，HEVC 需要系统 HEVC 扩展 +
-硬件解码，报 decode error 时按 README「素材编码」一段转成 H.264 再跑。
+硬件解码，报 decode error 时按 `docs/reference.md`「素材编码」一段转成 H.264 再跑。
 
 ## 二、建 profile（设备 ROI 必须重画）
 

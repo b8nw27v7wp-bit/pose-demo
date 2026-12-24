@@ -368,7 +368,7 @@ function runLoso(loaded, profile, args) {
       heldoutClips: heldoutIdx.length,
       fitted: converted.params,
       fitWarnings: converted.warnings,
-      paramsHash: paramsHash(params),
+      paramsHash: paramsHash(params, profile.model),
       train,
       heldout,
       deltas: compareSummaries(train, heldout),

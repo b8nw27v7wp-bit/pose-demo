@@ -19,6 +19,21 @@ const OPEN = path.join(ROOT, 'eval-data', 'open');
 const base = (process.argv[2] || 'http://127.0.0.1:8765/web/').replace(/\/?$/, '/');
 const url = (params) => `${base}?${params}`;
 
+// 基线固定 MediaPipe full：docs/open-datasets.md 的历史数字按 full 产出，页面默认档已改为 rtmpose-m。
+const BASELINE_MODEL = 'full';
+async function pinBaselineModel(cdp) {
+  const switched = await cdp.eval(`(() => {
+    const el = document.getElementById('modelSel');
+    if (!el) return null;
+    if (el.value !== ${JSON.stringify(BASELINE_MODEL)}) {
+      el.value = ${JSON.stringify(BASELINE_MODEL)};
+      el.dispatchEvent(new Event('change'));
+    }
+    return el.value;
+  })()`);
+  if (switched !== BASELINE_MODEL) throw new Error(`模型切换失败（${BASELINE_MODEL}）：${switched}`);
+}
+
 const stateExpr = `(() => {
   const s = window.__pose && window.__pose.state;
   if (!s) return null;
@@ -70,6 +85,7 @@ async function runVideo(file) {
   const name = path.basename(file);
   const { cdp, errors, close } = await openPage(url(`profile=/web/profiles/safety.json&src=/eval-data/open/mot17/${name}`));
   try {
+    await pinBaselineModel(cdp);
     // 等模型 + 跑起来（多人模型是懒加载的，第一次要建 IMAGE 实例）
     for (let i = 0; i < 60; i++) {
       const s = await cdp.eval(stateExpr);
@@ -106,6 +122,7 @@ async function runImage(file) {
   const rel = path.relative(ROOT, file).split(path.sep).join('/');
   const { cdp, errors, close } = await openPage(url(`profile=/web/profiles/safety.json&src=/${rel}`));
   try {
+    await pinBaselineModel(cdp);
     for (let i = 0; i < 40; i++) {
       const s = await cdp.eval(stateExpr);
       if (s && s.objects !== null && s.persons >= 0 && s.multiReady) break;

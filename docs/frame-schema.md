@@ -3,8 +3,9 @@
 所有感知模型的输出都必须映射成这个结构。下游的信号层、规则层、可视化、回放只认这个结构 ——
 **换模型只改 adapter，不动下游**。
 
-> 当前初始版只接了 **MediaPipe Pose（`mediapipe33`）**；RTMPose / ViTPose / Halpe 的映射表
-> 是计划中的扩展，`kpt.js` 里还没有。本文其余字段在当前实现里都已生效。
+> 当前已接 **MediaPipe Pose（`mediapipe33`）** 与 **RTMPose（`rtmpose-m/s`）**：RTMPose 的
+> COCO-17 先映射进 `mediapipe33` 的 17 个对应槽位，其余槽位为 `null`（`kp_head: null` →
+> 头朝向不可用；PPE 头部框退回鼻尖兜底；`kp_world: []` 走 2D 回退）；`coco17` / `halpe26` 独立 `kp_format` 仍未实现。
 
 ## 一条记录
 
@@ -26,7 +27,7 @@
       "bbox": [20.2, 333, 101.9, 737],   // 像素 [x1,y1,x2,y2]
       "kp_format": "mediapipe33",   // 声明式：见下方格式表
       "kp": [[65.1, 342.2, 1], ...],// 13 个点，顺序见 kpt.js 的 KPT，像素坐标 + 置信度
-      "kp_head": [[65.1, 300.2, 0.99], ...], // 可选：9 个头部点（鼻/眼/耳，顺序见 kpt.js 的 HEAD_KPT），像素 + 可见度；旧导出没有它时 PPE 退回鼻尖
+      "kp_head": [[65.1, 300.2, 0.99], ...], // 可选：9 个头部点（鼻/眼/耳，顺序见 kpt.js 的 HEAD_KPT），像素 + 可见度；RTMPose 档为 null（缺内外眼角）；旧导出没有它时 PPE 退回鼻尖
       "kp_world": [[0.02, -0.48, 0.1], ...], // 可选：MediaPipe worldLandmarks，33 点米制 3D
       "scale": 127.22,              // 尺度锚点，像素：肩中点↔髋中点距离（躯干长）
       "score": 0.94,                // 该人画面内关键点的平均置信度（出画的点不计入）
@@ -262,9 +263,9 @@
 
 | kp_format | 点数 | 来源 | 状态 |
 |---|---|---|---|
-| `mediapipe33` | 33（内部取 13） | MediaPipe PoseLandmarker | **已实现**，浏览器 Demo 默认 |
+| `mediapipe33` | 33（内部取 13） | MediaPipe PoseLandmarker；RTMPose 17 点也填入对应槽位（其余 `null`） | **已实现**，浏览器 Demo 默认 |
 | `mediapipe21` | 21 | MediaPipe HandLandmarker | **已实现**，`hands[].kp`（21×[x,y] 帧像素，无逐点置信度） |
-| `coco17` | 17 | RTMPose / ViTPose | 计划中（`kpt.js` 尚无映射表） |
+| `coco17` | 17 | RTMPose / ViTPose | 未单独实现（RTMPose 目前经 `mediapipe33` 稀疏槽输出；`kpt.js` 无 `coco17` 映射表） |
 | `halpe26` | 26 | RTMPose Halpe | 计划中（含颈、髋，判弯腰更好） |
 
 内部统一骨架 = `KPT` 的 13 点（COCO-17 子集）：鼻、双肩、双肘、双腕、双髋、双膝、双踝。
@@ -329,8 +330,8 @@
 | 字段 | 含义 | 为什么必须记 |
 |---|---|---|
 | `schema` | 契约版本，当前 `frame.jsonl v0` | 解析器据此分支；只加可选字段不升版本 |
-| `model` | 姿态模型档位 `full` / `heavy` / `lite` | 各档关键点噪声不同，阈值不能混用 |
-| `delegate` | `GPU` / `CPU` | 同一档位在不同后端下结果也可能有细微差异 |
+| `model` | 姿态模型档位 `rtmpose-m` / `rtmpose-s`（默认）/ `full` / `heavy` / `lite` | 各档关键点噪声不同，阈值不能混用 |
+| `delegate` | `GPU` / `CPU` / `wasm` | 同一档位在不同后端下结果也可能有细微差异；RTMPose 档固定 `wasm`（onnxruntime-web） |
 | `hand_model` | 手部模型文件名；未加载为 `null` | 手势结论要能追溯到手部模型 |
 | `infer_fps` | 推理帧率上限（10/15/30） | 15 fps 下最短持续时间的量化粒度与 30 fps 不同 |
 | `profile` / `profile_model` | profile 名 / 它声明校准所用的模型档位 | 判断阈值是否被用在错误的档位上 |
@@ -341,8 +342,13 @@
 | `export_mode` | `single` / `multi` | 决定 `persons[]` 是 1 人还是全部判定人员；评估器据此分组。录制期间冻结（一旦出现多人判定帧即为 `multi`） |
 | `objects` | 物体检测后端/模型/输入尺寸/权重哈希/类别哈希/清单是否通过；关闭时为 `null` 或缺省 | PPE 指标跨模型不可比；`--baseline` 用它拒绝跨模型比较。MediaPipe 后端没有 sidecar，`modelHash` 为 `null` |
 
-`params_hash` 由 `params.js` 的 `paramsHash()` 生成：先 `resolveParams()` 合并默认值，再按键排序序列化后哈希。
-**同样的参数写成不同的键顺序，指纹必须相同**；数值变一个，指纹就变。
+`params_hash` 由 `params.js` 的 `paramsHash(overrides, model)` 生成：先按当前模型
+`resolveParamsForModel()` 合并默认值与模型专属阈值（RTMPose 档含 `perception.rtmpose.thresholds`；
+MediaPipe 档或未传 model 时等价 `resolveParams()`），再按键排序序列化后哈希。
+**同样的参数写成不同键顺序，指纹必须相同**；数值变一个、或同一 profile 换到另一模型档，指纹就变。
+各入口传的 `model`：页面导出用当前运行档 `activeModel`；离线 `replay()` 用数据 `meta.model`；
+`evaluate.mjs` 报告头/`accuracy.json` 用 profile 声明的 `profile.model`（`refuel.json` 未声明时为 `null` → 按 MediaPipe 默认口径）。
+页面比较 `accuracy.json` 是否过期时同时比较参数指纹与报告里的 `models`（姿态模型档）。
 
 为什么是 JSONL 而不是一个大 JSON 对象：20000 帧的整份 `JSON.stringify` 实测产生 40MB 字符串、
 峰值堆 184MB、阻塞主线程约 300ms。按行导出后浏览器分块拼 Blob，主线程只处理 500 行一块。

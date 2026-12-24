@@ -36,6 +36,60 @@
       "url": "https://storage.googleapis.com/mediapipe-models/object_detector/efficientdet_lite0/float16/1/efficientdet_lite0.tflite",
       "sha256": "2e04c53bfeac0ac2a30c057c7e2a777594ce39baaac35a92f74fb1e8c4fc4e0b",
       "license": "Apache-2.0"
+    },
+    {
+      "file": "rtmpose_s_body7.onnx",
+      "url": "https://download.openmmlab.com/mmpose/v1/projects/rtmposev1/onnx_sdk/rtmpose-s_simcc-body7_pt-body7_420e-256x192-acd4a1ef_20230504.zip",
+      "archive_sha256": "7673922e531014906ca4f0f239b7e233b740146a10b632deaa2a28d45470d802",
+      "archive_member_suffix": "end2end.onnx",
+      "sha256": "9aeb635b83f86aea45cf45d85798f7eba1a162de8e0d721c44e54fe5eebaf47d",
+      "license": "Apache-2.0",
+      "note": "RTMPose-s body7 SimCC COCO-17（256×192），代码/权重标 Apache-2.0；训练集含 AIC/CrowdPose/MPII/PoseTrack18 等公开集，商用前需核对各数据集条款；镜像 https://huggingface.co/Tau-J/RTMPose/resolve/main/mmpose/v1/projects/rtmposev1/onnx_sdk/rtmpose-s_simcc-body7_pt-body7_420e-256x192-acd4a1ef_20230504.zip",
+      "provider": "OpenMMLab RTMPose / rtmlib (MMDeploy ONNX)",
+      "sidecar": {
+        "kind": "pose",
+        "family": "rtmpose",
+        "inputW": 192,
+        "inputH": 256,
+        "numKeypoints": 17,
+        "license": "Apache-2.0"
+      }
+    },
+    {
+      "file": "rtmpose_m_body7.onnx",
+      "url": "https://download.openmmlab.com/mmpose/v1/projects/rtmposev1/onnx_sdk/rtmpose-m_simcc-body7_pt-body7_420e-256x192-e48f03d0_20230504.zip",
+      "archive_sha256": "f7fbb6c5c11a1bb70f3d445e4ddec5d144ea89ad5649c081ef976f9b24a0b741",
+      "archive_member_suffix": "end2end.onnx",
+      "sha256": "5c0a4bf67953e6d2ac43ce15e77dc9d5d354ae18430a47d2c5963a7bc5683e3c",
+      "license": "Apache-2.0",
+      "note": "RTMPose-m body7 SimCC COCO-17（256×192），代码/权重标 Apache-2.0；训练集含 AIC/CrowdPose/MPII/PoseTrack18 等公开集，商用前需核对各数据集条款；镜像 https://huggingface.co/Tau-J/RTMPose/resolve/main/mmpose/v1/projects/rtmposev1/onnx_sdk/rtmpose-m_simcc-body7_pt-body7_420e-256x192-e48f03d0_20230504.zip",
+      "provider": "OpenMMLab RTMPose / rtmlib (MMDeploy ONNX)",
+      "sidecar": {
+        "kind": "pose",
+        "family": "rtmpose",
+        "inputW": 192,
+        "inputH": 256,
+        "numKeypoints": 17,
+        "license": "Apache-2.0"
+      }
+    },
+    {
+      "file": "rtmdet_nano_person.onnx",
+      "url": "https://download.openmmlab.com/mmpose/v1/projects/rtmpose/rtmpose-cpu.zip",
+      "archive_sha256": "54e1d48a8946c87d66e96f81438344fec6e471cb3e44b71dfa04be6e879f3528",
+      "archive_member_suffix": "rtmdet-nano/end2end.onnx",
+      "sha256": "b8585adb6d1352796f6e86337e09c3459b830645a7e7192d9381670bea2facbd",
+      "license": "Apache-2.0",
+      "note": "RTMDet-nano 人检测器（320×320，端到端内置 NMS，BGR 均值/方差归一化，MMPose 官方 CPU 组合 RTMDet-nano + RTMPose），代码/权重标 Apache-2.0；训练集含 COCO 等公开集，商用前需核对数据集条款",
+      "provider": "OpenMMLab RTMDet / RTMPose (MMPose ONNX)",
+      "sidecar": {
+        "kind": "person-detector",
+        "family": "rtmdet",
+        "inputW": 320,
+        "inputH": 320,
+        "numKeypoints": 0,
+        "license": "Apache-2.0"
+      }
     }
   ]
 }

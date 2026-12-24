@@ -205,19 +205,21 @@ function profileCameras(v) {
 async function readProfile(file) {
   const raw = JSON.parse(stripBom(await readFile(file, 'utf8')));
   const params = profileParams(raw);
+  const model = typeof raw.model === 'string' && raw.model ? raw.model : null;
   // 与页面同一套校验：非法组合在加载时报错，不要让它静默跑出一份「看着正常」的数字。
-  validateParams(params);
+  // 传 profile 声明的 model：RTMPose 档会按 perception.rtmpose.thresholds 合并后校验。
+  validateParams(params, model);
   const name = profileName(raw, path.basename(file));
   return {
     file,
     name,
     label: `${name}（${file}）`,
-    model: typeof raw.model === 'string' && raw.model ? raw.model : null,
+    model,
     // 可选：profile 绑定的机位（字符串或数组）。ROI/阈值按固定机位标定，
     // 评估器据此拦住跨机位复用（见 evaluate.mjs 的 cameraMismatches）。
     camera: profileCameras(raw.camera),
     params,
-    hash: paramsHash(params),
+    hash: paramsHash(params, model),
   };
 }
 

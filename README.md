@@ -5,7 +5,7 @@
 
 > **版本状态**（`package.json` 0.1.0）：浏览器 Demo、信号/动作层、多人跟踪、物体/PPE 检测、离线评估与采集工具链已实现。
 > **未实现**：Python 服务端引擎、YAML 规则 DSL、模型 adapter——当前动作判定是 `web/js/actions.js` 的代码规则 + `web/js/params.js` 阈值。
-> 阈值是量级参考，未完成跨机位校准；**唯一有标注的评估**见「试点范围与当前证据」。
+> 阈值是量级参考，未完成跨机位校准；**有标注的评估**见「试点范围与当前证据」。
 
 - 定位与设计：[`IDEA.md`](IDEA.md)、[`docs/design.md`](docs/design.md)
 - 路线与待做：[`docs/roadmap.md`](docs/roadmap.md)
@@ -16,14 +16,16 @@
 
 ```bash
 cd E:/pose-demo
-npm run fetch:assets   # 首次：下载 MediaPipe js/wasm 与模型（约 95MB，不进 git）
-npm run serve          # 多线程 + Range 支持，默认 8765
+npm run fetch:assets   # 首次：下载 MediaPipe js/wasm 与模型、RTMDet-nano 人框 + RTMPose ONNX（约 173MB，不进 git）
+npm run fetch:ort      # 首次：下载 onnxruntime-web 运行时（固定 1.31.1，约 15MB，不进 git）；默认 rtmpose-m / PPE ONNX 依赖它
+npm run serve          # 多线程 + Range 支持 + COOP/COEP（跨源隔离，WASM 可多线程），默认 8765
 ```
 
 浏览器打开 **http://127.0.0.1:8765/web/**：
 
 - 点「摄像头」→ 允许摄像头权限，实时出骨架；或点「上传视频/图片」选本地视频或图片；
   或直接打开 `http://127.0.0.1:8765/web/?src=/data/pose-test-vp8.webm` 加载自带样例
+- 姿态模型下拉 `#modelSel` 默认 **`rtmpose-m`**（RTMDet-nano 320×320 人框 → RTMPose-m SimCC COCO-17，页面数据 `kp_format` 仍是 `mediapipe33` 稀疏槽）；`rtmpose-s` 更轻更快，`full` / `heavy` / `lite` 是 MediaPipe 对照档。手部始终是 MediaPipe HandLandmarker
 - 别用 `python -m http.server`：单线程且不支持 Range，加载 wasm 和视频会互相阻塞（视频停在 `readyState=0`）
 
 ## 能识别什么
@@ -53,8 +55,8 @@ npm run serve          # 多线程 + Range 支持，默认 8765
 
 - **在范围内**：固定机位、单人、panel-only 的 `operating` / `drain_sample` / `near_equipment`；姿态与上半身只作上下文。
 - **不在范围内**：多人、8 类手势精度、PPE 准确率、头部角度精度、`oil_sample`、valve/gauge 作主判据、跨机位/换人泛化——引擎仍会算这些信号，但不得写进验收。
-- **当前证据（2026-12-22 复跑）**：`npm run eval`（= `eval-data/incoming` 递归 + `pilot-panel`，583 帧 9 段：1 段 58s 正例演示 + 8 段硬负例）上 `operating 4 TP / 2 FN / 4 FP`（R .667 / P .50）、`near 5/1/2`（R .833 / P .714）；n<20，页面只显示「样本不足」。这是唯一有逐帧标注的数据，**不能当验收数字**。
-- **真实素材回归基线**：`eval-data/real-eval`（5 段人工标注 / 765 帧，含正例与反例），跑法 `npm run eval:real`（`refuel` 档 + `--allow-camera-mismatch`），报告写入 `eval-data/real-eval/report-refuel.md`。
+- **当前证据（2026-12-22 复跑）**：`npm run eval`（= `eval-data/incoming` 递归 + `pilot-panel`，583 帧 9 段：1 段 58s 正例演示 + 8 段硬负例）上 `operating 4 TP / 2 FN / 4 FP`（R .667 / P .50）、`near 5/1/2`（R .833 / P .714）；n<20，页面只显示「样本不足」。这是 `pilot-panel` 口径的标注数据（另有下条 real-eval 回归基线），**不能当验收数字**。
+- **真实素材回归基线**：`eval-data/real-eval`（5 段人工标注 / 765 帧，含正例与反例），跑法 `npm run eval:real`（`refuel` 档 + `--allow-camera-mismatch`），报告写入 `eval-data/real-eval/report-refuel.md`。与上条 pilot 不是同一批素材/口径，不合并计数。
 - **升级条件**：按 `docs/data-collection.md` 补 2 人 × 2 机位、每动作 ≥40 正 / 20 反，带 `camera` / `subject` 字段，用 `deterministic-replay.mjs` 固定 fps 复跑；达不到就不扩大承诺。
 
 ## 目录
@@ -62,7 +64,7 @@ npm run serve          # 多线程 + Range 支持，默认 8765
 ```
 web/            浏览器 Demo（纯静态，无构建链）
   index.html      界面
-  js/             20+ 个模块：kpt / pose / hands / track / geometry / signals / actions / params / draw / app 等
+  js/             27 个模块（约 13.4k 行）：kpt / pose / pose-rtmpose / hands / track / geometry / signals / actions / params / draw / app 等
   profiles/       场景 profile（只写与默认阈值的差异）；experiments/ 为 A/B 实验变体
   test/           纯 Node 单测 + 离线评估器（evaluate.mjs 与 eval/ 子目录）
 docs/           数据契约、信号定义、评估口径、采集与标注、场景文档
@@ -78,8 +80,8 @@ serve.py        本地静态服务器
 ## 验证
 
 ```bash
-npm test                        # 23 个纯 Node 测试文件，合计 1787 项，约 22–25s
-node scripts/check-docs.mjs     # 文档/代码/实测数字一致性（8 项；--skip-tests 时「测试总数」为 SKIP）
+npm test                        # 24 个纯 Node 测试文件，合计 1879 项，约 22–25s
+node scripts/check-docs.mjs     # 文档/代码/实测数字一致性（9 项；--skip-tests 时「测试总数」为 SKIP）
 ```
 
 页面级无头检查（需要 `serve.py` 已启动 + 本地 `web/vendor`、`web/models`）与全部逐条测试清单见 `docs/reference.md`「验证」。
@@ -92,6 +94,13 @@ node scripts/check-docs.mjs     # 文档/代码/实测数字一致性（8 项；
 
 ## 已知限制（重点）
 
+- **默认感知模型是 RTMPose（纯 2D）**：`rtmpose-m` / `rtmpose-s` = RTMDet-nano（320×320，内置 NMS）人框 + RTMPose body7 SimCC COCO-17（192×256）；页面数据契约不变（`kp_format: mediapipe33` 稀疏槽，`kp_head: null`、`kp_world: []`）。因此：**无米制 worldLandmarks → 3D 角度信号自动退回 2D**；缺内外眼角 → 头朝向不可用（`headPose` 返回 `visible:false`；头朝向本来就不参与 11 个动作判定；PPE 头部框仍退回鼻尖兜底）。SimCC 分数分布与 MediaPipe visibility 不同，已按模型档位做分数线性校准（`scoreScale 1.6 / scoreOffset -0.1`，作用于 `clamp01(v*scale+offset)`）、`personGate` 分档（RTMPose 默认 `gateMinScore 0.42 / gateMinAnchorVis 0.25`，MediaPipe 原值 0.55/0.4 不变）与判定阈值分档（`resolveParamsForModel` 合并 `perception.rtmpose.thresholds`；profile 顶层显式写的 `signals/actions` 与 `personGate` 覆盖优先，MediaPipe 默认逐位不变）。实测只在同机位一段 58s 演示片与 5 段 real-eval（跨机位借 `refuel` ROI）上比过（`CHANGELOG.md` §24、§25），**跨机位泛化未验证**；试点/验收数字仍以 `pilot-panel`（MediaPipe `full`）为准。
+- **RTMPose 浏览器耗时（本机 i7-12700H，4 线程 WASM、`serve.py` 带 COOP/COEP）**：实时播放 `rtmpose-m` ≈ **3.4 FPS**、`rtmpose-s` ≈ **6.4 FPS**、MediaPipe `full` ≈ 26 FPS；`?det=1` + `detIntervalMs=250` 下单帧 `timing.pose` EMA 约 260ms（m）/ 155ms（s）。`serve.py` 不再加 COOP/COEP 会退回单线程 WASM，更慢；换别的静态服务器请确认它带这两个头。
+- **RTMPose 动作判定 A/B 实测（阈值重写后，2026-12-23 晚）**：
+  - 5 段 real-eval 跨机位口径（`refuel` 档 + `--allow-camera-mismatch`，5fps 同网格 765 帧）：**页面当场判定**下 `rtmpose-m` 为 `crouch` 2/0/0、`drainSample` **2/0/0**（MediaPipe `full` 1/1/0）、`nearEquipment` 4/1/0、`operating` 4/0/4，`armRaised` / `armsOpen` / `handAtHead` FP **全部清零**（MediaPipe `full` 也是 0）；未通过的 5 段与 MediaPipe 6 个未通过段中的 5 段完全相同（跨机位硬套 ROI 或特写无躯干），没有一项比 MediaPipe 差。`rtmpose-s` 页面判定相同但 `real-xfmr` 多 1 个 `armsOpen` FP（30.1/30.3s 两帧）。
+  - 同机位 `refuel58`（58s / 290 帧，原生 `refuel` 机位，不加 `--allow-camera-mismatch`）：`rtmpose-m` 页面与离线 `replay` 一致为 `operating` **3/3/0**、`nearEquipment` **3/3/0**（7 个反例段全过、0 FP；漏的 3 段正例腕信号 `reach` 均为 null），MediaPipe `full` 为 `3/3/3`、`4/2/3`（漏 3 段正例但各多 3 个 FP）。
+  - **离线 `evaluate.mjs` 与页面口径的差异**：旧单人 `replaySingle` 不做页面的 1s 无人断档重置，`rtmpose-m` 跨机位离线 `replay` 会在 `seg2` 残留状态多算 1 个 `drainSample` FP（报 2/0/1），页面实际无此误报（已实证，详见 `docs/eval.md` 与 `CHANGELOG.md` §25）。
+  - **未验证正例**：`arm_raised` / `arms_open` / `hand_head` / `point` / `oil_sample` 没有人工标注的实拍正例段，本轮只验证了反例不误报与合成骨架单测正例；这些动作在 RTMPose 下的实拍召回未知。
 - **动作准确率只有开发集自评**：583 帧 pilot（代理标注，n=6）+ 5 段 real-eval；不能对外当验收数字。
 - **手势 / 油样取样 / PPE / 头部角度**：只有口径、工具与合成单测，没有实拍准确率。
 - **摄像头实时路径**没有自动化；帧率数字来自无头环境；跨机位、体型泛化没有数据。
@@ -106,7 +115,8 @@ node scripts/check-docs.mjs     # 文档/代码/实测数字一致性（8 项；
 | 组件 | 许可 |
 |---|---|
 | MediaPipe Tasks Vision（`@mediapipe/tasks-vision`，含 PoseLandmarker / HandLandmarker 权重） | Apache-2.0 |
-| onnxruntime-web（PPE ONNX 后端） | MIT |
+| onnxruntime-web（PPE ONNX / RTMPose 后端） | MIT |
+| RTMPose body7（`rtmpose_m/s_body7.onnx`）+ RTMDet-nano 人框（`rtmdet_nano_person.onnx`，OpenMMLab / rtmlib 官方 ONNX） | Apache-2.0（**权重训练集含 AIC / CrowdPose / PoseTrack18 / MPII / COCO 等公开集，闭源商用前需逐个核对数据集条款**，见 `docs/licensing.md`） |
 | Ultralytics YOLOv8n（**仅用于训练冒烟 PPE 模型**，权重与代码） | **AGPL-3.0** |
 | `data/` 下的测试图片与视频 | COCO 数据集样本裁剪，仅本地功能验证，不随产品分发 |
 

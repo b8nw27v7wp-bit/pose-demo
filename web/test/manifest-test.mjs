@@ -61,6 +61,13 @@ console.log('\n[1] validateManifest');
   check('heavy 是合法模型档位', (await validateManifest(heavy, dir)).errors.length === 0,
     (await validateManifest(heavy, dir)).errors.join('; '));
 
+  // RTMPose 默认档（页面默认 rtmpose-m）录制的素材也必须能登记进清单
+  const rt = structuredClone(manifest);
+  rt.clips[0].model = 'rtmpose-m';
+  rt.clips[1].model = 'rtmpose-s';
+  check('rtmpose-m / rtmpose-s 是合法模型档位', (await validateManifest(rt, dir)).errors.length === 0,
+    (await validateManifest(rt, dir)).errors.join('; '));
+
   const missing = structuredClone(manifest);
   missing.clips[0].labels = 'nope.labels.json';
   check('labels 不存在报错', (await validateManifest(missing, dir)).errors.some((e) => /labels/.test(e)));

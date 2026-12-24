@@ -158,10 +158,25 @@ export const DEFAULT_PARAMS = {
       // weakKneeFrom/maxLeanUpright：膝角 110–120° 只是弱证据，还要上半身前倾
       //   （uprightness ≤0.8）；站姿躯干直立（≈0.9），不会仅因微屈膝命中。
       // 膝完全不可用时退回「明显前倾」（uprightness ≤ maxUpright）。
+      // wristHipMax：双腕 (wristY − hipY)/scale 的上限（注意图像 y 向下为正）：
+      //   ≤ 此值才成立。负值（如 −0.1）= 双腕须在画面髋线**以上**至少 0.1 躯干长；
+      //   正值 = 允许双腕低于髋线最多该值倍躯干长；null = 不检查（MediaPipe 默认）。
+      //   用途（RTMPose 纯 2D 档）：放宽 2D 膝角区间后，走路摆臂（双腕垂在髋线下方，比值约 +0.4）
+      //   会凑出「低手+屈膝」在 noArm 上误报，加这道髋线相对高度门可拦。受机位俯仰与髋点位置影响，
+      //   是画面投影量而非 3D 高度，跨机位需重标（实测见 docs/signals.md §三·十）。
       drain: {
         minElev: 100, maxHandsClose: 1.3, minKnee: 60, maxKnee: 120,
         weakKneeFrom: 110, maxLeanUpright: 0.8, maxUpright: 0.2,
+        wristHipMax: null,
       },
+      // 腕-肩距离 / scale 的物理上限：超过说明腕点串到了别人手臂或背景物体上
+      // （实测 RTMPose 串腕 reach 2.3~3.7，真人肩腕距约 1.0~1.7 倍躯干长）。
+      // 超上限时该侧腕判为不可用（armUsable=false），不给举手/张开/伸手/操作凑数。
+      // null = 不检查（MediaPipe 默认保持原行为）。
+      maxReach: null,
+      // 2D 举手的抬臂角上限（度，默认 null = 不按 2D 角度上限过滤，仅看腕高于肩 raisedMargin）：
+      // 无 worldLandmarks 时举手退回纯 2D，侧平举略高过肩（elev≈80°）不该算举手。
+      raisedElevMax2d: null,
       // 3D 抬臂角（相对躯干）：0°=手在躯干延长线上（举起），90°=水平，180°=沿身体下垂
       elevTorso: { raised: 75 },
       // 手臂伸出：腕到肩距离 / scale。自然下垂实测 ≈0.84，前伸约 1.5+
@@ -173,7 +188,13 @@ export const DEFAULT_PARAMS = {
       // wristMaxDrop：腕最多低于肩多少躯干长（2D 物理门）。以前写死 0.4，
       // README 又说阈值都在 params.js；换机位/俯拍需要用 profile 调时改不到，
       // 指向（point）与前后平举会跟着漂（PLAN §22.4 P2）。
-      azimuth: { frontMax: 35, sideMin: 55, minElev: 60, maxElev: 120, minReach: 0.85, wristMaxDrop: 0.4 },
+      // fallback2d：没有 worldLandmarks（纯 2D 模型）时 point_dir 是否退回 2D 抬臂角+腕高+伸直判据。
+      // false（默认，MediaPipe 口径）：无 3D 时 point_dir 恒 false；true：用 2D elev 判水平、
+      // 方位角项在无 3D 方位角时跳过（指向动作本身还要求手部模型判出 pointing/gun）。
+      azimuth: {
+        frontMax: 35, sideMin: 55, minElev: 60, maxElev: 120, minReach: 0.85, wristMaxDrop: 0.4,
+        fallback2d: false,
+      },
       // 持物：手闭合且臂未伸出
       carry: { maxReach: 1.2 },
       // 操作设备（阀门/仪表）：手在设备区域内、肩以下、不是自然下垂。
@@ -419,6 +440,59 @@ export const DEFAULT_PARAMS = {
       target: 'largest',
       targetMinAspect: 0.9,
     },
+    // RTMPose（ONNX，两阶段 Top-down：RTMDet-nano 人框 → RTMPose SimCC 17 点）。
+    // 在 #modelSel 选 rtmpose-m / rtmpose-s（默认 rtmpose-m）时生效；MediaPipe 档位不读这段。
+    // 纯 2D 模型（无 worldLandmarks），与 MediaPipe 档位相比 3D 角度信号退回 2D，阈值需按新档位校准。
+    rtmpose: {
+      detScoreThr: 0.3,      // RTMDet 人框分数门（模型已内置 NMS）
+      maxCandidates: 3,      // 单人道每帧最多对前几个候选人框跑姿态（主目标仍由 pickSingleTarget 按面积挑）
+      // 人检最小间隔（ms）：间隔内复用上一帧平滑后的框，只跑 pose；0=每帧都检。
+      // 250ms 时人检最多 4Hz（实测隔离多线程下 RTMDet 68ms/次，每帧检会把帧率压到 3 FPS）。
+      // 判定用媒体时间（detReplay 下 video.currentTime*1000），保证确定性回放可复现。
+      detIntervalMs: 250,
+      bboxPadding: 1.25,     // 官方 bbox padding，防手腕/抬手超出 crop 被截断
+      bboxSmoothAlpha: 0.5,  // 单人相邻帧匹配人框的 EMA 平滑系数（1=不平滑）
+      // SimCC min(max_x,max_y) → visibility 线性校准：clamp01(v*scale + offset)。
+      // 实测 SimCC 肩/髋中位只有 0.48~0.60（真可见关节），脚踝被挡时 ~0.1~0.2；
+      // 恒等映射会让下游按 MediaPipe visibility 设计的 0.3/0.4 门把 ~24% 真人帧冻结。
+      // (1.6, -0.1) 把肩髋抬进 0.45~0.9、真被挡脚踝（raw <0.25）仍压在 0.3 以下。
+      scoreScale: 1.6,
+      scoreOffset: -0.1,
+      // RTMPose 档位专用 personGate 门限（作用于**校准后**的 score / anchor_vis）。
+      // 仅当 profile 没显式写 perception.personGate.minScore / minAnchorVis 时生效。
+      gateMinScore: 0.42,
+      gateMinAnchorVis: 0.25,
+      // RTMPose 专属判定阈值覆盖（结构与 profile 的 params 相同：signals / actions / perception）。
+      // 优先级：profile 顶层显式写的 signals/actions 键 > 这里的 thresholds > DEFAULT_PARAMS。
+      // 通过 resolveParamsForModel(overrides, model) 在页面与离线 replay 同时生效。
+      thresholds: {
+        signals: {
+          // 校准后的 SimCC 分布：13 点均值中位 ~0.66、肩 min 中位 ~0.67（p10 ~0.52）。
+          minScore: 0.42,
+          minTorsoVis: 0.35,
+          visMin: 0.3,
+          arm: {
+            // 真双臂平展肩腕距约 1.1~1.3 躯干长，1.8 有 >25% 余量；串腕幻觉实测 2.3~3.7。
+            maxReach: 1.8,
+            // 无 3D elevTorso 时举手补一道 2D 抬臂角上限（侧平伸略高过肩 elev≈80° 不算举手）。
+            raisedElevMax2d: 70,
+            // 手在头/脸高度：腕-鼻距 ≤0.4 躯干长（≈0.2m 一个头长半径）、腕最多低于肩 0.15 躯干长
+            // （原 0.55/0.5 把弯腰时落在颈下/胸前的操作手也算成「手在头部」）。
+            head: { maxDist: 0.4, aboveShoulder: 0.15 },
+            azimuth: { fallback2d: true },
+            drain: {
+              // 2D 膝角在透视缩短下比 3D 小得多（seg2 半蹲 POS 2D 膝角中位 ~30° vs 3D ~77°），
+              // 且 seg2 105–115s 反例（手举管到脸侧）人同样蹲着，单用 2D 膝角分不开；
+              // 膝角区间放宽作粗筛，wristHipMax（双腕相对髋线 y 差/scale ≤ −0.1，即不低于髋线附近，
+              // 主要挡走路时垂在髋下的摆臂凑出「低手+屈膝」）+ maxHandsClose 收窄。
+              minKnee: 15, maxKnee: 165, weakKneeFrom: 130,
+              maxLeanUpright: 0.8, maxUpright: 0.2, minElev: 100, maxHandsClose: 1.3,
+              wristHipMax: -0.1,
+            },
+          },
+        },
+      },
+    },
     // 画面里只有手（手伸进画面、设备特写、头肩以下全出画）时，姿态模型检出 0 人，
     // 手部推理原本被整段跳过。打开后无人的帧仍跑整帧 HandLandmarker：结果只用于
     // 显示手型/手势，不归属到任何人、不判定任何身体动作（没有人体就没有信号）。
@@ -554,6 +628,33 @@ export function resolveParams(overrides = {}) {
   return deepMerge(DEFAULT_PARAMS, overrides);
 }
 
+/** 内置 RTMPose 档位（与 pose-rtmpose.js 的 RTMPOSE_PRESETS 键一致）。 */
+export const RTMPOSE_MODEL_IDS = Object.freeze(['rtmpose-m', 'rtmpose-s']);
+
+/** 判断模型档位是否为 RTMPose（SimCC 分数分布 + 纯 2D 无 worldLandmarks）。 */
+export function isRtmposeModel(model) {
+  return typeof model === 'string' && RTMPOSE_MODEL_IDS.includes(model);
+}
+
+/**
+ * 按感知模型档位解析判定参数（MediaPipe 与旧导出无 model 时 = resolveParams，逐位不变）。
+ *
+ * RTMPose 档合并顺序（后者覆盖前者）：
+ *   DEFAULT_PARAMS → perception.rtmpose.thresholds（可被 profile 同名段补充）→ profile 原始 overrides。
+ * 因此 profile 顶层显式写的 `signals.xxx` / `actions.xxx` 永远优先于模型专属默认；
+ * profile 未写的键用 RTMPose 校准值（SimCC 分数分布 + 纯 2D 几何），而不是沿用 MediaPipe 阈值。
+ *
+ * 幂等：对已解析结果再次调用仍返回同样参数（profile 里已含全部显式键，优先级最高）。
+ */
+export function resolveParamsForModel(overrides = {}, model) {
+  if (!isRtmposeModel(model)) return resolveParams(overrides);
+  const raw = isPlain(overrides) ? overrides : {};
+  const rtDefaults = DEFAULT_PARAMS.perception.rtmpose.thresholds || {};
+  const profileRt = raw.perception?.rtmpose?.thresholds;
+  const modelDefaults = isPlain(profileRt) ? deepMerge(rtDefaults, profileRt) : rtDefaults;
+  return deepMerge(DEFAULT_PARAMS, deepMerge(modelDefaults, raw));
+}
+
 /** 设备框时序确认的推理耗时余量（ms）：boxMaxAgeMs 至少要覆盖 intervalMs + 这个值。 */
 export const BOX_MAX_AGE_MARGIN_MS = 300;
 
@@ -612,6 +713,9 @@ function validateDrainParams(drain = null) {
   }
   range('maxUpright', num('maxUpright'), -1, 1);
   range('maxLeanUpright', num('maxLeanUpright'), -1, 1);
+  if (drain.wristHipMax != null) {
+    range('wristHipMax', num('wristHipMax'), -3, 3);
+  }
 }
 
 /**
@@ -975,6 +1079,24 @@ function validateArmStructure(arm = null) {
       + '（单位：躯干长；0.4 ≈ 腕在肩下 0.4 个躯干长）。',
     );
   }
+  if (arm.azimuth.fallback2d != null && typeof arm.azimuth.fallback2d !== 'boolean') {
+    throw new Error(
+      `参数组合非法：signals.arm.azimuth.fallback2d=${JSON.stringify(arm.azimuth.fallback2d)} 必须是布尔值。`,
+    );
+  }
+  const maxReach = arm.maxReach;
+  if (maxReach != null
+    && (typeof maxReach !== 'number' || !Number.isFinite(maxReach) || maxReach <= 0 || maxReach > 5)) {
+    throw new Error(
+      `参数组合非法：signals.arm.maxReach=${JSON.stringify(maxReach)} 必须为 null（关闭）或 (0, 5] 的有限数（单位：躯干长）。`,
+    );
+  }
+  const re2d = arm.raisedElevMax2d;
+  if (re2d != null && (typeof re2d !== 'number' || !Number.isFinite(re2d) || re2d <= 0 || re2d > 180)) {
+    throw new Error(
+      `参数组合非法：signals.arm.raisedElevMax2d=${JSON.stringify(re2d)} 必须为 null（关闭）或 (0, 180] 的有限数（度）。`,
+    );
+  }
 }
 
 /**
@@ -1004,23 +1126,100 @@ function validateArmStructure(arm = null) {
  * boxMinHits=1 时，框过期会退回 ROI，也不会出现「被清零」的静默失效，因此不强制。
  *
  * @param {object} overrides profile 覆盖项（与 resolveParams 同一口径）
+ * @param {string} [model] 感知模型档位；传 rtmpose-m/s 时连同 `perception.rtmpose.thresholds` 一起校验
  * @throws {Error} 组合非法时
  * @returns {object} 合并后的完整参数
  */
-export function validateParams(overrides = {}) {
-  const resolved = resolveParams(overrides);
-  validateDrainParams(resolved.signals?.arm?.drain);
-  validateHeadParams(resolved.signals?.head);
-  validateBodyFacingParams(resolved.signals?.bodyFacing);
-  validateLegsParams(resolved.signals?.legs);
-  validateOcclusionParams(resolved.signals?.occlusion);
-  validateScaleParams(resolved.signals);
-  validateUpperBodyParams(resolved.signals?.upperBody);
+export function validateParams(overrides = {}, model) {
+  const rawRt = overrides?.perception?.rtmpose?.thresholds;
+  if (rawRt !== undefined && !isPlain(rawRt)) {
+    throw new Error('参数组合非法：perception.rtmpose.thresholds 必须是对象（signals/actions 覆盖项）。');
+  }
+  const resolved = resolveParamsForModel(overrides, model);
+  validateResolvedParams(resolved);
+  // profile 里写了的 perception.rtmpose.thresholds 即使当前是 MediaPipe 档也要一并校验：
+  // 用户随时可能切到 rtmpose-m/s，非法值不能等到切档后才静默失效。
+  if (rawRt !== undefined && !isRtmposeModel(model)) {
+    validateResolvedParams(resolveParamsForModel(overrides, 'rtmpose-m'));
+  }
+  return resolved;
+}
+
+/**
+ * 校验一份已按模型合并好的完整参数。抽出来是为了让「MediaPipe 档 + profile 里的
+ * rtmpose 阈值」也能复用同一套规则（见 validateParams）。
+ */
+function validateResolvedParams(resolved) {
+  const signals = resolved.signals || {};
+  for (const k of ['minScore', 'minTorsoVis', 'visMin']) {
+    const v = signals[k];
+    if (typeof v !== 'number' || !Number.isFinite(v) || v < 0 || v > 1) {
+      throw new Error(
+        `参数组合非法：signals.${k}=${JSON.stringify(v)} 必须在 0~1 之间`
+        + '（写错会让画面置信门恒 false 冻结动作，或让低置信点被当成可见）。',
+      );
+    }
+  }
+  const armHead = signals.arm?.head;
+  if (!isPlain(armHead)) {
+    throw new Error(`参数组合非法：signals.arm.head=${JSON.stringify(armHead)} 必须是对象。`);
+  }
+  const hd = armHead.maxDist;
+  if (typeof hd !== 'number' || !Number.isFinite(hd) || !(hd > 0) || hd > 5) {
+    throw new Error(
+      `参数组合非法：signals.arm.head.maxDist=${JSON.stringify(hd)} 必须是 (0, 5] 的有限数（单位：躯干长）。`,
+    );
+  }
+  const ab = armHead.aboveShoulder;
+  if (typeof ab !== 'number' || !Number.isFinite(ab) || ab < -2 || ab > 3) {
+    throw new Error(
+      `参数组合非法：signals.arm.head.aboveShoulder=${JSON.stringify(ab)} 必须在 -2~3 之间（单位：躯干长）。`,
+    );
+  }
+  if (armHead.noseAboveShoulder !== undefined && typeof armHead.noseAboveShoulder !== 'boolean') {
+    throw new Error(
+      `参数组合非法：signals.arm.head.noseAboveShoulder=${JSON.stringify(armHead.noseAboveShoulder)} 必须是布尔值。`,
+    );
+  }
+  validateDrainParams(signals.arm?.drain);
+  validateHeadParams(signals.head);
+  validateBodyFacingParams(signals.bodyFacing);
+  validateLegsParams(signals.legs);
+  validateOcclusionParams(signals.occlusion);
+  validateScaleParams(signals);
+  validateUpperBodyParams(signals.upperBody);
   const handsOnly = resolved.perception?.handsOnly;
   if (!isPlain(handsOnly) || typeof handsOnly.enabled !== 'boolean') {
     throw new Error(
       `参数组合非法：perception.handsOnly=${JSON.stringify(handsOnly)} 必须是 `
       + '{ enabled: boolean }（写 null/字符串会在主循环里静默失效）。',
+    );
+  }
+  const rt = resolved.perception?.rtmpose || {};
+  const rtRanges = {
+    detScoreThr: [0, 1, false], bboxPadding: [1, 2, true], bboxSmoothAlpha: [0, 1, false],
+    scoreScale: [0.1, 10, true], scoreOffset: [-0.5, 0.5, true],
+    gateMinScore: [0, 1, false], gateMinAnchorVis: [0, 1, false],
+  };
+  for (const [k, [lo, hi, includeLo]] of Object.entries(rtRanges)) {
+    const v = rt[k];
+    const ok = typeof v === 'number' && Number.isFinite(v)
+      && (includeLo ? v >= lo : v > lo) && v <= hi;
+    if (!ok) {
+      throw new Error(
+        `参数组合非法：perception.rtmpose.${k}=${JSON.stringify(v)} 必须在 `
+        + `${includeLo ? '[' : '('}${lo}, ${hi}] 范围内。`,
+      );
+    }
+  }
+  if (!Number.isInteger(rt.maxCandidates) || rt.maxCandidates < 1 || rt.maxCandidates > 8) {
+    throw new Error(
+      `参数组合非法：perception.rtmpose.maxCandidates=${JSON.stringify(rt.maxCandidates)} 必须是 1~8 的整数。`,
+    );
+  }
+  if (typeof rt.detIntervalMs !== 'number' || !Number.isFinite(rt.detIntervalMs) || rt.detIntervalMs < 0) {
+    throw new Error(
+      `参数组合非法：perception.rtmpose.detIntervalMs=${JSON.stringify(rt.detIntervalMs)} 必须是 >= 0 的有限数（毫秒）。`,
     );
   }
   const singleGate = resolved.perception?.single || {};
@@ -1033,8 +1232,8 @@ export function validateParams(overrides = {}) {
     }
   }
   validateCrouchParams(resolved.actions?.posture?.crouch);
-  validateArmStructure(resolved.signals?.arm);
-  const op = resolved.signals?.arm?.operating || {};
+  validateArmStructure(signals.arm);
+  const op = signals.arm?.operating || {};
   const labels = Array.isArray(op.equipmentLabels) ? op.equipmentLabels : [];
   const minHits = Number(op.boxMinHits);
   const maxAge = Number(op.boxMaxAgeMs);
@@ -1043,7 +1242,7 @@ export function validateParams(overrides = {}) {
   // 两次检测之间就没有任何设备证据，operating 会被 Hold 清零。
   const consumesBoxLifetime = minHits > 1 || op.equipmentFallbackRoi === false;
   if (!labels.length || !consumesBoxLifetime || !Number.isFinite(maxAge) || !Number.isFinite(interval)) {
-    return resolved;
+    return;
   }
   const minMaxAge = interval + BOX_MAX_AGE_MARGIN_MS;
   if (maxAge < minMaxAge) {
@@ -1054,7 +1253,6 @@ export function validateParams(overrides = {}) {
       + ' boxMinHits 永远累计不到，operating 会丢掉设备证据。',
     );
   }
-  return resolved;
 }
 
 /**
@@ -1095,9 +1293,11 @@ function stableStringify(v) {
  * 参数指纹（FNV-1a 32 位）。
  * 为什么需要：导出里带一份完整 params 又大又难比，事后想确认"两份数据是不是同一套阈值"
  * 只能人工 diff。指纹让"同阈值"变成一次字符串比较（PLAN §13 R0）。
+ * 必须按**生效参数**哈希：传 model 时走 resolveParamsForModel（同一 profile 在
+ * MediaPipe 与 RTMPose 下阈值不同 → 指纹必须不同）；不传 model 保持旧口径逐位不变。
  */
-export function paramsHash(overrides = {}) {
-  const s = stableStringify(resolveParams(overrides));
+export function paramsHash(overrides = {}, model) {
+  const s = stableStringify(resolveParamsForModel(overrides, model));
   let h = 0x811c9dc5;
   for (let i = 0; i < s.length; i++) {
     h ^= s.charCodeAt(i);

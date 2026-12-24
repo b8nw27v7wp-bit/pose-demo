@@ -13,7 +13,7 @@
 | 要做的两样东西 | ① 通用姿态 Demo（任意摄像头 → 骨架 + 动作识别，可直接演示）② 通用动作识别引擎（感知层通用、判定层可配置，换场景只换配置） |
 | 两者关系 | **不是两个项目**。Demo 是引擎的可视化前端与调试台，共用同一套「信号定义 + 动作原语」；先做 Demo，是因为它能最快暴露「这套原语够不够用」 |
 | 「通用」的正确含义 | 通用的是**信号层与规则层**，不是「一个模型通吃所有场景」。新场景接入 = 写 YAML 配置 + 校准阈值，不写代码；但每个场景仍必须采集少量数据校准 |
-| 技术可行性 | 可行。MediaPipe（浏览器）与 RTMPose（Python/ONNX）都是 Apache-2.0，闭源商用无障碍；姿态估计本身是成熟组件，不是研究课题 |
+| 技术可行性 | 可行。MediaPipe 与 RTMPose/RTMDet 资产均标 Apache-2.0（代码可随产品分发；RTMPose/RTMDet 权重训练集条款需逐项核对，见 `docs/licensing.md`，未核完不做闭源商用承诺）；姿态估计本身是成熟组件，不是研究课题 |
 | 真正难点 | ① 把「动作」翻译成可复用的信号（角度/状态/连续时长），而不是每个动作写一坨 if ② 让阈值跨机位、跨人体尺寸可移植（尺度归一化） ③ 关键点抖动导致计数与判定抖动 |
 | 最该防的错误 | 一上来做端到端视频动作分类。那样每加一个动作就要标数据重训，既不可解释也无法配置，「通用」直接不成立 |
 | 里程碑 | P0 契约与 DSL 1 周 → P1 浏览器通用 Demo 1~2 周 → P2 引擎最小闭环 2~3 周 → P3 原语扩展 + 三个场景 profile 3~4 周 → P4 实时多路（可选） |
@@ -111,7 +111,7 @@
 ```
 L0 输入适配    摄像头 / RTSP / 视频文件 / 图片目录 → 统一 frame 流 + 单调时间戳
                  ↓
-L1 感知适配    MediaPipe(浏览器) | RTMPose-ONNX(服务端) | 任意模型
+L1 感知适配    MediaPipe | RTMPose-ONNX（浏览器默认档已接） | 服务端引擎（未实现） | 任意模型
                 → 映射到统一 kp_format → frame.jsonl（见 §2.1）
                  ↓
 L2 信号层      原语计算，全部输出**时间序列**而非单帧布尔：
@@ -160,12 +160,12 @@ L5 输出层      JSONL / 回放叠加 / WebSocket 推送 / 告警回调 / 报�
 
 ```
 pose-demo/
-  web/                      浏览器端（纯静态，无构建链；web/js 26 个模块约 12.2k 行）
+  web/                      浏览器端（纯静态，无构建链；web/js 27 个模块约 13.4k 行）
     index.html
     js/                     —— 通用层 ——
       kpt.js                关键点格式定义（frame-schema 的代码侧）
-      pose.js / hands.js / handroi.js / handformat.js / handshape.js
-                            感知适配：MediaPipe Pose / Hand → 统一 kpt 契约（含腕部 ROI 补检、手势分类）
+      pose.js / pose-rtmpose.js / hands.js / handroi.js / handformat.js / handshape.js
+                            感知适配：MediaPipe Pose / RTMPose ONNX（默认档 rtmpose-m）/ Hand → 统一 kpt 契约（含腕部 ROI 补检、手势分类）
       objects.js / objects-onnx.js / ppe.js
                             物体检测（MediaPipe 后端 / 自训 ONNX）与 PPE 判定
       track.js / multi.js   多人跟踪与「每人一套流水线」
@@ -177,13 +177,13 @@ pose-demo/
       params.js             阈值默认值（profile 只写差分）
       armhint.js / hardcase.js / accuracy.js / draw.js / slot.js
                             提示文案、难例导出、准确率展示、绘制、模型槽位
-      app.js                组装：输入源 → 感知 → 信号 → 动作 → UI / 导出（3448 行，待拆）
+      app.js                组装：输入源 → 感知 → 信号 → 动作 → UI / 导出（3559 行，待拆）
     profiles/               场景 profile（只写与默认值的差异）
       refuel.json / refuel-equipment.json / pilot-panel.json   加油场景（主线样例）
       safety.json / safety-ppe.json                            安全 / PPE 场景
       experiments/          A/B 实验变体：refuel-strict、refuel-equipment-strict、refuel-equipment-oilsample、refuel-polygon
-    test/                   纯 Node 单测（23 个进 npm test）+ 离线评估器 evaluate.mjs + eval/ 子目录 + lib/stats.js
-    vendor/ models/         前端库与模型（不进 git，npm run fetch:assets 拉取）
+    test/                   纯 Node 单测（24 个进 npm test）+ 离线评估器 evaluate.mjs + eval/ 子目录 + lib/stats.js
+    vendor/ models/         前端库与模型（不进 git：npm run fetch:assets 拉模型/MediaPipe，npm run fetch:ort 拉 onnxruntime-web）
   scripts/                  评估 / 回放 / 采集 / 素材脚本；check-docs.mjs 文档一致性检查
   docs/                     契约与手册（见 PLAN.md 索引）
   data/                     样例图 / 视频
@@ -194,7 +194,7 @@ pose-demo/
 
 **现状与蓝图的差距**：原蓝图里的 `engine/`（Python 服务端）、`docs/rules-dsl.md`、`profiles/fitness|fall|workstation` 均**未实现**；动作判定目前是浏览器端 `actions.js` + `params.js` + profile 阈值。动作集合以 `web/js/actions.js` 注册表为准（11 个注册动作 + 5 姿态 + 1 计数 + 8 手势）。
 
-**分层的现状问题（待整理，见 `docs/restructure-plan.md` 第 3 步）**：加油场景专用信号内嵌在 `signals.js` 主流程与 `params.js` 里；`app.js` 仍是 3448 行的单体（输入状态机 / 导出 / 难例 / DOM 全在一起）。
+**分层的现状问题（待整理，见 `docs/restructure-plan.md` 第 3 步）**：加油场景专用信号内嵌在 `signals.js` 主流程与 `params.js` 里；`app.js` 仍是 3559 行的单体（输入状态机 / 导出 / 难例 / DOM 全在一起）。
 ---
 
 ## 4. 技术选型
@@ -203,10 +203,10 @@ pose-demo/
 
 | 用途 | 首选 | 备选 | 说明 |
 |---|---|---|---|
-| 浏览器 Demo | MediaPipe Tasks Vision `PoseLandmarker` | — | 33 关键点 + 世界坐标（米制），WASM/WebGL 本地推理，零安装。npm 包 `@mediapipe/tasks-vision` 最新 **1.2.0**，Apache-2.0（2026-10 实测 registry） |
-| 服务端引擎 | RTMPose（MMPose）→ 导出 ONNX | RTMO（拥挤场景一阶段） / ViTPose（GPU 追精度） | MMPose 是 Apache-2.0；**MMPose 自 2024-07 后无新版本发布**，所以只取权重导出 ONNX 推理，不要绑死在工具箱上 |
-| 多人 | RTMO 或 RTMPose + ByteTrack | MediaPipe（自带多人但偏慢） | P3 之后再考虑 |
-| 手部（可选） | RTMPose-hand / MediaPipe Hand | — | 只在跨过 §1.3 那条「手在操作什么」的线时才需要 |
+| 浏览器 Demo（现状） | **RTMPose**（`rtmpose-m`/`rtmpose-s`，RTMDet-nano 人框 + body7 SimCC COCO-17，onnxruntime-web WASM，默认档 `rtmpose-m`） | MediaPipe Tasks Vision `PoseLandmarker`（`full`/`heavy`/`lite`，保留对照；33 关键点 + 米制世界坐标） | 页面 `#modelSel` 默认 `rtmpose-m`；`@mediapipe/tasks-vision` 固定 1.2.0（Apache-2.0）。efficientdet/手部仍走 MediaPipe。RTMPose 纯 2D：无 `worldLandmarks` → 3D 信号退回 2D，`kp_head=null` → 头朝向不可用（`README.md`「已知限制」） |
+| 服务端引擎（路线，未实现） | RTMPose（MMPose）→ 导出 ONNX | RTMO（拥挤场景一阶段） / ViTPose（GPU 追精度） | MMPose 是 Apache-2.0（权重训练集条款见 `docs/licensing.md`）；**MMPose 自 2024-07 后无新版本发布**，所以只取权重导出 ONNX 推理，不要绑死在工具箱上 |
+| 多人（现状） | 自研 `track.js` + `multi.js` 每 track 一套流水线；RTMPose 逐帧多人框，MediaPipe 档走 IMAGE 模式多框 | RTMO 或 RTMPose + ByteTrack（服务端，路线） | MediaPipe VIDEO 模式只返回 1 人；两种后端都不带可用跨帧跟踪，id 由 `track.js` 维护（`docs/multi-and-objects.md`） |
+| 手部（现状） | MediaPipe HandLandmarker（21 点/手，整帧 + 腕部 ROI 补检） | RTMPose-hand（路线，未接） | 只在跨过 §1.3 那条「手在操作什么」的线时才需要 |
 
 ### 4.2 运行时
 
@@ -216,7 +216,7 @@ pose-demo/
 | 引擎 | Python 3.11 + OpenCV + NumPy；推理 ONNX Runtime |
 | 规则配置 | YAML（PyYAML），DSL 见 §5.2 |
 | 输出 | JSONL（离线）+ WebSocket（实时） |
-| 部署 | 本地/边缘；不需要 GPU 也能跑（RTMPose-m CPU 可到实时） |
+| 部署 | 本地/边缘；服务端目标是不需要 GPU 也能跑（RTMPose-m CPU 是否实时需在目标机实测）；浏览器端 WASM 实测播放 `rtmpose-m` ≈ 3.4 FPS、`rtmpose-s` ≈ 6.4 FPS（MediaPipe `full` ≈ 26 FPS，本机 4 线程 WASM） |
 
 ### 4.3 许可红线
 
@@ -226,10 +226,10 @@ pose-demo/
 | OpenPose | 非商用 | ❌ |
 | Sapiens | CC BY-NC 4.0 | ❌ |
 | **MediaPipe / MoveNet** | Apache-2.0 | ✅ |
-| **MMPose / RTMPose / RTMO / RTMDet / RT-DETR(原版) / MMAction2 / ViTPose** | Apache-2.0 | ✅ |
+| **MMPose / RTMPose / RTMO / RTMDet / RT-DETR(原版) / MMAction2 / ViTPose** | Apache-2.0（代码与权重声明；RTMPose/RTMDet 权重训练集条款需核对） | ⚠ 核对训练集条款后可用（`docs/licensing.md`） |
 | PyTorch / ONNX Runtime / OpenCV / NumPy | BSD/MIT/Apache | ✅ |
 
-结论：Demo 用 MediaPipe、引擎用 RTMPose-ONNX，全链路 Apache-2.0，无 copyleft 风险。
+结论：演示现状是浏览器端默认 RTMPose + MediaPipe 对照档（手部/物体检测仍 MediaPipe），路线上的引擎用 RTMPose-ONNX；代码层均为 Apache-2.0、无 copyleft 风险，但 RTMPose/RTMDet 权重的训练集条款须先逐项核对，未核完不能对外承诺“可商用”（`docs/licensing.md`）。Ultralytics 系仅内部训练冒烟，不进交付。
 
 ### 4.4 兜底路径：什么情况下才需要训练模型
 
@@ -349,6 +349,10 @@ rules_dir: rules/
 | 通用性 | 新增场景改动量（见 §5.3） | 只改 YAML |
 | 稳定性 | 连续运行 | 24h 无崩溃、无内存增长 |
 
+> **2026-12-24 现状对照**：Demo 体验的「≥20 FPS」目前只有 MediaPipe `full` 对照档达到（实测播放 ≈26 FPS）；
+> 默认档 RTMPose `rtmpose-m` ≈3.4 FPS、`rtmpose-s` ≈6.4 FPS（onnxruntime-web 4 线程 WASM，本机 i7-12700H），
+> 实时流畅度尚未达标。其余指标大多未验收（见 `README.md`「已知限制」与 `CHANGELOG.md` §24–§26）。
+
 通用场景的 precision 门槛比工业 SOP 低（85% vs 90%），因为这里没人命责任、误报可手动忽略；而跌倒这类场景要反过来优先保 recall。
 
 ---
@@ -363,7 +367,7 @@ rules_dir: rules/
 | 4 | 侧视/正视原语不同 | 同一动作两套规则，看着「不通用」 | 承认物理事实，写进 profile 的 `camera` 段，别硬用一套阈值 |
 | 5 | 手部动作精度不足 | 涉及「手在操作什么」的动作判不了 | 划出能力边界（§1.3），需要时上手部模型或换物体检测 |
 | 6 | 引入端到端分类器后失去可解释性 | 规则引擎退化成黑盒 | 只作插件（§4.4），主路径不变 |
-| 7 | 许可踩雷 | 交付后被法务卡 | 全链路 Apache-2.0（§4.3）；Ultralytics 系一律不碰 |
+| 7 | 许可踩雷 | 交付后被法务卡 | 代码层 Apache-2.0（§4.3），但 RTMPose/RTMDet 权重训练集条款需逐项核对（`docs/licensing.md`）；Ultralytics 导出物不进闭源交付 |
 | 8 | 浏览器端模型加载慢/首帧卡顿 | 演示现场尴尬 | 模型放本地 `web/models/`，预加载 + loading 态 |
 | 9 | 隐私 | 摄像头数据外泄 | 全部本地推理，不上传；不存人脸；导出只给坐标 |
 | 10 | 单人假设被真实多人场景击穿 | 判定串人 | 接口先留 `track_id`，P3 再接跟踪 |
@@ -386,7 +390,7 @@ rules_dir: rules/
 
 - `@mediapipe/tasks-vision` 最新版本 **1.2.0**，license **Apache-2.0** —— 2026-10-28 直接查 npm registry 得到
 - MediaPipe PoseLandmarker 模型文件 CDN 可访问（HTTP 200，`pose_landmarker_full/float16/latest`）
-- MMPose / RTMPose / RTMO / RTMDet / ViTPose / MMAction2 为 Apache-2.0；MMPose 自 2024-07 后未再发版
+- MMPose / RTMPose / RTMO / RTMDet / ViTPose / MMAction2 为 Apache-2.0（代码与权重发布页声明；RTMPose / RTMDet 权重训练集条款需另核对，见 `docs/licensing.md`）；MMPose 自 2024-07 后未再发版
 - Ultralytics 全系 AGPL-3.0（商用需 Enterprise 授权）；OpenPose 非商用；Sapiens CC BY-NC 4.0
 
 **我推断的（请按实际情况替换）**
@@ -397,7 +401,7 @@ rules_dir: rules/
 
 **未验证的（只有真实数据能回答）**
 
-- 这台机器上 MediaPipe WASM 的实际帧率与首次加载时间
+- 首次加载时间；帧率已补实测：MediaPipe `full` ≈26 FPS、RTMPose `rtmpose-m` ≈3.4 FPS / `rtmpose-s` ≈6.4 FPS（浏览器 WASM，`CHANGELOG.md` §24）
 - 关键点在弱光/逆光下的抖动幅度
 - 跨机位阈值漂移到底多大（决定 calibration 要不要做自动拟合）
 - 跌倒能否只靠角度判准（这类通常 recall 高、precision 低，需实测）

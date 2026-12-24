@@ -8,7 +8,11 @@
 
 ## 一、多人：为什么必须自己写跟踪
 
-MediaPipe PoseLandmarker 的 **VIDEO 模式只返回一个人**（实测 `numPoses=2` 时 `max_persons` 恒为 1）。所以多人只能走 IMAGE 模式逐帧独立推理，代价是丢掉模型内部的帧间跟踪——id 得自己维护。
+为什么必须自己写跟踪：
+
+- **MediaPipe PoseLandmarker** 的 **VIDEO 模式只返回一个人**（实测 `numPoses=2` 时 `max_persons` 恒为 1），所以 MediaPipe 档的多人只能走 IMAGE 模式逐帧独立推理，丢掉模型内部帧间跟踪；
+- **RTMPose 档**（页面默认 `rtmpose-m`）本来就是逐帧两阶段检测：RTMDet-nano 出一帧内的多人框，再逐个框跑 RTMPose，本身没有跨帧跟踪；
+- 两种后端在多人模式下都由 `web/js/track.js` 维护 id（同一帧最多 `min(4, maxPersons)` 人）。
 
 `web/js/track.js`
 
@@ -27,15 +31,15 @@ MediaPipe PoseLandmarker 的 **VIDEO 模式只返回一个人**（实测 `numPos
 - 同一 track 缺席超过 `gapMs`（1000ms）回来时重建状态机：旧滤波状态和旧计数相位都不该续上。
 - 手部按"手部 wrist(0) 到该人左右腕关键点的距离 / 躯干长"归属（`assignHands`），超出 0.8 直接丢弃。用像素距离会系统性偏向离镜头近的人。
 
-### 实测（本机，无头 Chrome，data/pose-test-two.webm 470×540 / 3s）
+### 实测（本机，无头 Chrome，data/pose-test-two.webm 470×540 / 3s；MediaPipe 对照档）
 
 | 项 | 结果 |
 |---|---|
-| VIDEO 模式 numPoses=2 | 恒 1 人（这是必须走 IMAGE 模式的原因） |
+| MediaPipe VIDEO 模式 numPoses=2 | 恒 1 人（这是 MediaPipe 档必须走 IMAGE 模式的原因） |
 | IMAGE 模式 numPoses=3，detConf 0.5 | **1 人**（远处那个人被检出置信度过滤掉） |
 | IMAGE 模式 numPoses=3，detConf 0.3 | **2 人**（CPU 与 GPU 一致），命中率稳定的时间点 0.28s / 1.48s / 2.68s |
 
-所以多人估计器的 `detConf/presenceConf` 默认取 **0.3**，不是单人道的 0.5。这条差异写在 `pose.js` 里，改阈值前先看这里。
+所以 MediaPipe 多人估计器的 `detConf/presenceConf` 默认取 **0.3**，不是单人道的 0.5。这条差异写在 `pose.js` 里，改阈值前先看这里。RTMPose 档不用这组参数：用 `perception.rtmpose.detScoreThr`（默认 0.3）与 `maxCandidates`，没有 VIDEO/IMAGE 模式之分，每帧独立人检（`detIntervalMs` 控人检间隔）；`npm run check:rtmpose` 与 `_inspect/rtmpose-multi-smoke.mjs` 记录了默认档双人出 2 轨的冒烟结果。
 现在这两个值可以在 profile 的 `perception.multi.detConf/presenceConf` 里覆盖，用 `npm run eval:mot17` 对比召回/误检。
 
 **远/小目标**：整帧缩到模型输入后远处的人只剩几十像素。`perception.multi.tiles: 2` 会把画面切成
@@ -60,7 +64,7 @@ MOT17 实测对夜景/远景提升很大、对拥挤近景提升有限且误检�
    - `perception.objects.delegate` 默认 `CPU`（不跟工具栏的 GPU/CPU 走）；
    - `createObjectDetector` 建好后用一张纯黑小图**自检一次**，抛异常就降级，避免得到"能加载、永远不出框"的检测器。ONNX 后端同理，用 zeros 跑一次自检。
 2. **官方模型源在国内不通**（`storage.googleapis.com` 连不上）。`scripts/fetch-assets.py` 改成每个模型多源，按序回退，efficientdet 首选 jsdelivr 镜像。
-3. **onnxruntime-web 必须固定版本、本地放 wasm**。`web/vendor/` 不进 git，用 `node scripts/fetch-ort.mjs` 复制 `ort.wasm.bundle.min.mjs` + `ort-wasm-simd-threaded.wasm`；静态服务器没有 COOP/COEP，ORT 会自动退回单线程。
+3. **onnxruntime-web 必须固定版本、本地放 wasm**。`web/vendor/` 不进 git，用 `node scripts/fetch-ort.mjs` 复制 `ort.wasm.bundle.min.mjs` + `ort-wasm-simd-threaded.wasm`；`serve.py` 已带 COOP/COEP（`crossOriginIsolated=true` → 多线程 wasm，`numThreads=min(4, hardwareConcurrency)`），换不带这两个头的静态服务器会退回单线程。
 
 ---
 
@@ -79,7 +83,7 @@ MOT17 实测对夜景/远景提升很大、对拥挤近景提升有限且误检�
 | 头部 | 优先用 9 个头面部关键点（鼻/眼/耳，`persons[].kp_head`）定框：取可见眼/耳，左右两侧都要有点，按均值剔离群点，`half = max(headBoxScale×躯干长, 0.6×展宽)` 并向上覆盖帽檐 | 脸点不足/单侧 → 鼻尖 + `headBoxScale×躯干长`（旧几何）；鼻尖也不可见 → 人框顶部 22% 高、45% 宽，`visible=false` |
 | 腕部/手套 | 优先手部 21 点 bbox + `gloveHand.pad`（默认 0.15）外扩；左右侧按最近姿态腕点绑定，不信任 handedness | 手未检出/未归属 → 腕点 + `gloveBoxScale×躯干长` 方框；腕不可见 → `unknown` |
 
-头部 `source` 取 `face | nose | bbox`；手套每侧 `source` 取 `hand | wrist | none`，并带 `side_from`
+头部 `source` 取 `face | nose | bbox`；RTMPose 档 `kp_head=null`（COCO-17 缺内外眼角，`headPointsFromRaw` 返回 null），会自动走鼻尖兜底。手套每侧 `source` 取 `hand | wrist | none`，并带 `side_from`
 （`slot | nearest_wrist | handedness | pose`）。这些字段会写进 `verdicts[].ppe`，便于离线审计。
 旧导出没有 `kp_head` 时自动走鼻尖路径，行为与旧版一致。
 
@@ -127,6 +131,8 @@ VIDEO 模式的检测阈值是 0.5，半身、贴边、被设备挡住的人经�
 同一条动作流水线；正常帧仍走 VIDEO 模式（模型内跟踪更稳），所以只在漏检帧多付一次推理。
 IMAGE 估计器是懒加载的，建失败会记住失败、不每帧重试（与多人开关失败同一个坑）。
 
+> **RTMPose 默认档不启用这条补救**：`fallbackPersons()` 对 RTMPose 直接返回空（每帧独立人检，不存在 MediaPipe VIDEO 跟踪锁丢失问题）。下面的实测数字是 MediaPipe `full` 口径。
+
 在 `eval-data/refuel/oil-sample-demo.mp4`（480×272 / 58s，大量半身与特写）上实测：
 **无判定帧 772 → 546（−29%）**；代价是特写段会多出一些「手/设备被当成上半身」的误检
 （2.0~5.6s 段 17 → 26 帧）。它提高的是**检出率**，不是动作正确率——动作数字仍须标注。
@@ -139,7 +145,7 @@ IMAGE 估计器是懒加载的，建失败会记住失败、不每帧重试（�
 npm run test:multi     # 143 项：跟踪 id 稳定/防换 id/超时（先 prune 再匹配）、流水线隔离与上限淘汰、手部归属、逐 track 手势去抖、静态图 hands-only 手势收敛、hands-only 分类与稳定器实例隔离、PPE 语义与时序、face/hand 区域、平铺几何、运动/外观/最优分配
 npm run serve -- 8799
 node web/test/headless-multi.mjs "http://127.0.0.1:8799/web/?src=/data/pose-test-two.webm"
-                       # 19 项：真模型真视频，双人轨迹、物体框、safety 档、零 JS 错误
+                       # 23 项：真模型真视频，双人轨迹、物体框、safety 档、零 JS 错误（脚本固定切回 MediaPipe full 对照档）
 node web/test/headless-ppe-onnx.mjs   # 自训 PPE ONNX：后端/labels/负类语义（见 docs/ppe-training.md）
 npm run eval:mot17     # MOT17 gt 帧级评测：TopK 召回、ID 切换、动作触发率（见 docs/open-datasets.md §四）
 node web/test/mot17-eval.mjs --rate 0.4 --fps 15   # 慢放逐帧：做 A/B 必须用这个（见下，fps 要固定）
@@ -171,7 +177,9 @@ ID 切换会在 56~70 次之间跳（约 ±2 个百分点）。拿这种数字�
 ### 吞吐：15fps 上限和物体检测是主要瓶颈
 
 `web/test/throughput-probe.mjs`（`npm run probe:throughput`）真模型真视频测各阶段耗时
-（`window.__pose.state.timing` 是 EMA 毫秒）。本机 i7-12700H + RTX 3050 无头 Chrome：
+（`window.__pose.state.timing` 是 EMA 毫秒）。本机 i7-12700H + RTX 3050 无头 Chrome。
+下表是 **MediaPipe `full` 基线**（脚本默认固定 `full`；页面默认档已改为 `rtmpose-m`，RTMPose 播放
+约 3.4 / 6.4 FPS，见 `README.md`「已知限制」）：
 
 | 配置（MOT17-05，640×480） | 实测处理 | 每帧 total | pose | hands | objects |
 |---|---:|---:|---:|---:|---:|

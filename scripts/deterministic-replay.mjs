@@ -27,7 +27,9 @@
 //
 // 选项：
 //   --base=<url>       默认 http://127.0.0.1:8765
-//   --model=<档位>     lite | full | heavy，默认 full
+//   --model=<档位>     lite | full | heavy | rtmpose-m | rtmpose-s，默认 full（rtmpose 档走 wasm，--delegate 对它们无效）
+//                     默认仍为 full 以保持历史导出/基线可比；页面默认档已改为 rtmpose-m，
+//                     要复现/对比 RTMPose 请显式传 --model=rtmpose-m|rtmpose-s
 //   --delegate=<后端>  GPU | CPU，默认 CPU（确定性优先；GPU 结果可能随驱动浮动）
 //   --fps=<n>          采样帧率（媒体时间网格），默认 10
 //   --start=<秒>       从素材的某一时刻开始取样（默认 0）；长片只看某一段时用
@@ -103,11 +105,13 @@ const rawSrc = positional[0];
 const rawProfile = positional[1];
 const outName = positional[2];
 if (!rawSrc || !rawProfile || !outName) {
-  console.error('用法：node scripts/deterministic-replay.mjs <src> <profile> <outName> [--base=...] [--model=full] [--delegate=CPU] [--fps=10] [--start=0] [--end=0]');
+  console.error('用法：node scripts/deterministic-replay.mjs <src> <profile> <outName> [--base=...] [--model=full|rtmpose-m|rtmpose-s] [--delegate=CPU] [--fps=10] [--start=0] [--end=0]');
   process.exit(2);
 }
 
 const base = (flags.get('base') || 'http://127.0.0.1:8765').replace(/\/+$/, '');
+// 默认 full 是有意保留的历史基线口径（页面默认档见 index.html：rtmpose-m）；
+// 不显式传 --model 的旧调用/回归仍按 MediaPipe full 复现。
 const model = flags.get('model') || 'full';
 const delegate = flags.get('delegate') || 'CPU';
 const fps = Number(flags.get('fps') || 10);
@@ -169,7 +173,7 @@ for (const [name, u] of [['素材', src], ['profile', profile]]) {
       process.exit(2);
     }
     try {
-      validateParams(profileParams(raw));
+      validateParams(profileParams(raw), model);
     } catch (e) {
       console.error(`profile 参数非法：${profile}\n${e.message}`);
       process.exit(2);

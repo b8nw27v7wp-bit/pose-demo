@@ -6,7 +6,8 @@
 2. **设备检测框**（`signals.arm.operating.equipmentLabels`）——自训 panel/valve/gauge 检测器。
 
 仓库**不附带**训练好的权重（`web/models/` 不进 git），但训练数据构建、训练、导出、
-sidecar、profile 接入与验收的完整流程在本仓库跑通过一遍。下面的数字来自 2026-11-11 的
+sidecar、profile 接入与验收的完整流程在本仓库跑通过一遍（本文实测均为当时默认的 MediaPipe `full`
+基线；页面默认姿态档现为 RTMPose `rtmpose-m`，设备检测器本身是 ONNX、与姿态档无关）。下面的数字来自 2026-11-11 的
 冒烟模型：训练用的是 **同一段 58s refuel 演示片**的分镜框 + RF100 gauge 数据集，
 属于同集验证，**不是泛化准确率**。
 

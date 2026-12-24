@@ -42,8 +42,10 @@ const stamp = new Date().toISOString().slice(0, 10);
 const outDir = path.resolve(outArg || path.join(HERE, '..', '..', 'runs', `refuel-sampling-suite-${stamp}`));
 const shotsRoot = path.join(outDir, 'shots');
 
+// 固定 MediaPipe full 对照档（页面默认已改为 rtmpose-m）；settingsVersion=2 让页面
+// 采纳存进去的 model，否则无版本号设置里的 model 会被忽略、静默跑成 rtmpose-m。
 const SETTINGS = {
-  model: 'full', delegate: 'GPU', fps: '30',
+  model: 'full', delegate: 'GPU', fps: '30', settingsVersion: 2,
   skeleton: true, hands: true, points: true, mirror: false, loop: false,
   multi: false, profile: { id: 'default', url: null },
 };

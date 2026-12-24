@@ -1,7 +1,7 @@
 // mot17-eval.mjs — 用 MOT17 的 gt 评估「多人姿态 + 跟踪」的帧级指标
 // 运行：npm run serve -- 8765   # 另开一个终端
 //       node web/test/mot17-eval.mjs [baseUrl] [--seq MOT17-02-FRCNN,...] [--topk 3] [--iou 0.5]
-//                                      [--rate 0.4] [--fps 15] [--profile URL] [--model full]
+//                                      [--rate 0.4] [--fps 15] [--profile URL] [--model full|rtmpose-m|rtmpose-s]
 //
 // 回答两个问题：画面里的人框能不能对上 gt？同一个人的 track_id 会不会乱跳？
 // **不回答动作准确率**——MOT17 只有人框标注，没有举手/挥手等动作标签。
@@ -33,7 +33,9 @@ const DEFAULT_BASE = 'http://127.0.0.1:8765/web/';
 function parseArgs(argv) {
   const out = {
     base: DEFAULT_BASE, seqs: [], topk: 3, iou: 0.5,
-    profile: '/web/profiles/safety.json', model: null, debug: false,
+    // 默认显式切回 MediaPipe full：docs/open-datasets.md 的多人基线按 full/GPU 跑，
+    // 页面默认档已改为 rtmpose-m；要测 RTMPose 传 --model rtmpose-m|rtmpose-s。
+    profile: '/web/profiles/safety.json', model: 'full', debug: false,
     // 播放倍速：1 = 实时。默认 1；做 A/B 时用 0.4，让视频帧率(10fps)低于推理上限(15fps)，
     // 应用能处理**每一帧**，两次运行评测的帧集合一致——否则 25fps 视频只跑到 ~14fps，
     // 每次丢的帧不同，ID 切换会在 13%~17% 之间乱跳（实测同配置三次 70/59/56）。
@@ -272,19 +274,12 @@ async function runSeq(item) {
   const url = `${opts.base}?profile=${encodeURIComponent(opts.profile)}&src=/eval-data/open/mot17/${encodeURIComponent(item.seq)}.mp4`;
   const { cdp, errors, close } = await openPage(url);
   try {
-    // 1. 等多人模型就绪（懒加载，首次要建 IMAGE 实例）
-    let ready = false;
-    for (let i = 0; i < 120 && !ready; i++) {
-      ready = await cdp.eval('(() => !!(window.__pose && window.__pose.state.multiReady))()');
-      if (!ready) await sleep(500);
-    }
-    if (!ready) return { seq: item.seq, error: '多人模型未就绪', errors };
-
-    // 1b. 按需切换模型档位（lite/full/heavy）并等两个 estimator 重建完成
+    // 1. 按需切换模型档位（默认 full 保持历史 MediaPipe 基线；页面默认档已为 rtmpose-m）
     if (opts.model) {
       const switched = await cdp.eval(`(() => {
         const el = document.getElementById('modelSel');
         if (!el) return null;
+        if (![...el.options].some((o) => o.value === ${JSON.stringify(opts.model)})) return null;
         if (el.value !== ${JSON.stringify(opts.model)}) {
           el.value = ${JSON.stringify(opts.model)};
           el.dispatchEvent(new Event('change'));
@@ -294,13 +289,15 @@ async function runSeq(item) {
       if (switched !== opts.model) {
         return { seq: item.seq, error: `模型切换失败（${switched}）`, errors };
       }
-      let rebuilt = false;
-      for (let i = 0; i < 240 && !rebuilt; i++) {
-        rebuilt = await cdp.eval('(() => { const s = window.__pose.state; return !!(s.estimatorReady && s.multiReady); })()');
-        if (!rebuilt) await sleep(500);
-      }
-      if (!rebuilt) return { seq: item.seq, error: `模型 ${opts.model} 重建超时`, errors };
     }
+
+    // 1b. 等多人模型就绪（懒加载，首次要建 IMAGE 实例）
+    let ready = false;
+    for (let i = 0; i < 240 && !ready; i++) {
+      ready = await cdp.eval('(() => { const s = window.__pose && window.__pose.state; return !!(s && s.estimatorReady && s.multiReady); })()');
+      if (!ready) await sleep(500);
+    }
+    if (!ready) return { seq: item.seq, error: '多人模型未就绪', errors };
 
     // 2. 关掉物体检测：这里只评跟踪，少一条 CPU 推理链能让日志更密
     await cdp.eval(`(() => {

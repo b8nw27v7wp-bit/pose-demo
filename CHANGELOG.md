@@ -1381,4 +1381,177 @@ streak 4 很难连上）——应等在 4s 片段上完成人工标注后用 `--
 
 ---
 
+## 24. 2026-12-23 RTMPose 感知层落地（默认档 rtmpose-m）
+
+**范围**：浏览器端姿态感知从 MediaPipe Pose 换成预训练 ONNX（不重训）：`rtmpose-m` / `rtmpose-s` =
+**RTMDet-nano 人框（320×320，内置 NMS）→ RTMPose body7 SimCC COCO-17（192×256）**，走
+`onnxruntime-web` WASM；手部仍是 MediaPipe HandLandmarker。模型下载/校验进 `scripts/fetch-assets.py`
+（zip 成员提取 + zip/文件双 sha256 + `.onnx.json` sidecar，主源 OpenMMLab、失败回退 HF 镜像），
+`npm run fetch:assets` 幂等复跑通过。**未 commit**；回滚指针 `backup/pre-rtmpose-20261223`（`bc277bd`）。
+
+**改动要点**
+
+- `web/js/pose-rtmpose.js`（新增）：RTMDet 预处理（BGR + mean[103.53,116.28,123.675]/std[57.375,57.12,58.395]）、
+  top-down 裁剪（padding 1.25、192:256 不拉伸）、SimCC 解码（输出已是 0~1 分值，**不套 softmax**）、
+  `resolvePersonGateForModel`（按档位解析人物门）、`shouldReuseDetBoxes`（`detIntervalMs` 人检间隔复用，
+  只按媒体时间 `tsMs` 判定，保证确定性回放可复现）、`smoothBoxes`、`rgbaToDetChw` 等纯函数。
+- `web/js/pose.js` / `app.js`：按 `isRtmposeModel(model)` 路由（`poseSlot` / `multiSlot` 代次保护、自检 K===17）；
+  `detectVideo/detectImage/detectMulti*` 的 RTMPose 分支返回 Promise，`loop()` 加 `loopBusy` 重入保护 +
+  `poseRunGen === runtimeGen` 代次校验 + `superseded` 静默取消；`resetPoseState()` 清人框 EMA。
+  COCO-17 填入 `mediapipe33` 的 17 个槽位、其余 `null`：`kp_head=null`（头朝向不可用；PPE 头部框退鼻尖兜底）、`kp_world=[]` 自动退回 2D。
+- `web/js/params.js`：新增 `perception.rtmpose`（`detScoreThr 0.3 / maxCandidates 3 / detIntervalMs 250 /
+  bboxPadding 1.25 / bboxSmoothAlpha 0.5 / scoreScale 1 / scoreOffset 0 / gateMinScore 0.35 / gateMinAnchorVis 0.2`）
+  与值域校验。MediaPipe 档位的 `personGate` 默认值（0.55 / 0.4）一个数字未改；RTMPose 档位用
+  `perception.rtmpose.gateMin*`，profile 显式写 `perception.personGate.minScore/minAnchorVis` 时以 profile 为准。
+- `web/js/app.js` 设置迁移：`settingsVersion: 2`，老 localStorage 里存的 `full` 不再盖掉新默认 `rtmpose-m`。
+- `serve.py`：加 `Cross-Origin-Opener-Policy: same-origin` + `Cross-Origin-Embedder-Policy: require-corp`
+  （`crossOriginIsolated=true`，onnxruntime-web 才开多线程 WASM；`numThreads=min(4, hardwareConcurrency)`，`proxy=true`；
+  `objects-onnx.js` 与 `pose-rtmpose.js` 共享同一份 ORT 模块实例）。**换不带这两个头的服务器会退回单线程，更慢**。
+- **页面级 bug 修复（本轮实测发现）**：`#modelSel` / `#delegateSel` 的 `change` 回调原来只在
+  `mode !== 'idle'` 时重建估计器。页面带 `?src=` 启动时默认档在后台加载、此刻 `mode` 仍是 `idle`，
+  切下拉会被跳过 → 下拉显示 `full`、实际仍跑 `rtmpose-m/wasm`（`headless-multi.mjs [1]` 超时、`rtm-multi-repro*.mjs` 就是它）。
+  改为 `mode !== 'idle' || estimatorReady || initPromise` 时都 `initEstimator()`。
+- `web/test/rtmpose-test.mjs`（新增，**55 项**）进 `npm test`；新增 `npm run check:rtmpose`（`web/test/headless-rtmpose.mjs`，
+  页面级）：默认档 rtmpose-m / 后端起 / 背身 4s 20 帧人框 ≥16、personGate 后 ≥16、operating ≥8 / 无 JS 异常。
+- `web/test/headless-multi.mjs`：脚本开头显式把模型切回 `full`（保持它原本验 MediaPipe 链路的职责）。
+
+**已实测通过（真实数字）**
+
+| 项 | 结果 | 怎么测的 |
+|---|---|---|
+| 纯 Node 单测 | **24 文件 1842 项全绿**（rtmpose-test 55） | `npm test` |
+| 文档一致性 | 修正 README 计数后 `check-docs` 9/9 | `node scripts/check-docs.mjs` |
+| 资产幂等 | 9 项模型 sha256 全一致（含 rtmpose-s/m、rtmdet-nano） | `npm run fetch:assets` |
+| 背身 4s 20 帧（`b787-vcheck-4s`，refuel 档，`?det=1`） | MediaPipe `full`：人 **5/20**、operating **0**；`rtmpose-m`：人 **20/20**、operating **12**、`timing.pose` EMA **~260ms**（p50 step ~290–320ms）；`rtmpose-s`：人 **20/20**、operating **12**、EMA **~155ms**（avg step ~200ms） | `eval-data/incoming/_inspect/rtmpose-cdp-smoke.mjs`（8791） |
+| 确定性回放 | 同一素材 `--model=rtmpose-m --fps=5` 两次逐帧 sha256 完全相同 `3b65b67a…`、`skipped=0`；100 帧 `real-b787` 复导与 12:14 的 `rt-m/real-b787.jsonl` 逐帧 sha256 相同 `3e3ff41a…` | `scripts/deterministic-replay.mjs` + `node scripts/replay-consistency.mjs`（页面 actions 与离线 replay 逐帧一致） |
+| 实时播放 FPS（9s 自动播放，`fpsCap=30`，4 线程 WASM） | `rtmpose-m` **3.4 FPS**、`rtmpose-s` **6.4 FPS**、MediaPipe `full` 26.4 FPS | `_inspect/rtm-realtime-fps.mjs`（文件播放，不是摄像头） |
+| real-eval A/B（5 段人工标注 765 帧，同一批原视频 + `--fps=5`，`refuel` 档，`paramsHash fnv1a:2bf4e5ac`，报告在 `eval-data/rtmpose-eval/report-*.md`，不进 git） | 三模型 `operating` **4/0/4**、`near_equipment` **4/1/0**、`crouch` **2/0/0** 相同；`drainSample`：full **1/1/0**、rt-m **0/2/0**、rt-s **1/1/0**；`real-xfmr` 上 rt-m/rt-s 多出 3 个杂散 flag（armRaised / armsOpen / handAtHead 各 1 FP），full 为 0。`rt-m` 在 `real-a320` 150 帧全 0 检出（= 手部/设备特写无躯干，不造伪人；near_equipment 正例 190.1–191.5s 漏，与 full 同为该段 FN） | 三个模型分别 `deterministic-replay` 导出 5 段 → `evaluate.mjs --profile web/profiles/refuel.json --allow-camera-mismatch` |
+| 页面级回归 | `headless-multi` **23/0**（修复下拉切模型后）、`headless-pose-switch` **11/0**、`headless-handsonly` **7/0**、`headless-ppe-onnx`（ONNX 物体后端，5 框 person×2/vest/no_helmet/helmet）通过、`headless-rtmpose` **10/0**、`_inspect/rtmpose-multi-smoke.mjs` 默认档双人出 2 轨（2 verdicts）无 JS 错 | 8791 端口（另起动，未动 8765） |
+| 骨架贴点目视 | `rtmpose-check/{b787,a320,xfmr}-sheet.jpg`：背身作业肩肘髋膝贴在工人身上、无设备错位；xfmr 双人蹲姿几何正确 | `_inspect/rtmpose_visual_check.py` |
+
+**未实测 / 推断（别当证据）**
+
+- 摄像头实时路径仍无自动化（帧率数字只来自文件自动播放；摄像头还需要真人场景）。
+- `pilot-panel`（583 帧 + 物体框）没有用 RTMPose 重跑；README / `docs/eval.md` / `web/accuracy.json` 的
+  pilot 数字**仍是 MediaPipe `full`**，本轮不改。RTMPose 阈值（`gateMin*`、`detScoreThr`、`detIntervalMs`）
+  只在一段 4s 素材与 5 段 real-eval 上验证，跨机位 / 换人未校准。
+- `drainSample` 掉到 0/2 与 3 个杂散手臂 flag 的根因（背身/蹲姿下 2D 位置门阈值还是 MediaPipe 分布）未修；
+  要修先补标注再用 `--fit` 标定，不在单段素材上再调。
+- 手部（MediaPipe HandLandmarker）、PPE 的准确率影响未量化；`kp_head=null` 后头朝向不可用
+  （`headPose` 返回 `visible:false`，不是鼻尖近似；只有「不参与 11 个动作判定」的代码事实）。
+- 3D→2D 回退（`kp_world=[]`）由 `signals.js: length>=33` 分支与导出数据观察到，但没有逐动作 A/B（推断）。
+
+---
+
+## 25. 2026-12-23 RTMPose 判定分数与判定阈值重写
+
+**范围与硬边界**：按替换后的 RTMPose SimCC 分数分布与纯 2D 几何，重写下游信号/动作的判定分数与阈值。
+MediaPipe 三档（`full`/`heavy`/`lite`）与旧无 `meta.model` 导出逐位不变；不改 `web/accuracy.json` 与
+README / `docs/eval.md` 的 pilot 数字；全程未 `git commit` / `git push` / `git add -A`。
+
+**回滚方式（文件级快照，别用错分支）**：
+
+- 本轮改动前快照目录：`eval-data/incoming/_inspect/backup-before-rtm-thresholds/`，还原 = 按其中 `MANIFEST.txt`
+  把各文件拷回原相对路径（`cp` 覆盖即可，本轮没有新增需要删除的 `web/` 源文件）。
+- `MANIFEST.txt` 原为 24 项，收口时发现漏列了 3 个本轮开始前未被上一轮改动（即改动前等于 `HEAD` `bc277bd` 原样）的文件：
+  `web/js/signals.js`、`web/test/eval/replay.mjs`、`docs/signals.md`。已把这 3 个文件的 `HEAD` 版本按 CRLF 补存进快照目录，
+  `MANIFEST.txt` 现为 **27 项**（原 24 项清单另存 `_inspect/MANIFEST.before-add-3files.txt`），按清单拷回即可完整还原本轮全部改动。
+- **不要**用 `backup/pre-rtmpose-20261223`（指向 `bc277bd`）`git restore` 来回滚本轮——那会把上一轮的整套 RTMPose 集成一起抹掉。
+
+**改动要点**
+
+- `web/js/params.js`：
+  - SimCC 分数线性校准 `perception.rtmpose.scoreScale = 1.6 / scoreOffset = -0.1`（`clamp01(v*scale+offset)`，不套 softmax）；
+    `personGate` 对 RTMPose 用 `gateMinScore 0.42 / gateMinAnchorVis 0.25`（作用于校准后分数；MediaPipe 仍 0.55/0.4）。
+  - 新增纯函数 `isRtmposeModel(model)`、`resolveParamsForModel(overrides, model)`：MediaPipe/未知模型走 `resolveParams`（逐位相同）；
+    RTMPose 合并顺序为 `DEFAULT_PARAMS` → `perception.rtmpose.thresholds`（profile 同名字段可补充）→ **profile 顶层显式 `signals/actions` 覆盖**；幂等。
+  - `DEFAULT_PARAMS.perception.rtmpose.thresholds`（仅 RTMPose 档生效，括号内为 MediaPipe 全局默认、未改）：
+    `signals.minScore 0.42`（0.45）、`minTorsoVis 0.35`（0.4）；`arm.maxReach 1.8`（`null`）、`raisedElevMax2d 70`（`null`）、
+    `head.maxDist 0.4 / aboveShoulder 0.15`（0.55 / 0.5）、`azimuth.fallback2d true`（`false`）、
+    `drain` 膝角 `minKnee 15 / maxKnee 165 / weakKneeFrom 130`（60 / 120 / 110）与 `wristHipMax -0.1`（`null`）等。
+  - `validateParams(overrides, model)` 支持第二参并按模型合并后校验新字段。
+- `web/js/signals.js`：`armUsableL/R` 加 `reachPlausible`（腕-肩距/scale 超 `maxReach` 判该侧腕不可用）；`raisedL/R` 加
+  `elevOk2d`（`elev < raisedElevMax2d`）；`drainSample` 加 `drainWristHipOk`（双腕 `(wristY − hipY)/scale <= wristHipMax`，
+  图像 y 向下为正，−0.1 表示腕须在画面髋线上方至少 0.1 躯干长，主要拦走路垂臂在 `noArm` 的假放油）；`pointDir` 支持
+  `fallback2d`（动作层 `point` 仍要求手部模型判出 `pointing`/`gun` 且 `extend_L/R`）。诊断字段定名为 `sig.arm.drain_wrist_hip_ok`
+  （不在导出白名单；收口时同步修正了 `signals.js` 里把该门误写成「低于髋」的内联注释，并跑过单测确认页面导出与离线一致口径不受影响）。
+- `web/js/pose-rtmpose.js`：`RTMPOSE_DEFAULTS` 同步 `scoreScale 1.6 / scoreOffset -0.1 / gateMinScore 0.42 / gateMinAnchorVis 0.25`；
+  `isRtmposeModel` 从 `params.js` 单源 re-export。
+- `web/js/app.js`：`refreshPersonGateCfg` 扩为 `refreshModelScopedParams(model)`，同时刷新 `personGateCfg`、按
+  `resolveParamsForModel` **重建 `PersonPipelines`**、同步 `signalsCfg`/`holdsCfg`/`operatingCfg`/`operatingHolds`/
+  `nearEquipmentCfg`/`nearEquipmentHolds`/`operatingRoi`/`handVisMin`/`scaleCfg`（保证 tooltip 阈值与实际一致）；
+  在 `applyParams()`、`initEstimator()` 成功后、`#modelSel change` 三处调用。
+- `web/test/eval/replay.mjs`：`replay()` 入口按 `frames?.meta?.model` 调 `resolveParamsForModel` 后传给 `replaySingle`/`replayMulti`；
+  **未改** `replaySingle` 不做 1s 断档重置的旧逻辑（避免改动 MediaPipe 既有离线指标）。
+- `web/test/rtmpose-test.mjs`：55 → **80 项断言**（校准、优先级/幂等/非法拒绝、各新门开关与端到端、`replay` 分派等）；
+  `docs/signals.md` 新增 §三·十总表与交叉引用。
+
+### 已实测（真实命令与数字）
+
+| 项 | 实测结果 | 命令 / 位置 |
+|---|---|---|
+| MediaPipe 逐位不变 | 新代码重跑 MediaPipe `full` 的 `real-b787`（`--fps=5 --start=340 --end=360`）与改动前导出逐帧比：`persons`、`actions`、`signals` 差异均 **0/100 帧** | 新导出 `eval-data/rtm-thresholds/mp-check/real-b787.jsonl`，对照 `eval-data/rtmpose-eval/mp-full/real-b787.jsonl` |
+| 确定性回放 | `rtmpose-m` 对 `real-b787` 两次真浏览器导出逐帧 sha256 完全相同：`dfdfad924f563f40ac38cbdf01408e20a05296defaea4c788e3631d48b4acf2c`，两次 `skipped=0`，`detMatch: true` | `eval-data/rtm-thresholds/determinism-summary.json`、`batch-report.json` |
+| 纯 Node 全量测试 | `npm test` 退出码 **0**；24 个测试文件、行首 `ok` 行实测 **1867** 项；`rtmpose-test.mjs` 单跑 **80/80**（字段改名后复跑仍 80/80） | 全量日志 `eval-data/rtm-thresholds/npm-test-full.log` |
+| 文档一致性 | `node scripts/check-docs.mjs --skip-tests` 与全量 `node scripts/check-docs.mjs` 均 **9/9 通过**（`web/accuracy.json` 未改） | `scripts/check-docs.mjs` |
+| 页面级无头检查（8791，带 COOP/COEP） | `check:rtmpose` **10/10**（`b787-vcheck-4s` 人框 20/20、personGate 后 20/20、`operating` 12/20，`poseEMA` 257.4ms）；`headless-pose-switch` **11/11**；`headless-handsonly` **7/7**；`headless-multi` **23/0（exit 0）** | 均在本轮收口无并发窗口单独运行；日志 `eval-data/incoming/_inspect/hp-multi-with-src.log` |
+| `headless-multi` 之前 13 败的根因（已实证非代码回归） | 只传 `http://127.0.0.1:8791/web/`（**不带 `?src=`**）时，即使机器空闲、无导出并发，也稳定复现 **10 过 13 败**（`frames=0`、`verdicts=0`、`tracks=0`，但 `multiReady=true`）。原因是页面不带 `src` 停在 `idle` 不自动加载输入源，并非 CPU 抢占，也与 `refreshModelScopedParams` 无关。补上脚本默认素材 `http://127.0.0.1:8791/web/?src=/data/pose-test-two.webm` 后 **23/23 通过**，随后复跑 `check:rtmpose` 10/10、`pose-switch` 11/11 | 失败日志 `_inspect/hp-multi-rerun.log`、通过日志 `_inspect/hp-multi-with-src.log` |
+| 跨机位 5 段 real-eval A/B（765 帧、5fps 同网格，`refuel` 档 + `--allow-camera-mismatch`） | **页面当场 `actions`**：`rtmpose-m` 为 `crouch` 2/0/0、`drainSample` **2/0/0**（MP `full` 1/1/0）、`nearEquipment` 4/1/0、`operating` 4/0/4，`armRaised`/`armsOpen`/`handAtHead` FP **全 0**；页面未通过 5 段与 MP 6 个未通过段中的 5 段完全相同（MP 多出的 `real-xfmr:drainSample` 已通过），`real-xfmr` 页面 9/9。`rtmpose-s` 页面/离线一致：`crouch` 2/0/0、`drainSample` 2/0/0、`nearEquipment` 4/1/0、`operating` 4/0/4，另多 1 个 `armsOpen` FP（`real-xfmr` 30.1s、30.3s 两帧） | `eval-data/rtm-thresholds/rt-m/`、`rt-s/`、MP 对照 `eval-data/rtmpose-eval/mp-full/`；报告 `report-rt-m.md` / `report-rt-s.md` / `report-mp-full.md`；页面口径 JSON `page-vs-replay-metrics.json` |
+| 离线 `evaluate.mjs` 与页面差异的根因（已实证） | `rtmpose-m` 离线 `replay` 报 `drainSample` 2/0/1（多 1 个 FP 在 `seg2` 106.5s 单帧），原因是离线 `replaySingle` 不做 1s 断档重置（`seg2` 帧 149–156 约 1.6s 无人），残留状态凑亮 flag。把同一导出改走 `PersonPipelines` 回放后，`seg2` 与页面 `actions` 不一致帧从 **49 → 0**，`real-b787` 保持 **0**（`real-xfmr` 10 → 8，余 8 处为导出 `hands` 简化与边界差异）。未为消此离线假 FP 去收紧 `drain` 阈值 | `eval-data/incoming/_inspect/verify-pipelines-replay.mjs` |
+| 同机位 `refuel58` A/B（`oil-sample-demo.mp4` 0–58s、290 帧、6 正/7 反，`refuel` 原生相机，不加 `--allow-camera-mismatch`） | `rtmpose-m` 页面与离线 `replay` 完全一致：`operating` **3/3/0**、`nearEquipment` **3/3/0**（7 个反例段全过、0 FP；漏的 3 段正例 `20.389–23.936s`、`37.1–39.263s`、`46.995–48.876s` 评估详情均为 `reach_L/R=null`、`observed: []`）。MP `full`（本轮同网格重导）页面与离线一致：`operating` **3/3/3**、`nearEquipment` **4/2/3** | `evaluate.mjs --dir eval-data/rtm-thresholds/refuel58-{mp-full,rt-m} --profile web/profiles/refuel.json`（exit 2 属有未过段正常返回），报告 `report-refuel58-*.md` |
+
+### 未实测 / 限制（不要当已验证结论）
+
+- **手臂与手部动作实拍正例缺失**：`arm_raised` / `arms_open` / `hand_head` / `point` / `oil_sample` 没有人工标注的实拍正例段。
+  本轮对这些只验证了「反例误报压下去了」（且 `rt-s` 仍在 `real-xfmr` 有 1 个 `armsOpen` 段级 FP）；它们的正例召回只有合成骨架单测保证，实拍灵敏度未知。
+- **跨机位泛化未验证**：real-eval 5 段是跨机位硬套 `refuel` ROI（`operating` 4 FP 两边模型都有，属 ROI 不匹配）；同机位只测了 `refuel58` 一段 58s 演示片。
+  `pilot-panel`（583 帧 + 设备物体框）未用 RTMPose 重跑或标定，pilot 数字仍为 MediaPipe `full`。
+- **2D 阈值的机位敏感性**：`drain.wristHipMax` 是画面内腕相对髋的 y 差（非 3D 高度），`drain` 2D 膝角区间（15–165°）与 `raisedElevMax2d` 都是 2D 投影量，
+  受机位俯仰、侧拍角度影响；换机位需重标。
+- **离线评估器口径限制保留**：`replaySingle` 不做 1s 断档重置的旧行为刻意未改（改了会动 MediaPipe 既有离线指标），因此评估 RTMPose 单人导出时，
+  `drainSample` 等状态保持类动作应以页面当场导出或 `PersonPipelines` 回放为准。
+- 摄像头实时路径、换人/体型泛化未测；RTMPose 下 `kp_head=null`（头朝向不可用；PPE 头部框走鼻尖兜底）、手部归属与 PPE 准确率的影响未量化。
+
+---
+
+## 26. 2026-12-24 RTMPose 更换后 code review 修复
+
+- **图片路径回归（MediaPipe 档）**：`analyzeStill` 单人分支改回 `detectVideo(img, ts, …)`（单人道 MediaPipe 估计器建在 VIDEO 模式，`detectImage` 的 `detect()` 会抛「runningMode 必须是 IMAGE」）；已用无头 Chrome 复现修复前报错并复验通过。
+- **参数校验接线**：`validateParams(overrides, model)` 在 `app.js applyParams`、`evaluate` 读 profile、`deterministic-replay` 预检、`replay-consistency` 都传入当前/profile 声明的 model；profile 写了 `perception.rtmpose.thresholds` 时即使当前是 MediaPipe 档也按 RTMPose 口径校验；补齐 `signals.minScore / minTorsoVis / visMin` 与 `signals.arm.head.{maxDist,aboveShoulder,noseAboveShoulder}` 值域。
+- **指纹与准确率分模型**：`paramsHash(overrides, model)` 按 `resolveParamsForModel` 的生效参数哈希；页面 `activeParamsHash`、导出 `meta.params_hash`、`evaluate` 读 profile 与 LOSO 指纹都带模型；`accuracyStale(report, hash, currentModel)` 同时比对报告 `models`，切到 RTMPose 后不再把 MediaPipe `full` 的 pilot 报告当当前口径。
+- **其他**：`applyParams` 不再在 `refreshModelScopedParams` 之后把 `handVisMin` 覆盖回 MediaPipe 值；`shouldReuseDetBoxes` 要求媒体时间不回退，`RtmposeEstimator.resetState()` 推进缓存代次（在途检测不再回写已重置的框缓存）；RTMPose 档切 `delegateSel` 只重建手部模型，不再清空已录帧/物体检测器；`docs/frame-schema.md` 更新 `meta.model/delegate/params_hash` 口径；删除临时交接文档 `docs/rtmpose-handoff.md` 与无引用的旧模型文件。
+- **验证**：`npm test` 退出 0，24 个测试文件 **1877 项**全绿（`rtmpose-test` 87、`accuracy-test` 40；文档口径统一时复跑为 **1879**，见 §27）；`node scripts/check-docs.mjs` 全量通过。
+
+---
+
+## 27. 2026-12-24 文档口径统一与分支合并
+
+**范围**：以当前工作区代码（默认档 `rtmpose-m`、RTMPose 阈值重写、§26 收口修复）为基准，逐篇核对 README / PLAN / IDEA / docs。
+§24–§26 当时未提交的改动在本轮一并提交。
+
+**文档修正**
+
+- `README.md`：安装步骤补齐 `npm run fetch:ort`（`fetch:assets` 只下模型与 MediaPipe WASM ≈173MB，onnxruntime-web 1.31.1 ≈15MB 由 `fetch:ort` 单独下载）；「唯一有标注的评估/数据」改为两套口径（pilot 与 real-eval 素材/口径不同不合并）；目录模块数改为 27 个（≈13.4k 行）。
+- `PLAN.md`：当前状态注明头部朝向在 RTMPose 默认档不可用（`kp_head=null`）；「唯一有标注的证据」改为「标注证据（两套）」。
+- `IDEA.md`：FPS 改为实测值（MediaPipe `full` ≈26、RTMPose m ≈3.4 / s ≈6.4）；注明头部朝向需 MediaPipe 档。
+- `docs/design.md`：§0/§4.1 浏览器首选改为现状（默认 RTMPose，MediaPipe 对照；手部仍 MediaPipe HandLandmarker）；§4.2/§8/§11 补实测 FPS 与「≥20 FPS 仅 MediaPipe 对照档达到」；许可口径与 `docs/licensing.md` 对齐（RTMPose/RTMDet 权重训练集条款未核完不做商用承诺）。
+- `docs/roadmap.md`：顶部「当前未完成」更新到 2026-12-24（含 RTMPose 现状、覆盖缺口与帧率）。
+- `docs/eval.md`：RTMPose A/B 的旧报告指纹 `fnv1a:d0e92c75` 标注为导出时口径（当前 `refuel`+`rtmpose-m` 页面/导出为 `217a2d70`，`full` 为 `d0e92c75`）；`accuracy.json` 的 `paramsHash` 与页面按模型解析的差别写清（`refuel.json` 未声明 `model`）；`profile.model` 段补 `refuel.json` 例外；确定性回放补 `--model` 默认 `full` 与 `rtmpose-m/s` 用法。
+- `docs/frame-schema.md`：`params_hash` 按入口说明 `model` 来源（页面 activeModel / replay meta.model / evaluate profile.model）；`kp_head` 注明 RTMPose 档为 `null`。
+- `docs/signals.md`：§三·十补 RTMPose 档 `headPose` 不可用与 PPE 鼻尖兜底；多人段落改为两种后端的实际机制（MediaPipe IMAGE 多框 / RTMPose 逐帧多人框）。
+- `docs/multi-and-objects.md`：多人跟踪开场改为两种后端说明（RTMPose 逐帧多人框；MediaPipe VIDEO 仅 1 人）；单人道漏检补救注明 RTMPose 档不启用；PPE 头部框注明 RTMPose 走鼻尖兜底；`headless-multi` 项数 19→23。
+- `docs/open-datasets.md`：注明历史数字为 MediaPipe `full` 基线、`headless-open-data`/`eval:mot17` 默认固定 `full`、RTMPose 用 `--model`。
+- `docs/annotation-kit.md`：「README「素材编码」」改为 `docs/reference.md`「素材编码」。
+- `docs/reference.md`：顶部补 2026-12-23 起的变化说明（默认档、`fetch:ort`、浏览器脚本迁移；本文为历史归档）。
+- `docs/restructure-plan.md`：补本轮记录、分支合并核验状态、验收清单测试数与当前值标注。
+- `scripts/fetch-assets.py`：docstring 资产体积 190MB→173MB，并注明 onnxruntime-web 需 `fetch:ort` 单独下载。
+
+**验证**
+
+- `npm test`：24 个测试文件 **1879 项**全绿（退出 0）。
+- `node scripts/check-docs.mjs`：9 项全 OK（含 `README` 测试总数 1879 核对）。
+- 分支合并：本地 7 个分支（`backup/pre-cleanup-2026-12-07`、`backup/pre-merge-main`、`backup/pre-restructure-20261222`、`backup/pre-rtmpose-20261223`、`claude/rtmpose-model-replacement-audit-1d2fd3`、`fix/real-eval-thresholds-p0`、`wip/main-draft-2026-1127`）逐一 `git merge` 均为 already up-to-date（全部是 main 祖先）；未删除分支，未 push。
+
+---
+
 *文档维护：每完成一个阶段，更新本文件对应阶段的状态与实测数据，不另建文档。§13 的状态列随 R0~R10 推进更新；§16/§17 的 R12/R13 与 R11 状态随两线推进更新；§20 的审查发现修复后并入 §19，不保留临时审核报告；§21 的独立评估器走读结论并入本节，不在 §19 重复；§22 是 2026-12-03 的全景评估基线，后续按 22.6 的路线更新状态。*

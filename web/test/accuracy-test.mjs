@@ -128,6 +128,12 @@ check('accuracyFor 缺失 → null', accuracyFor(rep, 'nope') === null && accura
 check('参数指纹不一致 → 报告过期', accuracyStale(rep, 'fnv1a:other') === true);
 check('参数指纹一致 → 不过期', accuracyStale(rep, 'fnv1a:test') === false);
 check('缺报告/缺指纹 → 不判过期', accuracyStale(null, 'fnv1a:x') === false);
+check('模型不匹配（报告 full/GPU、当前 rtmpose-m）→ 报告过期，即使指纹相同',
+  accuracyStale({ ...rep, paramsHash: 'h', models: ['full/GPU'] }, 'h', 'rtmpose-m') === true);
+check('模型匹配（full/GPU 与当前 full）→ 不过期',
+  accuracyStale({ ...rep, paramsHash: 'h', models: ['full/GPU'] }, 'h', 'full') === false);
+check('旧报告没有 models → 不据模型判过期',
+  accuracyStale({ ...rep, paramsHash: 'h', models: [] }, 'h', 'rtmpose-m') === false);
 
 const okFetch = async () => ({ ok: true, json: async () => rep });
 const loaded = await loadAccuracyReport({ url: 'http://x/accuracy.json', fetchImpl: okFetch });

@@ -19,12 +19,14 @@ import { loadLabels, stripBom } from './frame-io.mjs';
 import {
   ACTION_CATALOG, ARM_ACTIONS, ARM_ID_TO_FLAG, AUX_LABEL_ACTIONS, REP_ACTIONS as REP_REGISTRY,
 } from '../js/actions.js';
+import { RTMPOSE_MODEL_IDS } from '../js/params.js';
 
 export const CAMERAS = ['front', 'side', 'oblique', 'close'];
 export const LIGHTING = ['front', 'back', 'low', 'side', 'mixed', 'unknown'];
 // 与页面模型下拉、docs/data-collection.md 的 model 字段保持一致：
-// 三档都是合法取值，缺一档会让 heavy 录制的素材无法登记进清单。
-export const MODELS = ['full', 'heavy', 'lite'];
+// MediaPipe 对照档 full/heavy/lite + RTMPose 默认档 rtmpose-m/rtmpose-s。
+// 缺一档会让该档录制的素材无法登记进清单（默认已是 rtmpose-m）。
+export const MODELS = ['full', 'heavy', 'lite', ...RTMPOSE_MODEL_IDS];
 // 动作清单从 js/actions.js 的注册表派生。手抄过一次：§12.7 的 5 个手臂动作与 grasp
 // 在这里被漏掉，标注它们会被当成「未知动作」、覆盖度也能在零数据时报达标。
 export const POSTURES = ACTION_CATALOG.map((a) => a.id);

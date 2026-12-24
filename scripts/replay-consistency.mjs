@@ -48,7 +48,7 @@ let paramsSource = 'meta.params';
 if (profilePath) {
   const raw = JSON.parse(stripBom(await readFile(profilePath, 'utf8')));
   params = profileParams(raw);
-  validateParams(params);
+  validateParams(params, typeof raw.model === 'string' && raw.model ? raw.model : null);
   paramsSource = profilePath;
 }
 if (!params) {
