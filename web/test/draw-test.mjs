@@ -5,7 +5,7 @@
 // 看起来就是「判出了蹲姿」（2026-11-26 用户反馈）。信号层用 legs_trusted 判定后，
 // 绘制层必须真的跳过髋以下的连线与关键点——这是纯几何行为，用假 ctx 计数即可验证。
 
-import { drawSkeleton } from '../js/draw.js';
+import { drawSkeleton, drawBoxes, drawTrackLabel } from '../js/draw.js';
 import { POSE_CONNECTIONS } from '../js/kpt.js';
 
 let pass = 0;
@@ -79,6 +79,68 @@ console.log('\n[3] 缺关键点 / 低可见度时照旧跳过，不因 legs 选�
   const ctx2 = fakeCtx();
   drawSkeleton(ctx2, null, 100, 100, { points: true, clear: false, legs: false });
   check('kp 为空时直接返回', ctx2.lines.length === 0 && ctx2.arcs.length === 0);
+}
+
+// 记录文字绘制时的变换矩阵（x' = a*x + c*y + e, y' = b*x + d*y + f），用来验证镜像抵消。
+function fakeTextCtx() {
+  const texts = [];
+  const rects = [];
+  let m = { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 };
+  const stack = [];
+  const apply = (n) => {
+    m = {
+      a: m.a * n.a + m.c * n.b,
+      b: m.b * n.a + m.d * n.b,
+      c: m.a * n.c + m.c * n.d,
+      d: m.b * n.c + m.d * n.d,
+      e: m.a * n.e + m.c * n.f + m.e,
+      f: m.b * n.e + m.d * n.f + m.f,
+    };
+  };
+  return {
+    texts, rects,
+    get matrix() { return { ...m }; },
+    globalAlpha: 1, fillStyle: '', strokeStyle: '', lineWidth: 0, font: '', textBaseline: 'top',
+    save() { stack.push({ ...m }); },
+    restore() { m = stack.pop() || { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 }; },
+    translate(x, y) { apply({ a: 1, b: 0, c: 0, d: 1, e: x, f: y }); },
+    scale(x, y) { apply({ a: x, b: 0, c: 0, d: y, e: 0, f: 0 }); },
+    measureText(text) { return { width: String(text).length * 10 }; },
+    fillText(text, x, y) { texts.push({ text, x, y, m: { ...m } }); },
+    fillRect(x, y, w, h) { rects.push({ x, y, w, h, m: { ...m } }); },
+    strokeRect() {},
+  };
+}
+
+console.log('\n[4] 舞台镜像时 canvas 文字反向抵消（外层 CSS scaleX(-1) 后应正常可读）');
+{
+  const text = '#0 stand·侧对 · 帽✓ 手套?';
+  const tw = text.length * 10;
+  const ctx = fakeTextCtx();
+  drawTrackLabel(ctx, 40, 100, text, { mirror: true });
+  const t = ctx.texts[0];
+  const span = [t.m.a * t.x + t.m.c * t.y + t.m.e, t.m.a * (t.x + tw) + t.m.c * t.y + t.m.e]
+    .sort((p, q) => p - q);
+  check('mirror=true：drawTrackLabel 文字带负水平缩放', t.m.a === -1, `a=${t.m.a}`);
+  check('mirror=true：文字仍落在原标签条内',
+    Math.abs(span[0] - 45) < 1e-6 && Math.abs(span[1] - (45 + tw)) < 1e-6,
+    `span=${span[0]}..${span[1]}`);
+  check('绘制结束后变换恢复为恒等', ctx.matrix.a === 1 && ctx.matrix.e === 0 && ctx.matrix.f === 0);
+
+  const ctx2 = fakeTextCtx();
+  drawTrackLabel(ctx2, 40, 100, 'abc', { mirror: false });
+  const t2 = ctx2.texts[0];
+  check('mirror=false：仍按原坐标正向绘制', t2.m.a === 1 && t2.x === 45 && t2.y === 85);
+}
+{
+  const ctx = fakeTextCtx();
+  drawBoxes(ctx, [{ label: 'helmet', score: 0.9, box: [10, 50, 110, 150] }], { mirror: true });
+  const t = ctx.texts[0];
+  const tw = t.text.length * 10;
+  const span = [t.m.a * t.x + t.m.e, t.m.a * (t.x + tw) + t.m.e].sort((p, q) => p - q);
+  check('drawBoxes mirror=true：标签反向抵消并留在原标签框内',
+    t.m.a === -1 && Math.abs(span[0] - 14) < 1e-6 && Math.abs(span[1] - (14 + tw)) < 1e-6,
+    `span=${span[0]}..${span[1]}`);
 }
 
 console.log(`\n结果：${pass} 通过，${fail} 失败`);

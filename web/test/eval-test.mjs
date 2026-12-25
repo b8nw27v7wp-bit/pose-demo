@@ -3308,5 +3308,113 @@ console.log('\n[35] 口径：正反例重叠 / 0 检出反例 / precision 分母
     md.split('\n').find((l) => l.includes('nPrecision')) || '');
 }
 
+
+// —— code review 回归：sweep 保留模型专属阈值、报告生效指纹、--compare 按模型分档、混档告警 ——
+console.log('\n[CR-eval] RTMPose 评估器模型口径收口');
+{
+  const { resolveParamsForModel } = await import('../js/params.js');
+  const { reportParamsInfo } = await import('./evaluate.mjs');
+  const { spawnSync } = await import('node:child_process');
+
+  const sv = sweepVariants({}, 'signals.minScore', undefined, 'rtmpose-m');
+  const firstRt = resolveParamsForModel(sv.variants[0].params, 'rtmpose-m');
+  check('sweepVariants 在 rtmpose-m 下基准值取 RTMPose minScore=0.42', sv.baseValue === 0.42, `base=${sv.baseValue}`);
+  check('sweepVariants 变体只覆盖目标键，保留 RTMPose maxReach/wristHipMax（不被全量 MP 默认树冲掉）',
+    firstRt.signals.minScore === sv.variants[0].value && firstRt.signals.minScore !== 0.36
+    && firstRt.signals.arm.maxReach === 1.8 && firstRt.signals.arm.drain.wristHipMax === -0.1,
+    `minScore=${firstRt.signals.minScore} maxReach=${firstRt.signals.arm.maxReach} wristHipMax=${firstRt.signals.arm.drain.wristHipMax}`);
+  check('sweepVariants 不传 model 时基准仍是 MediaPipe 0.45（旧口径不变）',
+    sweepVariants({}, 'signals.minScore').baseValue === 0.45);
+
+  const profNullModel = { name: 'refuel-like', model: null, params: {}, hash: paramsHash({}, null) };
+  const infoRt = reportParamsInfo([{ labels: { segments: [] }, meta: { model: 'rtmpose-m' } }], profNullModel);
+  check('reportParamsInfo：refuel 类未声明 model 跑 rtmpose-m 导出时报告指纹取 RTMPose 生效指纹',
+    infoRt.paramsHash === paramsHash({}, 'rtmpose-m') && infoRt.profileHash === paramsHash({}, null)
+    && infoRt.paramsModel === 'rtmpose-m' && infoRt.mixedModels === false);
+  const infoMp = reportParamsInfo([{ labels: { segments: [] }, meta: { model: 'full' } }], profNullModel);
+  check('reportParamsInfo：MediaPipe full 数据指纹与 profile.hash 一致（MP 不变）',
+    infoMp.paramsHash === profNullModel.hash && infoMp.paramsModel === 'full');
+  const infoMix = reportParamsInfo([
+    { labels: { segments: [] }, meta: { model: 'rtmpose-m' } },
+    { labels: { segments: [] }, meta: { model: 'full' } },
+  ], profNullModel);
+  check('reportParamsInfo：混合模型目录标记 mixedModels 并保留 profile.hash',
+    infoMix.mixedModels === true && infoMix.paramsHash === profNullModel.hash);
+
+  // CLI 级验证：同一批 elev≈72° 的导出，A(model=full) 与 B(model=rtmpose-m) 跑出的 armRaised 必须不同
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'eval-model-cr-'));
+  const script = path.join(process.cwd(), 'web/test/evaluate.mjs');
+  try {
+    const k = [
+      [100, 40, 0.9], [60, 100, 0.9], [140, 100, 0.9],
+      [20, 92, 0.9], [160, 130, 0.9], [-8, 78, 0.9], [175, 160, 0.9],
+      [60, 200, 0.9], [140, 200, 0.9], [60, 290, 0.9], [140, 290, 0.9], [60, 380, 0.9], [140, 380, 0.9],
+    ];
+    const writeClip = async (baseName, model, delegate, actionName = 'armRaised') => {
+      const lines = [JSON.stringify({ schema: 'frame.jsonl v0', model, delegate, export_mode: 'single', params: {} })];
+      for (let i = 0; i < 30; i++) {
+        lines.push(JSON.stringify({
+          ts: 1000 + i * 100, video_time: i * 0.1, person_count: 1,
+          persons: [{ track_id: 0, bbox: [-20, 30, 220, 390], kp: k, scale: 100, score: 0.85, kp_format: 'mediapipe33', frame_w: 640, frame_h: 480 }],
+          hands: [], objects: [], verdicts: [],
+        }));
+      }
+      const fp = path.join(dir, `${baseName}.jsonl`);
+      const lp = path.join(dir, `${baseName}.labels.json`);
+      await writeFile(fp, lines.join('\n') + '\n', 'utf8');
+      await writeFile(lp, JSON.stringify({ name: baseName, camera: 'lab', segments: [{ action: actionName, start: 1100, end: 2800 }] }), 'utf8');
+      return { fp, lp };
+    };
+    const rtClip = await writeClip('rtclip', 'rtmpose-m', 'wasm');
+    const mpClip = await writeClip('mpclip', 'full', 'GPU');
+    const pa = path.join(dir, 'pa.json');
+    const pb = path.join(dir, 'pb.json');
+    const pref = path.join(dir, 'pref.json');
+    await writeFile(pa, JSON.stringify({ name: 'A-full', model: 'full', params: {} }), 'utf8');
+    await writeFile(pb, JSON.stringify({ name: 'B-rt', model: 'rtmpose-m', params: {} }), 'utf8');
+    await writeFile(pref, JSON.stringify({ name: 'refuel-like', params: {} }), 'utf8');
+
+    const runCli = (args) => {
+      const r = spawnSync(process.execPath, [script, ...args, '--json', '--quiet'], { encoding: 'utf8' });
+      if (r.status === null) throw new Error(`CLI 未正常退出: ${r.error}`);
+      return JSON.parse(r.stdout);
+    };
+
+    const cmp = runCli(['--input', rtClip.fp, '--labels', rtClip.lp, '--compare', pa, pb]);
+    const armDelta = cmp.deltas.find((d) => d.action === 'armRaised');
+    check('CLI --compare：profile A 声明 full、B 声明 rtmpose-m 时各自按声明模型阈值回放（不再被 meta.model 压成同套）',
+      cmp.mode === 'compare' && armDelta?.recallA === 1 && armDelta?.recallB === 0 && armDelta?.recallDelta === -1,
+      JSON.stringify(armDelta));
+    check('CLI --compare：A/B 报告指纹按各自生效模型计算且不同',
+      cmp.a.paramsHash === paramsHash({}, 'full') && cmp.b.paramsHash === paramsHash({}, 'rtmpose-m')
+      && cmp.a.paramsHash !== cmp.b.paramsHash);
+
+    const singleRt = runCli(['--input', rtClip.fp, '--labels', rtClip.lp, '--profile', pref]);
+    check('CLI 单评估：profile 未声明 model 时报告头 paramsHash 等于 RTMPose 生效指纹（并保留 profileHash）',
+      singleRt.paramsModel === 'rtmpose-m' && singleRt.paramsHash === paramsHash({}, 'rtmpose-m')
+      && singleRt.profileHash === paramsHash({}, null));
+
+    const mixDir = path.join(dir, 'mix');
+    await mkdir(mixDir, { recursive: true });
+    await writeFile(path.join(mixDir, 'rtclip.jsonl'), await readFile(rtClip.fp, 'utf8'), 'utf8');
+    await writeFile(path.join(mixDir, 'rtclip.labels.json'), await readFile(rtClip.lp, 'utf8'), 'utf8');
+    await writeFile(path.join(mixDir, 'mpclip.jsonl'), await readFile(mpClip.fp, 'utf8'), 'utf8');
+    await writeFile(path.join(mixDir, 'mpclip.labels.json'), await readFile(mpClip.lp, 'utf8'), 'utf8');
+    const mixRep = runCli(['--dir', mixDir, '--profile', pa]);
+    check('CLI modelInfo：混档目录（full + rtmpose-m）即使有一段匹配 profile.model=full 也给出 modelWarning（every 口径）',
+      typeof mixRep.modelWarning === 'string' && mixRep.modelWarning.includes('rtmpose-m'),
+      String(mixRep.modelWarning));
+
+    // isFrameName 不得把 <name>.jsonl.rc.json（replay-consistency 旁车报告）当成无 labels 的帧导出
+    await writeFile(path.join(mixDir, 'rtclip.jsonl.rc.json'), JSON.stringify({ file: 'x', mismatches: 0 }), 'utf8');
+    const pw = [];
+    const pairs = await pairsFromDir(mixDir, { recursive: false, warnings: pw });
+    check('pairsFromDir 非递归扫描忽略 *.jsonl.<tag>.json 旁车文件，不误报“跳过评估（无 labels）”',
+      pairs.length === 2 && pw.every((w) => !w.includes('.jsonl.rc.json')), JSON.stringify({ pairs: pairs.length, pw }));
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
 console.log(`\n结果：${pass} 通过，${fail} 失败`);
 process.exit(fail ? 1 : 0);

@@ -9,7 +9,7 @@ import { PERSON_DEFAULTS, visibleBBox, personScale } from './person-scale.js';
 import { tileRects, mergeTiledPoses } from './tiles.js';
 import { EstimatorSlot, isSuperseded } from './slot.js';
 import {
-  isRtmposeModel, createRtmposeEstimator, DEFAULT_RTMPOSE_MODEL,
+  isRtmposeModel, createRtmposeEstimator, DEFAULT_RTMPOSE_MODEL, mediaClockMs,
 } from './pose-rtmpose.js';
 
 // 关键点格式定义在 kpt.js（纯数据，可被 Node 单测导入），这里只做转出
@@ -109,9 +109,10 @@ export function detectVideo(video, tsMs, opts = {}) {
   if (!inst) throw new Error('estimator not ready');
   if (inst.kind === 'rtmpose') {
     const { w, h } = sourceSize(video);
-    // tsMs（媒体时间）透传给 detectRegion 做 detIntervalMs 人检间隔复用
+    // 人检复用时钟统一用媒体 currentTime（实时模式墙钟 ts 只喂信号层 Hold/滤波，不进人检缓存）
     return inst.detectRegion(video, 0, 0, w, h, {
-      frameW: w, frameH: h, numPoses: opts.numPoses || 1, multi: false, cfg: opts.rtmposeCfg, tsMs,
+      frameW: w, frameH: h, numPoses: opts.numPoses || 1, multi: false, cfg: opts.rtmposeCfg,
+      tsMs: mediaClockMs(video, tsMs),
     });
   }
   return inst.detectForVideo(video, tsMs);

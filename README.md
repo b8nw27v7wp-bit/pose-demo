@@ -80,7 +80,7 @@ serve.py        本地静态服务器
 ## 验证
 
 ```bash
-npm test                        # 24 个纯 Node 测试文件，合计 1879 项，约 22–25s
+npm test                        # 24 个纯 Node 测试文件，合计 1933 项，约 22–25s
 node scripts/check-docs.mjs     # 文档/代码/实测数字一致性（9 项；--skip-tests 时「测试总数」为 SKIP）
 ```
 
@@ -99,7 +99,7 @@ node scripts/check-docs.mjs     # 文档/代码/实测数字一致性（9 项；
 - **RTMPose 动作判定 A/B 实测（阈值重写后，2026-12-23 晚）**：
   - 5 段 real-eval 跨机位口径（`refuel` 档 + `--allow-camera-mismatch`，5fps 同网格 765 帧）：**页面当场判定**下 `rtmpose-m` 为 `crouch` 2/0/0、`drainSample` **2/0/0**（MediaPipe `full` 1/1/0）、`nearEquipment` 4/1/0、`operating` 4/0/4，`armRaised` / `armsOpen` / `handAtHead` FP **全部清零**（MediaPipe `full` 也是 0）；未通过的 5 段与 MediaPipe 6 个未通过段中的 5 段完全相同（跨机位硬套 ROI 或特写无躯干），没有一项比 MediaPipe 差。`rtmpose-s` 页面判定相同但 `real-xfmr` 多 1 个 `armsOpen` FP（30.1/30.3s 两帧）。
   - 同机位 `refuel58`（58s / 290 帧，原生 `refuel` 机位，不加 `--allow-camera-mismatch`）：`rtmpose-m` 页面与离线 `replay` 一致为 `operating` **3/3/0**、`nearEquipment` **3/3/0**（7 个反例段全过、0 FP；漏的 3 段正例腕信号 `reach` 均为 null），MediaPipe `full` 为 `3/3/3`、`4/2/3`（漏 3 段正例但各多 3 个 FP）。
-  - **离线 `evaluate.mjs` 与页面口径的差异**：旧单人 `replaySingle` 不做页面的 1s 无人断档重置，`rtmpose-m` 跨机位离线 `replay` 会在 `seg2` 残留状态多算 1 个 `drainSample` FP（报 2/0/1），页面实际无此误报（已实证，详见 `docs/eval.md` 与 `CHANGELOG.md` §25）。
+  - **离线 `evaluate.mjs` 与页面口径已收敛（2026-12-25）**：RTMPose 导出的离线 `replay` 改走与页面相同的 `PersonPipelines`（1s 断档重置）并优先读取 `verdicts[].hands`，原离线多算的 1 个 `drainSample` 假 FP 已消除：5 段 real-eval 离线 `rtmpose-m` 为 `crouch 2/0/0`、`drainSample` **2/0/0**、`nearEquipment` 4/1/0、`operating` 4/0/4（与页面当场判定一致）；MediaPipe 仍走原 `replaySingle` 口径（详见 `CHANGELOG.md` §29）。
   - **未验证正例**：`arm_raised` / `arms_open` / `hand_head` / `point` / `oil_sample` 没有人工标注的实拍正例段，本轮只验证了反例不误报与合成骨架单测正例；这些动作在 RTMPose 下的实拍召回未知。
 - **动作准确率只有开发集自评**：583 帧 pilot（代理标注，n=6）+ 5 段 real-eval；不能对外当验收数字。
 - **手势 / 油样取样 / PPE / 头部角度**：只有口径、工具与合成单测，没有实拍准确率。

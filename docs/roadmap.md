@@ -3,7 +3,7 @@
 > 2026-12-22 自 `PLAN.md` 拆出，保留原 § 编号。以下是 2026-10-29 ~ 12-01 期间写的计划原文，
 > 部分已完成或已过时：**现状看 `README.md`，落地记录看 `CHANGELOG.md`**。
 
-## 当前未完成（2026-12-24 摘要）
+## 当前未完成（2026-12-25 摘要）
 
 - **引擎侧**：Python 服务端引擎、YAML 规则 DSL、服务端模型 adapter 均未实现；当前动作判定是 `web/js/actions.js` 的代码规则 + profile 阈值（`web/profiles/*.json`）。
 - **感知现状**：浏览器默认姿态后端已由 MediaPipe `full` 换为 RTMPose（`rtmpose-m` / `rtmpose-s`，RTMDet-nano 人框 + body7 SimCC COCO-17，onnxruntime-web WASM，纯 2D 无 `worldLandmarks`）；MediaPipe `full`/`heavy`/`lite` 保留对照，手部/物体/PPE 仍是 MediaPipe 或自训 ONNX。RTMPose 只在一段同机位 58s 演示片与 5 段 real-eval 上做过 A/B，跨机位/换人未校准；`pilot-panel` 数字仍以 MediaPipe `full` 为准（`CHANGELOG.md` §24–§27、`docs/eval.md`）。
@@ -11,6 +11,17 @@
 - **评估**：`eval-data/real-eval`（5 段人工标注 / 765 帧）作真实素材回归基线（`npm run eval:real`），样本仍少（n<20），未进 CI；多人 PPE 事件未接主报告。
 - **页面/设备**：摄像头实时路径无自动化；RTMPose 浏览器播放仅约 3.4（m）/ 6.4（s）FPS，远低于 MediaPipe `full` ≈26 FPS；3 人以上 / 交叉遮挡的跟踪稳定性无数据；PPE 冒烟模型与设备检测器精度不足以考核。
 - **文档**：`docs/reference.md` 是旧 README 全文归档（数字与路径为历史值）；对外口径以 `README.md` 为准。
+- **RTMPose review 遗留 O7–O11**：见下节。
+
+### RTMPose review 遗留（2026-12-25 自 `docs/rtmpose-open-issues-handoff.md` 迁入；原交接单已删除）
+
+O1–O6 已闭环（`CHANGELOG.md` §30），C 类注释/少传参清理已做（§31）。以下项仍未动：
+
+- **O7 单人/多人各持一份 ONNX session（内存翻倍）**：`web/js/pose.js` 的 `createEstimator`（`poseSlot`）与 `createMultiEstimator`（`multiSlot`）各自 `createRtmposeEstimator`，各建一份 `rtmdet_nano_person` + `rtmpose_*_body7` session。开 `multiOn` 且就绪后主循环只用 `multiSlot`，`poseSlot` 的 session 仍常驻（切回单人时复用，不重新下载）。可选改法：① 开多人并就绪时 `closeEstimator()` 释放单人 slot（保留 `activeModel/activeDelegate` 供录制导出，不要走会 `resetRuntime` 的路径），关多人时 `ensureEstimator()` 重建；注意 `closeEstimator()` 会推 `poseSlot.epoch` 并 `resetState`，需验证 `estimatorReady` 与在途帧。② 在 `RtmposeEstimator` 内把单人 EMA `prevBoxes` 与多人状态分开，并共享底层 `detSession/poseSession`（改动面大）。动手前先测 WASM 实际内存并与用户确认。
+- **O8 手部归属 / ROI 补检的腕可见度 0.3 写死**：`web/js/multi.js` 的 `nearestHandSide`、腕点收集、`assignHands`（`w[2] >= 0.3`）与 `web/js/handroi.js` 的 `nearestWristSide`/`wristsToRetry` 默认 `visMin = 0.3`。profile 改 `signals.visMin` 时信号层生效、这三处不生效（当前默认两边都是 0.3，未暴露）。最小改法：`assignHands` 增加 `visMin = 0.3` 选项并在调用处传生效 `visMin`；离线 `fallbackHandsByTrack`/`gripHandsForSingle` 用 `resolveParamsForModel` 后的 `params.signals.visMin`。红线：默认 0.3 下既有单测与 MP pilot 指标不变。
+- **O9 运行时只校验 ONNX 输出形状，不校验 sha256 / sidecar**：`docs/licensing.md:66` 已声明；`web/js/pose-rtmpose.js` 自检只查 `dets` 末维 5、SimCC `K === 17`；sha256 只在 `scripts/fetch-assets.py`（`scripts/assets.lock.json`）核对。建议：① `create()` 时 fetch 同目录 `.onnx.json` sidecar（几 KB），核对 `inputW/inputH` 与 `sha256` 字段存在；② 完整 sha256 自检做成手动入口（如 `npm run check:assets`），不进切模型热路径。
+- **O10 跨帧多个 `track_id` 但从未同帧多人的旧导出，离线按单人回放**：`web/test/eval/replay.mjs` 的 `multiTrack` 只看某帧 `ps.length > 1` 或 `meta.export_mode === 'multi'`，没看 `trackIds.size > 1`。页面单人导出恒为 track 0、多人导出必带 `export_mode: 'multi'`，现实触发面窄（外部拼接/历史异常导出）。若要做：先扫 `eval-data/` 现有 `.jsonl` 是否存在此类文件；加 `trackIds.size > 1` 会改变历史 MP 导出的评估口径，需先跑基线。
+- **O11 `accuracyStale` 仍用 `.some()`**：`web/js/accuracy.js` 的 `report.models.some(...)`，混合模型报告可能漏判过期（现报告由 `accuracy-report.mjs` 生成、只含单一模型，影响小）。统一改为 `.every()` 并在 `web/test/accuracy-test.mjs` 加混合 `models` 部分匹配断言。
 
 ---
 

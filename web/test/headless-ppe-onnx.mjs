@@ -7,8 +7,10 @@
 //   profile 是 onnx 后端？模型就绪？labels 顺序对上？检出框里有 helmet/no_helmet？
 //   no_helmet 有没有被 PPE 层误当成 helmet？
 //
-// 素材默认从 eval-data/ppe-yolo/images/val 里挑一张含 no_helmet 标注的图
-// （ppe-smoke/val/annotations 里有同名 VOC xml，可只读解析做对照）。
+// 素材默认从 eval-data/ppe-yolo/images/val 里挑一张含 no_helmet 标注的图；
+// 该目录不存在时回退 eval-data/ppe-smoke/val/images（本机 252 张，label_map.json 与
+// ppe-yolo/labels.txt 9 类同序）。标注读同级 eval-data/ppe-smoke/val/annotations 的同名 VOC xml。
+// 注意：`--img` 也会按同名读 xml（以前直接返回会把 gt 计数静默跳过）。
 
 import { readdir, readFile, stat } from 'node:fs/promises';
 import path from 'node:path';
@@ -16,8 +18,14 @@ import { fileURLToPath } from 'node:url';
 import { openPage, sleep } from './cdp.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
-const IMG_DIR = path.join(ROOT, 'eval-data', 'ppe-yolo', 'images', 'val');
-const ANN_DIR = path.join(ROOT, 'eval-data', 'ppe-smoke', 'val', 'annotations');
+const IMG_DIR_CANDIDATES = [
+  path.join(ROOT, 'eval-data', 'ppe-yolo', 'images', 'val'),
+  path.join(ROOT, 'eval-data', 'ppe-smoke', 'val', 'images'),
+];
+const ANN_DIR_CANDIDATES = [
+  path.join(ROOT, 'eval-data', 'ppe-smoke', 'val', 'annotations'),
+  path.join(ROOT, 'eval-data', 'ppe-yolo', 'images', 'val', 'annotations'),
+];
 const DEFAULT_BASE = 'http://127.0.0.1:8765/web/';
 
 const argv = process.argv.slice(2);
@@ -38,27 +46,60 @@ async function exists(p) {
   try { await stat(p); return true; } catch { return false; }
 }
 
+const relFromRoot = (abs) => path.relative(ROOT, abs).replace(/\\/g, '/');
+
+/** 标注目录：优先图目录同级 annotations（ppe-smoke 布局），否则按候选列表回退。 */
+async function annDirFor(imgDir) {
+  if (imgDir) {
+    const sibling = path.join(path.dirname(imgDir), 'annotations');
+    if (await exists(sibling)) return sibling;
+  }
+  for (const d of ANN_DIR_CANDIDATES) if (await exists(d)) return d;
+  return imgDir ? path.join(path.dirname(imgDir), 'annotations') : path.join(ROOT, 'eval-data', 'ppe-smoke', 'val', 'annotations');
+}
+
+/** 候选图目录里第一份存在且含图片的；都没有返回 null。 */
+async function resolveImgDir() {
+  for (const dir of IMG_DIR_CANDIDATES) {
+    try {
+      const names = await readdir(dir);
+      if (names.some((f) => /\.(jpe?g|png)$/i.test(f))) return dir;
+    } catch { /* 没有该目录 */ }
+  }
+  return null;
+}
+
+/** 同名 VOC xml（不存在返回 ''，gt 计数为空）。 */
+async function readXmlFor(absImg, annDir) {
+  const xmlPath = path.join(annDir, path.basename(absImg).replace(/\.[^.]+$/, '.xml'));
+  if (!(await exists(xmlPath))) return '';
+  return readFile(xmlPath, 'utf8');
+}
+
 /** 挑一张同时含 no_helmet 与 helmet 的验证图：能同时验证正/负类标签。 */
-async function pickImage() {
-  if (imgRel) return { name: path.basename(imgRel), rel: imgRel.replace(/^\/+/, '') };
+async function pickImage({ imgRel: relArg, imgDir, annDir }) {
+  if (relArg) {
+    // 相对路径先按 cwd 找，再按仓库根找（脚本可能在别的目录下被调用）
+    const cands = path.isAbsolute(relArg) ? [relArg] : [path.resolve(process.cwd(), relArg), path.resolve(ROOT, relArg)];
+    let abs = cands[0];
+    for (const c of cands) if (await exists(c)) { abs = c; break; }
+    return { name: path.basename(abs), rel: relFromRoot(abs), xml: await readXmlFor(abs, annDir) };
+  }
   let names = [];
-  try { names = await readdir(IMG_DIR); } catch { /* 数据没下 */ }
+  try { names = await readdir(imgDir); } catch { /* 数据没下 */ }
   names = names.filter((f) => /\.(jpe?g|png)$/i.test(f));
   for (const n of names) {
-    const xml = path.join(ANN_DIR, n.replace(/\.[^.]+$/, '.xml'));
-    if (!(await exists(xml))) continue;
-    const text = await readFile(xml, 'utf8');
-    if (text.includes('<name>no_helmet</name>') && text.includes('<name>helmet</name>')) {
-      return { name: n, rel: `eval-data/ppe-yolo/images/val/${n}`, xml: text };
+    const xml = await readXmlFor(path.join(imgDir, n), annDir);
+    if (xml.includes('<name>no_helmet</name>') && xml.includes('<name>helmet</name>')) {
+      return { name: n, rel: relFromRoot(path.join(imgDir, n)), xml };
     }
   }
   const first = names[0];
   if (!first) return null;
-  const xml = path.join(ANN_DIR, first.replace(/\.[^.]+$/, '.xml'));
   return {
     name: first,
-    rel: `eval-data/ppe-yolo/images/val/${first}`,
-    xml: (await exists(xml)) ? await readFile(xml, 'utf8') : '',
+    rel: relFromRoot(path.join(imgDir, first)),
+    xml: await readXmlFor(path.join(imgDir, first), annDir),
   };
 }
 
@@ -76,6 +117,7 @@ const stateExpr = `(() => {
     frames: s.frames, objectOn: s.objectOn, objectReady: s.objectReady,
     profileLoaded: s.profileLoaded, objectError: s.objectError,
     objectInfo: s.objectInfo || null,
+    exportModel: window.__pose.exportMeta.model || null,
     objects: s.objects, objectTags: s.objectTags || {},
     ppe: v.map((x) => ({
       id: x.track_id,
@@ -86,21 +128,43 @@ const stateExpr = `(() => {
 })()`;
 
 async function main() {
-  const pick = await pickImage();
+  const imgDir = await resolveImgDir();
+  const annDir = await annDirFor(imgDir);
+  const pick = await pickImage({ imgRel, imgDir, annDir });
   if (!pick) {
-    console.log(`没有找到 PPE 验证图（${IMG_DIR}）。先跑：py -I scripts/prepare-ppe-dataset.py`);
+    console.log(`没有找到 PPE 验证图（试过：${IMG_DIR_CANDIDATES.map(relFromRoot).join('、')}）。先跑：py -I scripts/prepare-ppe-dataset.py`);
     return 1;
   }
+  console.log(`验证图目录：${imgDir ? relFromRoot(imgDir) : '（--img 指定）'} · 标注目录：${relFromRoot(annDir)}`);
   const gt = gtCounts(pick.xml || '');
   const url = `${base}?profile=${encodeURIComponent(profile)}&src=/${encodeURIComponent(pick.rel).replace(/%2F/g, '/')}`;
-  console.log(`图片：${pick.name}`);
+  // safety-ppe.json 声明 model=full（PPE 头框走 kp_head 校准）；若 profile 声明了 model，先把该档位写进
+  // settingsVersion=2 的 localStorage 再跳转，避免页面用默认 rtmpose-m 套 full 的 PPE 阈值（kp_head=null 退鼻尖）。
+  let targetModel = null;
+  try {
+    const pr = await fetch(profile, { cache: 'no-cache' });
+    if (pr.ok) {
+      const pj = await pr.json();
+      if (typeof pj.model === 'string' && pj.model) targetModel = pj.model;
+    }
+  } catch { /* 读不到则由页面 profile 加载兜底 */ }
+  console.log(`图片：${pick.name}${targetModel ? ` · 模型 ${targetModel}` : ''}`);
   if (Object.keys(gt).length) {
     console.log(`gt：${Object.entries(gt).map(([k, n]) => `${k}×${n}`).join(' · ')}`);
   }
   console.log(`profile：${profile}\n`);
 
-  const { cdp, errors, close } = await openPage(url);
+  const { cdp, errors, close } = await openPage(targetModel ? base : url);
   try {
+    if (targetModel) {
+      await cdp.eval(`(() => {
+        const key = 'pose-demo.settings.v1';
+        const cur = JSON.parse(localStorage.getItem(key) || '{}');
+        localStorage.setItem(key, JSON.stringify({ ...cur, model: ${JSON.stringify(targetModel)}, settingsVersion: 2 }));
+        return true;
+      })()`);
+      await cdp.send('Page.navigate', { url });
+    }
     let s = null;
     let ready = false;
     for (let i = 0; i < 240; i++) {
@@ -132,6 +196,11 @@ async function main() {
       console.log(`FAIL 后端应为 onnx，实际 ${info.backend}（profile 没生效？）`);
       return 1;
     }
+    if (targetModel && s.exportModel !== targetModel) {
+      console.log(`FAIL 页面模型应为 profile 声明的 ${targetModel}，实际 ${s.exportModel ?? '?'}（档位预置没生效？）`);
+      return 1;
+    }
+    if (targetModel) console.log(`页面模型：${s.exportModel}（profile 声明 ${targetModel}）`);
     if (s.objectError) console.log(`运行时错误：${s.objectError}`);
     const tags = s.objectTags || {};
     console.log(`检出 ${s.objects} 框：${Object.entries(tags).map(([k, n]) => `${k}×${n}`).join(' · ') || '无'}`);

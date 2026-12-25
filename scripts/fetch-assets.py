@@ -33,6 +33,12 @@ ASSETS_LOCK = os.path.join(os.path.dirname(__file__), "assets.lock.json")
 # npm 包里需要挑出来的文件（其余是 .cjs/.map/type 声明，用不到）
 VENDOR_FILES = ["package/vision_bundle.mjs"]
 VENDOR_WASM_PREFIX = "package/wasm/"
+# tasks-vision 1.2.0 完整 wasm 目录应有的文件；上次中断留下半个目录不能算“已装好”
+REQUIRED_WASM_FILES = (
+    "vision_wasm_internal.js", "vision_wasm_internal.wasm",
+    "vision_wasm_module_internal.js", "vision_wasm_module_internal.wasm",
+    "vision_wasm_nosimd_internal.js", "vision_wasm_nosimd_internal.wasm",
+)
 
 
 def log(msg):
@@ -89,7 +95,14 @@ def fetch_vendor(dest, force):
     vendor = os.path.join(dest, "vendor")
     bundle = os.path.join(vendor, "vision_bundle.mjs")
     wasm_dir = os.path.join(vendor, "wasm")
-    if not force and os.path.isfile(bundle) and os.path.isdir(wasm_dir):
+    vendor_ok = (
+        os.path.isfile(bundle) and os.path.getsize(bundle) > 0
+        and all(
+            os.path.isfile(os.path.join(wasm_dir, f)) and os.path.getsize(os.path.join(wasm_dir, f)) > 0
+            for f in REQUIRED_WASM_FILES
+        )
+    )
+    if not force and vendor_ok:
         log(f"[skip] {vendor} 已存在")
         return
 
@@ -176,7 +189,10 @@ def fetch_models(dest, force):
                 out, expected,
                 "  本地文件损坏或来源已变；确认后加 --force 重新下载。",
             )
-            write_sidecar(out, asset, open(out, "rb").read())
+            # 只有声明了 sidecar 的资产才需要读文件算 sha256 写 sidecar；.task 等无 sidecar 的不整文件进内存
+            if isinstance(asset.get("sidecar"), dict):
+                with open(out, "rb") as f:
+                    write_sidecar(out, asset, f.read())
             log(f"[skip] models/{name} sha256 一致")
             continue
 

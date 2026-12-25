@@ -70,7 +70,7 @@
 - eval-data labels 去重（24→14 份唯一 14 份）；`manifest.json` 缺失导致 `manifest-check` 空转。
 - 本地分支 `backup/pre-cleanup-2026-12-07`、`backup/pre-merge-main`、`backup/pre-restructure-20261222`、`backup/pre-rtmpose-20261223`、`claude/rtmpose-model-replacement-audit-1d2fd3`、`fix/real-eval-thresholds-p0`、`wip/main-draft-2026-1127` 均已核验为 main 祖先（2026-12-24 逐分支 `git merge` 结果均为 already up-to-date），并已按用户确认全部删除（`git branch -d`，仅剩 `main`）；main 领先 origin（在 `6346a47`）若干提交，尚未 push。
 - `.venv-ppe`（1.2G）与根目录 `.pt`（32M）是否删除（仅重训/转换时需要，可重建）。
-- `runs/` 600M 一次性目录（b787 视频约 120M、headpose-probe 三份 60M、pose-test-measure-fix 三连份等）与 `eval-data/` 3.3G（airport-refuel 2.7G 素材库，real-eval 引用，建议留）。
+- `eval-data/` 3.3G（`airport-refuel` 2.6G 素材库/切片，real-eval 引用，建议留；一次性旧产物已于 2026-12-24 清理，见下）。
 
 ## 2026-12-24 文档口径统一 + 分支合并（本轮）
 
@@ -80,3 +80,27 @@
   - 已知限制/证据口径：pilot 与 real-eval 是两套素材/口径不合并；RTMPose 只有同机位 58s 演示片与 5 段 real-eval A/B，pilot 数字仍以 MediaPipe `full` 为准；头部朝向在 RTMPose 档不可用（`kp_head=null`）；RTMPose `params_hash` 按模型解析、评估报告头按 `profile.model` 解析的区别写进 `docs/frame-schema.md`/`docs/eval.md`。
   - 设计/路线/归档文档标注现状与历史值（`docs/design.md` §4、§8、§11；`docs/roadmap.md` 顶部；`docs/reference.md` 顶部；`IDEA.md` FPS；`docs/multi-and-objects.md` 多人后端与单人道补救；`docs/open-datasets.md` 基线档位；`docs/annotation-kit.md` 素材编码引用）。
 - 分支：本地 7 个分支均为 main 祖先；逐一 `git merge` 均为 already up-to-date，经用户确认后已全部用 `git branch -d` 删除（现仅剩 `main`）。
+
+## 2026-12-24 旧测试与临时产物清理（pose-demo + E 盘）
+
+按「文档/代码是否引用」分类，保留证据与评估基线，删除未被引用的一次性产物（用户确认选「清理一次性产物」档）。
+
+### 已删除（约 350MB）
+
+- `runs/`（600M → 342M）：删 21 个一次性目录（`airport-smoke`、`b787-jar-demo-2026-11-26`、`b787-jar-full-2026-11-27`、`codec-demo-zhicha`、`detect`、`fix-verify-c919/zhicha`、`headpose-2026-11-19`、`headpose-probe-2026-11-19/b/c`、`light-tube-fp/gated/gated2`、`pose-test-*` 5 份、`refuel-sampling-suite-2026-11-19-headpose`、`smoke-startend`）与 7 个顶层文件（`analyze-*.mjs`、`diag-freeze.mjs`、`freeze-counts.txt`、`probe-no-fallback.json`、`b787-panel-348-363.mp4`）。
+  - 保留文档引用证据：`b787-jar-demo-2026-11-26-r2`、`inspect`、`oil-sample-2026-11-11`（`build_ds.py` 训练来源）、`refuel-sampling-suite-2026-11-18`、`-gated`、`b787_jar-04m47s-06m01s.mp4`。
+- `eval-data/refuel/`（59M → 7.4M）：删 `annot*/`、`dl/`、`frames/`、`profiles/` 及未引用根文件（日志、raw/frame-summary、旧报告、探测脚本）。保留 `oil-sample-demo.mp4`、`refuel-operating.jsonl`、`refuel-operating.labels.json`、`grabframes.mjs`、`make_sheets.py`、`eval/`。
+- `eval-data/incoming/`（196M → 178M）：删未引用的 11 月旧导出/日志/扫描报告（`eq-failclosed-smoke`、`eval-*-2026-11-16.md`、`light-tube-fp/gated/gated2`、`mot17-*` 根副本、`oilsample-*`、`refuel-objects/p0-a`、`probe*.mjs` 等）、`sweep/`、`_inspect/` 中 18 个 11 月旧子目录（`a320_box`、`b787_jar`、`c919-av1`、`gc-av1`、`transformer_sample` 等，约 13M）。
+  - 保留：583 帧 pilot 配对（`eq-check-2026-11-16.*` + `neg-eq/`）、`real-eval` 来源导出（`real-*.jsonl`）、RTMPose 12-22/23 审计产物（`b787-vcheck*`、`rtmpose-*`）、`_inspect/` 被引用项（`lbl-*`、`backup-before-rtm-thresholds/`、`rtmpose-check/`、12-22/23 `b787-vcheck*` 目录与全部脚本/日志）以及 `drafts/`。
+- E 盘：删 `E:\tmp` 中 11 个 pose 残留（约 16M：`pose-ui.png`、`e2e.jsonl`、`base.json`、`eff0.tflite`、`helmet-crops.png`、`p.html`、`m.bin`、`r.bin`、`v.webm`、`mmpose-tree.json`、`readme.tmp`）；删仓库内 `.claude/worktrees/rtmpose-model-replacement-audit-1d2fd3`（空目录）与根 `__pycache__/`。
+  - 保留：`E:\airport-refueling-assets`（1.3G 素材包，`eval-data/airport-refuel/INDEX.md` 引用）、`E:\airport-refuel-compliance`、`E:\tmp` 中其他项目文件。
+
+### 未动（需另行确认）
+
+- `.venv-ppe`（1.2G）、根目录 `yolov8n.pt`（6.3M）/`yolov8s-worldv2.pt`（25M）、`eval-data/airport-refuel/slice/`（2.3G，切片/抽帧派生物）：可再生，但重训/切片前需重建。
+
+### 验证
+
+- `npm test` 全绿（1879 项，exit 0）；`node scripts/check-docs.mjs` 9/9 OK。
+- `npm run eval`：9 段 / 583 帧，`operating` 4/2/4、`nearEquipment` 5/1/2（与清理前一致；exit 2 为有失败段的正常返回）。
+- `npm run eval:real`：5 段 / 765 帧，`operating` 4/0/4、`nearEquipment` 3/2/0、`crouch` 2/0/0、`drainSample` 1/1/0（与 12-22 基线一致；exit 2 正常）。

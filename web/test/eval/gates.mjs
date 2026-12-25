@@ -1,6 +1,6 @@
 // gates.mjs — 门槛、相对基线、灵敏度扫描与 A/B 对比。
 // 从 evaluate.mjs 拆出（PLAN §19.9）；行为不变。
-import { resolveParams } from '../../js/params.js';
+import { resolveParams, resolveParamsForModel, mergeParams } from '../../js/params.js';
 import { GESTURE } from './metrics.mjs';
 
 // —— 门槛 ---------------------------------------------------------------
@@ -262,24 +262,19 @@ function getPath(obj, key) {
   return key.split('.').reduce((o, k) => (o && typeof o === 'object' ? o[k] : undefined), obj);
 }
 
-function setPath(obj, key, value) {
-  const parts = key.split('.');
-  let o = obj;
-  for (let i = 0; i < parts.length - 1; i++) {
-    if (!o[parts[i]] || typeof o[parts[i]] !== 'object') throw new Error(`--sweep 的路径不存在：${key}`);
-    o = o[parts[i]];
-  }
-  o[parts[parts.length - 1]] = value;
-}
-
 /**
  * 生成阈值扰动参数集：±10% / ±20%。整数参数取整**并去重**
  * ——streak=3 的 ±10% 都会四舍五入回 3，不能拿同一个值跑两遍冒充敏感性。
+ *
+ * 返回的 variant.params 是**原始覆盖项 + 单键覆盖**（mergeParams），不是已解析的全量默认树：
+ * 旧实现把 resolveParams(baseParams) 全量树当 profile 传回 replay()，顶层全量 signals 会被当成
+ * “profile 显式覆盖”而顶掉 perception.rtmpose.thresholds（maxReach/wristHipMax 变 null、minScore 从 0.45 起算）。
+ * model 非空时基准值从 resolveParamsForModel 读取（例如 RTMPose minScore 基准是 0.42 而非 0.45）。
  */
-export function sweepVariants(baseParams, key, factors = [-0.2, -0.1, 0.1, 0.2]) {
-  const base = resolveParams(baseParams);
+export function sweepVariants(baseParams, key, factors = [-0.2, -0.1, 0.1, 0.2], model = null) {
+  const base = model ? resolveParamsForModel(baseParams, model) : resolveParams(baseParams);
   const value = getPath(base, key);
-  if (!Number.isFinite(value)) throw new Error(`--sweep 的键必须是数值：${key}`);
+  if (!Number.isFinite(value)) throw new Error(`--sweep 的键必须是数值或路径不存在：${key}`);
   const seen = new Set([value]);
   const variants = [];
   for (const factor of factors) {
@@ -287,8 +282,12 @@ export function sweepVariants(baseParams, key, factors = [-0.2, -0.1, 0.1, 0.2])
     const v = Number.isInteger(value) ? Math.round(raw) : +raw.toFixed(3);
     if (seen.has(v)) continue;
     seen.add(v);
-    const params = JSON.parse(JSON.stringify(base));
-    setPath(params, key, v);
+    const patch = {};
+    const parts = key.split('.');
+    let node = patch;
+    for (let i = 0; i < parts.length - 1; i++) node = node[parts[i]] = {};
+    node[parts[parts.length - 1]] = v;
+    const params = mergeParams(baseParams || {}, patch);
     variants.push({ factor, value: v, params });
   }
   return { key, baseValue: value, variants };

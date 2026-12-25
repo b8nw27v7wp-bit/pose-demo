@@ -169,6 +169,14 @@ async function main() {
     await cdp.send('Page.navigate', { url });
     await cdp.waitFor('Page.loadEventFired', 15000);
 
+    // 本脚本要验证 3D 分支（has_world/knee3d）：页面默认档已是 RTMPose（纯 2D，has_world=false 且 3s 素材只跑 ~11 帧），
+    // 不显式切档会白等 30 秒且 3D 检查名存实亡。与 headless-multi 同法切回 MediaPipe full 对照档。
+    await cdp.eval(`(() => {
+      const el = document.getElementById('modelSel');
+      if (el && el.value !== 'full') { el.value = 'full'; el.dispatchEvent(new Event('change')); }
+      return el ? el.value : null;
+    })()`);
+
     // 等模型加载 + 跑几帧（>20 帧才跨过骨骼一致性的 minSamples=10，才能验证 3D 不会被误判掉）
     for (let i = 0; i < 60; i++) {
       const ready = await cdp.eval('!!(window.__pose && window.__pose.state.frames > 20)');
@@ -182,6 +190,7 @@ async function main() {
       return {
         hasApi: !!window.__pose,
         estimatorReady: s && s.estimatorReady,
+        model: document.getElementById('modelSel')?.value,
         frames: s && s.frames,
         fps: s && s.fps,
         posture: f && f.actions && f.actions.posture,
@@ -431,7 +440,7 @@ async function main() {
     console.log('状态栏：', profileEcho);
     console.log('JS 错误：', errors.length ? errors : '无');
 
-    const ok = state.hasApi && state.estimatorReady && state.frames > 5
+    const ok = state.hasApi && state.estimatorReady && state.model === 'full' && state.frames > 5
       && state.kpCount === 13 && errors.length === 0
       && frontend.playerVisible === true
       && Number(frontend.seekMax) === 1000

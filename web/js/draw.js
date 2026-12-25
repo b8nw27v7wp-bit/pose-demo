@@ -71,10 +71,28 @@ export function clearCanvas(ctx, w, h) {
 }
 
 /**
+ * 镜像显示时外层 CSS 把整张 canvas scaleX(-1) 翻转，直接 fillText 会变成镜像字。
+ * 这里在 canvas 坐标系内先把文字按自身矩形水平翻转一次：外层再翻转回来就是正常可读的，
+ * 且文字仍落在原标签矩形内（x 为文字左边界，width 为 measureText 得到的宽度）。
+ */
+function fillTextUnmirrored(ctx, text, x, y, width, mirror) {
+  if (!mirror) {
+    ctx.fillText(text, x, y);
+    return;
+  }
+  ctx.save();
+  ctx.translate(x + width / 2, y);
+  ctx.scale(-1, 1);
+  ctx.fillText(text, -width / 2, 0);
+  ctx.restore();
+}
+
+/**
  * 画物体检测框（像素坐标，与 person.bbox 同口径）。
  * 工程风：细线 + 左上角小标签，不用彩色填充（多人多框时会糊住画面）。
+ * mirror=true 表示外层 canvas 正在被 CSS 水平翻转，文字需要反向抵消。
  */
-export function drawBoxes(ctx, items, { color = '#1d1d1f', alpha = 0.75, showLabel = true } = {}) {
+export function drawBoxes(ctx, items, { color = '#1d1d1f', alpha = 0.75, showLabel = true, mirror = false } = {}) {
   if (!Array.isArray(items) || !items.length) return;
   ctx.save();
   ctx.globalAlpha = alpha;
@@ -93,14 +111,14 @@ export function drawBoxes(ctx, items, { color = '#1d1d1f', alpha = 0.75, showLab
     ctx.fillStyle = '#fff';
     ctx.fillRect(b[0], Math.max(0, b[1] - 16), tw + 8, 16);
     ctx.fillStyle = color;
-    ctx.fillText(text, b[0] + 4, Math.max(0, b[1] - 15));
+    fillTextUnmirrored(ctx, text, b[0] + 4, Math.max(0, b[1] - 15), tw, mirror);
     ctx.globalAlpha = alpha;
   }
   ctx.restore();
 }
 
 /** 在框外上方写一个短标签（track_id + 姿态），多人时用来区分"哪条数据是谁的" */
-export function drawTrackLabel(ctx, x, y, text, { color = '#1d1d1f', bg = 'rgba(255,255,255,0.88)' } = {}) {
+export function drawTrackLabel(ctx, x, y, text, { color = '#1d1d1f', bg = 'rgba(255,255,255,0.88)', mirror = false } = {}) {
   if (!text) return;
   ctx.save();
   ctx.font = '600 12px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
@@ -110,7 +128,7 @@ export function drawTrackLabel(ctx, x, y, text, { color = '#1d1d1f', bg = 'rgba(
   ctx.fillStyle = bg;
   ctx.fillRect(x, ty, tw + 10, 18);
   ctx.fillStyle = color;
-  ctx.fillText(text, x + 5, ty + 3);
+  fillTextUnmirrored(ctx, text, x + 5, ty + 3, tw, mirror);
   ctx.restore();
 }
 

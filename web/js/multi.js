@@ -11,6 +11,7 @@ import { SignalEngine } from './signals.js';
 import { ActionEngine } from './actions.js';
 import { area } from './track.js';
 import { HandShapeStabilizer, classifyHand, SHAPE_LABELS } from './handshape.js';
+import { isRtmposeModel } from './params.js';
 
 // 导出帧数上限（PLAN §18.5 D3）：多人每帧含全部 persons 的关键点，60MB 级导出不现实；
 // 6000 帧 ≈ 3.3 分钟 @30fps，够做逐 track 的短片段评估。单人维持 20000。
@@ -419,6 +420,26 @@ export function pickSingleTarget(persons, mode = 'largest', { minAspect = 0.9 } 
     return (upright.length ? upright : list).slice().sort(byArea)[0];
   }
   return list.slice().sort(byArea)[0];
+}
+
+/**
+ * 单人道主目标视图：返回 { targetCand, target, judged }。
+ * target 是 targetCand 的浅拷贝且 track_id 固定为 0（供 PersonPipelines / assignHands / 手部 ROI 共用）；
+ * **不修改 targetCand 自身的 track_id**——RTMPose 单人道最多返回 maxCandidates 个候选框，
+ * 原地改号会让候选列表 persons 出现重复 track_id，按 id 剔除时会误删其它候选人。
+ * exclude：要排除的候选对象引用（按引用比，不按 track_id）。
+ */
+export function singleTargetView(candidates, mode = 'largest', { minAspect = 0.9, exclude = null } = {}) {
+  const pool = (Array.isArray(candidates) ? candidates : []).filter((p) => p && p !== exclude);
+  const targetCand = pickSingleTarget(pool, mode, { minAspect }) || null;
+  const target = targetCand ? { ...targetCand, track_id: 0 } : null;
+  return { targetCand, target, judged: target ? [target] : [] };
+}
+
+/** 多人估计器配置指纹：RTMPose 不吃 MediaPipe detConf/presenceConf，也不因它们变化重建。 */
+export function multiConfigKey(model, numPoses, cfg = {}) {
+  if (isRtmposeModel(model)) return `rtmpose-multi|${model}|${numPoses}`;
+  return `${model}|${numPoses}|${cfg.detConf}|${cfg.presenceConf}`;
 }
 
 export class PersonPipelines {

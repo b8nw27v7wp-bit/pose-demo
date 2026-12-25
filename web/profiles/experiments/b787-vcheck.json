@@ -1,7 +1,8 @@
 {
   "name": "b787-vcheck",
+  "model": "full",
   "camera": "b787-vcheck",
-  "note": "实验档（2026-12-22）：b787 取样罐目视检查机位（eval-data/incoming/b787-vcheck*.mp4）。参数 = refuel 档 + 放宽单人姿态检测置信门：perception.single.detConf/presenceConf/trackingConf 0.5→0.3，单人漏检回退（IMAGE 模式复用多人估计器）detConf/presenceConf 0.3→0.1（写在 perception.multi 里）。实测同一 4s 片段（20 帧 @5fps）：检出人 9→16 帧、operating 1→10 帧、upper_upright 0→4 帧；oil_sample 仍不成立（背身 azimuth 门，未标定）。ROI 未按本机位重画（沿用 refuel 的矩形，碰巧覆盖面板），换机位/正式验收前必须重标；不要当默认档。",
+  "note": "实验档（2026-12-22）：b787 取样罐目视检查机位（eval-data/incoming/b787-vcheck*.mp4）。参数 = refuel 档 + 放宽单人姿态检测置信门：perception.single.detConf/presenceConf/trackingConf 0.5→0.3，单人漏检回退（IMAGE 模式复用多人估计器）detConf/presenceConf 0.3→0.1（写在 perception.multi 里）。实测同一 4s 片段（20 帧 @5fps）：检出人 9→16 帧、operating 1→10 帧、upper_upright 0→4 帧；oil_sample 仍不成立（背身 azimuth 门，未标定）。ROI 未按本机位重画（沿用 refuel 的矩形，碰巧覆盖面板），换机位/正式验收前必须重标；不要当默认档。本档只调 MediaPipe 专属置信门（perception.single.*），故声明 model=full：默认 rtmpose-m 下加载会标黄提示切档，对 RTMPose 不生效。",
   "params": {
     "perception": {
       "single": {

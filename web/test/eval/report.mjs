@@ -511,7 +511,13 @@ export function toMarkdown(report) {
   lines.push(`- 素材：${report.clips.length} 段标注，共 ${evaluated} 帧`
     + (unlabeled ? `；另有 ${unlabeled} 帧没有 labels，未参与评估` : ''));
   lines.push(`- profile：${report.profile || '默认阈值'}`);
-  if (report.paramsHash) lines.push(`- 参数指纹：${report.paramsHash}`);
+  if (report.paramsHash) {
+    const tag = report.paramsModel ? `（${report.paramsModel} 生效口径）` : '';
+    const extra = report.profileHash && report.profileHash !== report.paramsHash
+      ? `；profile 声明口径指纹 ${report.profileHash}` : '';
+    lines.push(`- 参数指纹：${report.paramsHash}${tag}${extra}`);
+  }
+  if (report.paramsHashMixedModels) lines.push('- ⚠ 本次评估混合了多个模型档位：报告头指纹按 profile 声明口径给出，各素材回放按各自 meta.model 合并阈值');
   if (report.profileModel) lines.push(`- profile 声明模型：${report.profileModel}`);
   if (report.models?.length) lines.push(`- 数据模型：${report.models.join('、')}`);
   if (report.modelWarning) lines.push(`- ⚠ **${report.modelWarning}**`);

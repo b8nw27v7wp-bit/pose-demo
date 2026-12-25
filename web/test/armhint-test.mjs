@@ -7,7 +7,7 @@
 
 import { ARM_ACTIONS } from '../js/actions.js';
 import { explainArmActions, ARM_NOTES, DEFAULT_HINT } from '../js/armhint.js';
-import { resolveParams } from '../js/params.js';
+import { resolveParams, resolveParamsForModel } from '../js/params.js';
 
 let pass = 0;
 let fail = 0;
@@ -359,6 +359,37 @@ check('放油取样默认文案含腿证据门（2026-12-03 §19.17）',
   defaultHints.byId.drain_sample.need.includes('膝未折到髋上方 >0.3 躯干长')
   && defaultHints.byId.drain_sample.need.includes('膝完全不可见时需明显前倾'),
   defaultHints.byId.drain_sample.need);
+
+
+console.log('\n[8] RTMPose 模型参数下的提示口径（2D 回退与专属门）');
+{
+  const rt = resolveParamsForModel({}, 'rtmpose-m');
+  const rtBase = allReady({
+    signalsCfg: rt.signals, holds: rt.actions.holds,
+    sig: sig({ ok: true, armPose: { has_world: false }, world: { enabled: true } }),
+  });
+  const h = explainArmActions(rtBase);
+  check('RTMPose 无 world 且 fallback2d=true：point 不再误标 na',
+    h.byId.point.na === false && h.byId.point.why === '', JSON.stringify(h.byId.point));
+  check('RTMPose point need 走 2D 方向门、不再写“需要 3D world”，caveat 如实说明无朝向门',
+    !h.byId.point.need.includes('需要 3D world') && h.byId.point.need.includes('pointing/gun')
+    && h.byId.point.title.includes('2D 回退没有 3D 前后方位角门')
+    && !h.byId.point.title.includes('当前不可用'), h.byId.point.title);
+  check('RTMPose 无动作亮着且无 world：提示行不再写“指向不可用”，写 2D 回退',
+    h.line.includes('指向走 2D 回退') && !h.line.includes('指向不可用'), h.line);
+  const activePoint = explainArmActions({ ...rtBase, act: act({ pointing: true }) });
+  check('RTMPose 指向亮灯时提示行 caveat 不说“无 3D 时不可用”',
+    activePoint.line.startsWith('指向') && !activePoint.line.includes('无 3D 时不可用'), activePoint.line);
+  check('RTMPose 门控文案同步：minScore=0.42、drain 髋线门 -0.1、maxReach 1.8、raisedElevMax2d 70',
+    explainArmActions({ ...rtBase, sig: sig({ ok: false, armPose: { has_world: false } }) }).line.includes('<0.42')
+    && h.byId.drain_sample.need.includes('髋线') && h.byId.drain_sample.need.includes('-0.1')
+    && h.byId.arm_raised.need.includes('1.8') && h.byId.arm_raised.need.includes('<70°')
+    && h.byId.hand_head.need.includes('0.4') && h.byId.hand_head.need.includes('0.15'),
+    h.byId.drain_sample.need);
+  const mpNoWorld = explainArmActions(allReady({ sig: sig({ armPose: { has_world: false } }) }));
+  check('MediaPipe（无 fallback2d）无 3D 时 point 仍标 na、提示行仍是“指向不可用”',
+    mpNoWorld.byId.point.na === true && mpNoWorld.line.includes('指向不可用'));
+}
 
 console.log(`\n结果：${pass} 通过，${fail} 失败`);
 if (fail) process.exit(1);

@@ -60,6 +60,8 @@ async function loadLabels(file) {
 
 const isFrameName = (f) => /\.(frames\.)?(json|jsonl)$/i.test(f)
   && !/\.labels(\.draft)?\.json$/i.test(f)
+  // replay-consistency 等旁车报告常命名为 <export>.jsonl.rc.json，不是逐帧导出
+  && !/\.jsonl\..+\.json$/i.test(f)
   // manifest.json / report.json 是清单与报告，不是素材（docs/data-collection.md）
   && !/^manifest([._-].*)?\.json$/i.test(f)
   && !/^report([._-].*)?\.json$/i.test(f)

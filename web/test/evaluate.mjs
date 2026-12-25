@@ -23,7 +23,7 @@
 import { readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { mergeParams, paramsHash } from '../js/params.js';
+import { mergeParams, paramsHash, resolveParamsForModel } from '../js/params.js';
 import { stripBom } from './frame-io.mjs';
 import {
   loadFrames, loadPairs, readProfile, DEFAULT_PROFILE, pairsFromDir,
@@ -190,8 +190,12 @@ scene 标签（back / occluded / lost_kp / upper_body / hands_only …）可写�
 
 // —— 主流程 -------------------------------------------------------------
 
-/** 用一组参数跑完整评估。confusion=false 时跳过混淆矩阵（扫描只需要 summary）。 */
-function runEvaluation(loaded, params, { confusion = true } = {}) {
+/**
+ * 用一组参数跑完整评估。confusion=false 时跳过混淆矩阵（扫描只需要 summary）。
+ * 每段素材默认按它自己的 meta.model（即产生这份关键点的模型，与页面 activeModel 一致）合并模型专属阈值；
+ * 显式传 model 时强制用该模型口径（供 --compare 比较各自声明 model 的 profile）。
+ */
+function runEvaluation(loaded, params, { confusion = true, model = null, fallbackModel = null } = {}) {
   const clips = [];
   const timelines = [];
   const clipLabels = [];
@@ -204,8 +208,9 @@ function runEvaluation(loaded, params, { confusion = true } = {}) {
     totalFrames += item.frames.length;
     if (!item.labels) continue;
     evaluatedFrames += item.frames.length;
-    const timeline = replay(item.frames, params);
-    clips.push(evaluateClip(item.frames, item.labels, timeline, { params }));
+    const m = model || item.meta?.model || fallbackModel || null;
+    const timeline = replay(item.frames, params, m);
+    clips.push(evaluateClip(item.frames, item.labels, timeline, { params: resolveParamsForModel(params, m) }));
     if (confusion) {
       confusions.push(postureConfusion(timeline, item.labels, item.frames));
       arms.push(armCooccurrence(timeline));
@@ -247,10 +252,29 @@ function clipWarnings(clips) {
 function modelInfo(loaded, profile) {
   const metas = loaded.map((i) => i.meta).filter(Boolean);
   const models = [...new Set(metas.filter((m) => m.model).map((m) => `${m.model}/${m.delegate ?? '?'}`))];
-  const warning = profile.model && models.length && !models.some((m) => m.startsWith(`${profile.model}/`))
+  // 用 every 而不是 some：混档目录里只要有一段是别的模型也必须告警，不能因一段匹配就静默放行。
+  const warning = profile.model && models.length && !models.every((m) => m.startsWith(`${profile.model}/`))
     ? `profile 声明 model=${profile.model}，数据实际为 ${models.join('、')}；这套阈值可能不适用`
     : null;
   return { models, warning };
+}
+
+/**
+ * 报告头的生效参数指纹：当所有参与评估的素材解析到同一个模型口径时，指纹按该模型合并后的生效参数计算
+ * （例如 refuel.json 未声明 model，跑 rtmpose-m 导出时报告头应是 RTMPose 生效指纹而不是 MediaPipe 默认指纹）。
+ * 混合模型目录无法用一个哈希代表全部素材，此时 paramsHash 保留 profile 声明口径并用 mixedModels 标记。
+ */
+export function reportParamsInfo(loaded, profile, { explicitModel = null } = {}) {
+  const items = (loaded || []).filter((i) => i.labels);
+  const used = [...new Set(items.map((i) => explicitModel || i.meta?.model || profile.model || null))];
+  const mixedModels = used.length > 1;
+  const onlyModel = used.length === 1 ? used[0] : (explicitModel || profile.model || null);
+  return {
+    paramsHash: onlyModel && !mixedModels ? paramsHash(profile.params, onlyModel) : profile.hash,
+    profileHash: profile.hash,
+    paramsModel: mixedModels ? null : onlyModel,
+    mixedModels,
+  };
 }
 
 /** labels 里是否有「正例段」（非 !动作 / expect:false / none / noArm / abstain）。 */
@@ -298,7 +322,10 @@ function cameraMismatchMessage(profile, mismatch, { soft = false } = {}) {
 
 /** 灵敏度扫描：同一批素材，逐个扰动值重放。只保留指标有变化的动作（或 --sweep-actions 指定的）。 */
 function runSweep(loaded, profile, args, baseSummary = null) {
-  const { key, baseValue, variants } = sweepVariants(profile.params, args.sweep);
+  // 基准扰动值按实际回放使用的模型口径取（与主评估一致：素材 meta.model 优先于 profile.model）。
+  const dataModels = [...new Set(loaded.filter((i) => i.labels).map((i) => i.meta?.model || profile.model || null))];
+  const sweepModel = dataModels.length === 1 ? dataModels[0] : (profile.model || null);
+  const { key, baseValue, variants } = sweepVariants(profile.params, args.sweep, undefined, sweepModel);
   // 基准指标直接复用主评估的结果，不再重放一遍
   const baseRows = baseSummary || summarize(runEvaluation(loaded, profile.params, { confusion: false }).clips);
   const results = variants.map((v) => {
@@ -426,7 +453,7 @@ async function runSingle(args, loaded, profile) {
     };
   }
 
-  const run = runEvaluation(evalLoaded, profile.params);
+  const run = runEvaluation(evalLoaded, profile.params, { fallbackModel: profile.model });
   // 新门槛（弃权 / hands-only）也必须算进「没有素材就不准绿灯」的判断。
   const gatesWanted = args.minRecall !== null || args.minPrecision !== null
     || args.maxCountErr !== null || !!args.baseline
@@ -446,6 +473,7 @@ async function runSingle(args, loaded, profile) {
       + '空素材 + 门槛不能当作达标）');
   }
   const { models, warning } = modelInfo(loaded, profile);
+  const pInfo = reportParamsInfo(loaded, profile);
   const scanWarnings = loaded.warnings || [];
   scanWarnings.push(...zeroDetectionWarnings(run.clips), ...clipWarnings(run.clips));
   if (camMismatch.length) {
@@ -512,7 +540,10 @@ async function runSingle(args, loaded, profile) {
     profile: profile.label,
     profileModel: profile.model,
     profileCamera: profile.camera?.length ? profile.camera : null,
-    paramsHash: profile.hash,
+    paramsHash: pInfo.paramsHash,
+    profileHash: pInfo.profileHash,
+    paramsModel: pInfo.paramsModel,
+    paramsHashMixedModels: pInfo.mixedModels,
     models,
     modelWarning: warning,
     scanWarnings,
@@ -590,8 +621,11 @@ async function runCompare(args, loaded, a, b) {
     camWarn.push(msg);
     if (!args.quiet) console.error(`⚠ ${msg}`);
   }
-  const runA = runEvaluation(loaded, a.params);
-  const runB = runEvaluation(loaded, b.params);
+  // profile 声明了 model 时按各自声明的模型专属阈值回放（否则 A/B 会被 frames.meta.model 压成同一套阈值）。
+  const runA = runEvaluation(loaded, a.params, { model: a.model || null, fallbackModel: a.model });
+  const runB = runEvaluation(loaded, b.params, { model: b.model || null, fallbackModel: b.model });
+  const pInfoA = reportParamsInfo(loaded, a, { explicitModel: a.model || null });
+  const pInfoB = reportParamsInfo(loaded, b, { explicitModel: b.model || null });
   if (!runA.clips.some((c) => (c.segments || []).length > 0)) {
     throw new Error('--compare 需要带 labels 的动作段（没有可比较的段；head / ppe 段不参与）');
   }
@@ -605,14 +639,14 @@ async function runCompare(args, loaded, a, b) {
   const report = {
     mode: 'compare',
     a: {
-      label: a.label, model: a.model, paramsHash: a.hash,
+      label: a.label, model: a.model, paramsHash: pInfoA.paramsHash, profileHash: pInfoA.profileHash,
       models: infoA.models, modelWarning: infoA.warning,
       summary: summaryA, confusion: runA.confusion, temporal: runA.temporal,
       scenes: runA.scenes, abstain: runA.abstain, handsOnly: runA.handsOnly,
       conditions: runA.conditions,
     },
     b: {
-      label: b.label, model: b.model, paramsHash: b.hash,
+      label: b.label, model: b.model, paramsHash: pInfoB.paramsHash, profileHash: pInfoB.profileHash,
       models: infoB.models, modelWarning: infoB.warning,
       summary: summaryB, confusion: runB.confusion, temporal: runB.temporal,
       scenes: runB.scenes, abstain: runB.abstain, handsOnly: runB.handsOnly,

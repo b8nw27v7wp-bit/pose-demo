@@ -2,7 +2,7 @@
 // 从 evaluate.mjs 拆出（PLAN §19.9）；行为不变。
 import { SignalEngine } from '../../js/signals.js';
 import { ActionEngine } from '../../js/actions.js';
-import { resolveParamsForModel } from '../../js/params.js';
+import { resolveParamsForModel, isRtmposeModel } from '../../js/params.js';
 import { assignHands, PersonPipelines } from '../../js/multi.js';
 import { videoTimeMonotonic } from '../frame-io.mjs';
 
@@ -107,19 +107,19 @@ function emptyRow(ts) {
  * 逐帧复算。同一段素材必须用**同一个** SignalEngine/ActionEngine 实例，
  * 否则滤波与短时窗每帧重置，动作永远出不来。
  *
- * 单人素材（整份导出每帧最多 1 人、且只有 1 个 track_id）走旧路径，逐位保持旧结果：
- * 一个引擎、整帧 hands、不做 gap 重置。多人素材按 track_id 各建一套引擎
- * （PersonPipelines，缺席超过 gapMs=1000 重建），手部用 multi.js 的 assignHands 归属。
+ * 模型分两条口径：
+ * - MediaPipe / 无 meta.model 的旧导出：单人走旧 `replaySingle`（一个引擎、整帧 hands、不做 gap 重置），
+ *   多人走原 `replayMulti`（assignHands 重算归属）——保证 pilot 与历史 MP 指标逐位不变。
+ * - RTMPose（meta.model 为 rtmpose-m/s）：页面本身就跑 `PersonPipelines`（gapMs=1000），且导出里的
+ *   `verdicts[].hands` 就是页面当时每个 track 实际消费的手（含稳定后 shape 与纠正后 handedness）。
+ *   单人 RTMPose 也走 `PersonPipelines`（主目标 track 0、断档 >1s 重建、用 verdict 手槽），返回扁平数组
+ *   （**不挂 `.tracks`**，避免 timelineContext 误判成多人模式）；多人 RTMPose 优先用 verdict 手槽。
  *
- * 返回值与旧版一样是「逐帧主目标」的扁平数组；多人时数组上另挂
- * `tracks: Map<track_id, 逐帧记录>` 与 `primaryTrack: (track_id|null)[]`，
- * evaluateClip 按 label.track 取对应 track 的时间线。
+ * 第 3 个参数 model 供 `--compare` 按 profile 声明的模型口径回放；不传则取导出 meta.model。
  */
-export function replay(frames, params = {}) {
-  // 按导出 meta.model 解析模型专属阈值（RTMPose 用 perception.rtmpose.thresholds）；
-  // 与页面 app.js 的 refreshModelScopedParams 走同一个纯函数，保证离线复算 == 页面当场判定。
-  // 注意 frames.meta 由 loadFrames 挂在数组非索引属性上（或调用方手动附 meta），JSON 数组本身不受影响。
-  const effParams = resolveParamsForModel(params, frames?.meta?.model);
+export function replay(frames, params = {}, model = null) {
+  const effModel = model || frames?.meta?.model;
+  const effParams = resolveParamsForModel(params, effModel);
   const personsByFrame = (frames || []).map(personsFromFrame);
   const trackIds = new Set();
   let multiTrack = false;
@@ -127,11 +127,87 @@ export function replay(frames, params = {}) {
     if (ps.length > 1) multiTrack = true;
     for (const p of ps) trackIds.add(p.track_id);
   }
-  // 旧导出没有 meta：只有「某帧真的出现多个人」才按多人回放，保证旧单人数据逐位不变。
-  // 新导出显式写 export_mode，即使整段素材从没同时检出两个人也能按 multi 处理。
   if (frames && frames.meta && frames.meta.export_mode === 'multi') multiTrack = true;
+  if (isRtmposeModel(effModel)) {
+    return multiTrack
+      ? replayMulti(frames, personsByFrame, trackIds, effParams, true)
+      : replayRtmposeSingle(frames, effParams);
+  }
   if (!multiTrack) return replaySingle(frames, effParams);
-  return replayMulti(frames, personsByFrame, trackIds, effParams);
+  return replayMulti(frames, personsByFrame, trackIds, effParams, false);
+}
+
+/** 从导出的手部数组重建 PersonPipelines 读取的 {L,R,list} 槽（shape 已是页面稳定后的值）。 */
+function slotFromExportedHands(arr) {
+  if (!Array.isArray(arr)) return null;
+  const list = arr
+    .filter((h) => h && Array.isArray(h.kp) && h.kp.length)
+    .map((h) => ({
+      ...h,
+      cls: h.cls || { shape: typeof h.shape === 'string' ? h.shape : null, raw: h.shape_raw ?? null },
+    }));
+  const slot = { L: null, R: null, list };
+  for (const hd of list) {
+    const key = hd.handedness === 'Left' ? 'L' : hd.handedness === 'Right' ? 'R' : null;
+    if (key && (!slot[key] || (hd.score ?? 0) > (slot[key].score ?? 0))) slot[key] = hd;
+  }
+  return slot;
+}
+
+/** 导出的 verdicts[].hands 可用时返回 Map<track_id, slot>，否则返回 null（调用方回退 assignHands）。 */
+function verdictHandsMap(frame) {
+  const vs = frame && Array.isArray(frame.verdicts) ? frame.verdicts : null;
+  if (!vs || !vs.some((v) => v && Array.isArray(v.hands))) return null;
+  const out = new Map();
+  for (const v of vs) {
+    if (!v || v.track_id === undefined) continue;
+    const slot = slotFromExportedHands(v.hands);
+    if (slot) out.set(v.track_id, slot);
+  }
+  return out;
+}
+
+/** 回退路径：把整帧 hands 补成带 cls 的形状后走 assignHands（与旧多人离线口径一致）。 */
+function fallbackHandsByTrack(frame, persons) {
+  const hands = (Array.isArray(frame.hands) ? frame.hands : [])
+    .filter((h) => h && Array.isArray(h.kp) && h.kp.length)
+    .map((h) => ({
+      ...h,
+      cls: h.cls || { shape: typeof h.shape === 'string' ? h.shape : null, raw: h.shape_raw ?? null },
+    }));
+  return assignHands(persons, hands);
+}
+
+/** RTMPose 单人导出回放：与页面同为 PersonPipelines(gapMs=1000, track 0)，但返回扁平数组。 */
+function replayRtmposeSingle(frames, params) {
+  const pipes = new PersonPipelines(params, { gapMs: 1000 });
+  const out = [];
+  for (const f of frames) {
+    const person = personsFromFrame(f)[0] || null;
+    if (!person) {
+      out.push(emptyRow(f.ts));
+      continue;
+    }
+    const judged = [{ ...person, track_id: 0 }];
+    let hbt = verdictHandsMap(f);
+    if (!hbt) {
+      const slot = gripHandsForSingle(f, judged[0]);
+      hbt = new Map();
+      if (slot) hbt.set(0, slot);
+    } else if (!hbt.has(0) && Array.isArray(f.verdicts) && f.verdicts[0] && f.verdicts.length === 1) {
+      // 单人导出 verdicts[0] 就是页面主目标（即使 track_id 字段异常也优先按 verdicts[0] 对齐）
+      const s0 = slotFromExportedHands(f.verdicts[0].hands);
+      if (s0) hbt.set(0, s0);
+    }
+    const rows = pipes.update(
+      judged, f.ts, hbt, Array.isArray(f.objects) ? f.objects : [], f.objects_ts ?? null,
+    );
+    const r = rows[0];
+    out.push(r
+      ? { ts: f.ts, empty: false, sig: r.sig, act: r.act, person: r.person }
+      : emptyRow(f.ts));
+  }
+  return out;
 }
 
 /** 旧单人路径：逐字保留，避免任何指标漂移（含不做 gap 重置）。 */
@@ -159,8 +235,8 @@ function replaySingle(frames, params) {
   return out;
 }
 
-/** 多人路径：每人一套信号/动作引擎，逐帧重建手部归属。 */
-function replayMulti(frames, personsByFrame, trackIds, params) {
+/** 多人路径：每人一套信号/动作引擎，逐帧重建手部归属（RTMPose 优先用 verdict 里的手槽）。 */
+function replayMulti(frames, personsByFrame, trackIds, params, useVerdictHands = false) {
   const pipes = new PersonPipelines(params, { gapMs: 1000 });
   const perFrame = new Map();          // frameIndex → Map(track_id → 记录)
   const primaryTrack = new Array(frames.length).fill(null);
@@ -178,15 +254,8 @@ function replayMulti(frames, personsByFrame, trackIds, params) {
     const main = primaryPerson(persons);
     primaryTrack[i] = main ? main.track_id : null;
     if (!persons.length) continue;
-    // 导出的 hand 只有稳定后的 shape；PersonPipelines 读 cls.shape，这里补一层适配。
-    // （导出里不存在 cls，不能直接改源对象，否则会污染原帧。）
-    const hands = (Array.isArray(f.hands) ? f.hands : [])
-      .filter((h) => h && Array.isArray(h.kp) && h.kp.length)
-      .map((h) => ({
-        ...h,
-        cls: h.cls || { shape: typeof h.shape === 'string' ? h.shape : null, raw: h.shape_raw ?? null },
-      }));
-    const handsByTrack = assignHands(persons, hands);
+    // 导出的 hand 只有稳定后的 shape；PersonPipelines 读 cls.shape，适配在 helper 里完成且不污染源帧。
+    const handsByTrack = (useVerdictHands ? verdictHandsMap(f) : null) || fallbackHandsByTrack(f, persons);
     for (const r of pipes.update(persons, f.ts, handsByTrack, Array.isArray(f.objects) ? f.objects : [], f.objects_ts ?? null)) {
       if (!perFrame.has(i)) perFrame.set(i, new Map());
       perFrame.get(i).set(r.track_id, {

@@ -1141,8 +1141,12 @@ export class SignalEngine {
     const raisedElevMax2d = Number.isFinite(C.arm.raisedElevMax2d) ? C.arm.raisedElevMax2d : null;
     const elevOk2dL = raisedElevMax2d == null || (Number.isFinite(elevL) && elevL < raisedElevMax2d);
     const elevOk2dR = raisedElevMax2d == null || (Number.isFinite(elevR) && elevR < raisedElevMax2d);
-    const raisedL = armUsableL && elevOk2dL && wristL[1] < shL[1] - raisedMargin * scale;
-    const raisedR = armUsableR && elevOk2dR && wristR[1] < shR[1] - raisedMargin * scale;
+    // 腕高于肩（2D 物理门）与 2D 抬臂角上限拆开：raisedElevMax2d 只服务无 3D 时的 2D 回退，
+    // 不该在 3D 分支 raised3d && raisedAbove 里再否决一次 3D 举手。
+    const raisedAboveL = armUsableL && wristL[1] < shL[1] - raisedMargin * scale;
+    const raisedAboveR = armUsableR && wristR[1] < shR[1] - raisedMargin * scale;
+    const raisedL = raisedAboveL && elevOk2dL;
+    const raisedR = raisedAboveR && elevOk2dR;
     const reach2dL = armUsableL ? d2(wristL, shL) / scale : NaN;
     const reach2dR = armUsableR ? d2(wristR, shR) / scale : NaN;
     const handsClose2d = (armUsableL && armUsableR) ? d2(wristL, wristR) / scale : NaN;
@@ -1268,8 +1272,8 @@ export class SignalEngine {
     // 3D 说「举起」时还要过一道 2D 物理门：腕在画面里必须真的高于肩（raisedL/R，已含
     // raisedMargin）。蹲/伏身时躯干前倾，手臂相对躯干像抬起（elev_torso < 75°），但腕
     // 其实在肩下 0.3~0.7 躯干长——真实素材 18/28 个「举手」帧是这么误报的（2026-12-18）。
-    const raisedSelL = Number.isFinite(elevTorsoL) ? (raised3dL && raisedL) : raisedL;
-    const raisedSelR = Number.isFinite(elevTorsoR) ? (raised3dR && raisedR) : raisedR;
+    const raisedSelL = Number.isFinite(elevTorsoL) ? (raised3dL && raisedAboveL) : raisedL;
+    const raisedSelR = Number.isFinite(elevTorsoR) ? (raised3dR && raisedAboveR) : raisedR;
 
     // —— 操作设备（阀门/仪表）——
     // 判据是「手在设备区域 + 肩以下 + 臂没有自然垂着」。设备区域优先用检测器给出的

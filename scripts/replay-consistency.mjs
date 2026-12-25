@@ -10,6 +10,13 @@
 //   node scripts/replay-consistency.mjs xx.jsonl --profile web/profiles/pilot-panel.json
 //   node scripts/replay-consistency.mjs xx.jsonl --json --allow-diff
 //
+// 量化边界分栏（--quantized-proof / 默认自动读旁车）：
+//   导出把 kp 取整到 0.1px、visibility/score/scale 取整到 0.01（app.js exportPerson/exportHand），
+//   阈值边界帧会因此翻转。`scripts/probe-export-quantized.mjs` 用同一素材重放真页面、对比原精度帧，
+//   写过证明文件 <name>.quantized-proof.json（proven=true + provenFrames + exportSha256）。
+//   存在且 sha256 与当前导出一致时，这些帧上的差异计入 `quantizedDiff`（样本标 quantized），
+//   其余计 `unexplained`；**只做归因分栏，不改 ok/退出码**（有差异仍为 1，要仅报告用 --allow-diff）。
+//
 // 参数来源：导出首行 meta 里的 params（推荐，和页面当时用的完全一致）；旧导出没有
 // meta.params 时必须显式给 --profile，否则默认参数会把差异全部算成「漂移」。
 //
@@ -20,10 +27,11 @@
 //   - posture 比较 `posture` ↔ `act.postureId`；flags 逐项（含 L/R 逐侧）；reps 逐项。
 // 退出码：0 = 全一致（或 --allow-diff）；1 = 有差异 / 读不出来。
 
+import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { loadFrames, replay } from '../web/test/evaluate.mjs';
-import { profileParams, validateParams } from '../web/js/params.js';
+import { profileParams, validateParams, paramsHash } from '../web/js/params.js';
 import { stripBom } from '../web/test/frame-io.mjs';
 
 const argv = process.argv.slice(2);
@@ -34,7 +42,7 @@ const flags = new Map(argv.filter((a) => a.startsWith('--')).map((a) => {
 }));
 const file = positional[0];
 if (!file) {
-  console.error('用法：node scripts/replay-consistency.mjs <frames.jsonl> [--profile <p.json>] [--json] [--allow-diff] [--limit N]');
+  console.error('用法：node scripts/replay-consistency.mjs <frames.jsonl> [--profile <p.json>] [--quantized-proof=<proof.json>] [--no-quantized-proof] [--json] [--allow-diff] [--limit N]');
   process.exit(1);
 }
 const limit = Number(flags.get('limit') || 0) || Infinity;
@@ -48,12 +56,43 @@ let paramsSource = 'meta.params';
 if (profilePath) {
   const raw = JSON.parse(stripBom(await readFile(profilePath, 'utf8')));
   params = profileParams(raw);
-  validateParams(params, typeof raw.model === 'string' && raw.model ? raw.model : null);
+  validateParams(params, frames.meta?.model || (typeof raw.model === 'string' && raw.model ? raw.model : null));
   paramsSource = profilePath;
 }
 if (!params) {
   console.error(`${file}: 导出里没有 meta.params（旧版导出）；请用 --profile 指定页面当时用的 profile。`);
   process.exit(1);
+}
+
+// —— 已实证的导出量化边界证明（可选）----------------------------------------
+const proofArg = flags.get('quantized-proof');
+const proofPath = proofArg && proofArg !== 'true'
+  ? path.resolve(proofArg)
+  : flags.has('no-quantized-proof') ? null
+    : `${file.replace(/\.jsonl$/i, '')}.quantized-proof.json`;
+let quantizedProof = null;
+let provenFrames = new Set();
+if (proofPath) {
+  try {
+    const proof = JSON.parse(stripBom(await readFile(proofPath, 'utf8')));
+    const fileSha = createHash('sha256').update(await readFile(file)).digest('hex');
+    if (proof?.proven === true && Array.isArray(proof.provenFrames)
+      && typeof proof.exportSha256 === 'string' && proof.exportSha256 === fileSha) {
+      quantizedProof = {
+        path: path.relative(process.cwd(), proofPath).replace(/\\/g, '/') || proofPath,
+        provenFrames: proof.provenFrames.map(Number).filter(Number.isFinite),
+      };
+      provenFrames = new Set(quantizedProof.provenFrames);
+    } else if (proofArg) {
+      console.error(`⚠ 量化证明文件未证实或与当前导出 sha256 不一致，已忽略：${proofPath}`);
+    }
+  } catch (e) {
+    if (proofArg) {
+      console.error(`✗ 读不到量化证明文件 ${proofPath}：${e.message}`);
+      process.exit(1);
+    }
+    /* 没有旁车证明文件：照常按未归因处理 */
+  }
 }
 
 const timeline = replay(frames, params);
@@ -64,11 +103,16 @@ const out = {
   file: path.resolve(file),
   profile: frames.meta?.profile ?? null,
   paramsHash: frames.meta?.params_hash ?? null,
+  effectiveParamsHash: paramsHash(params, frames.meta?.model || null),
   paramsSource,
   exportMode: isMulti ? 'multi' : 'single',
   frames: frames.length,
   compared: 0,
   mismatches: 0,
+  // 落在已实证量化边界帧（proof.provenFrames）上的差异数；unexplained = mismatches - quantizedDiff
+  quantizedDiff: 0,
+  unexplained: 0,
+  quantizedProof: quantizedProof ? { path: quantizedProof.path, provenFrames: quantizedProof.provenFrames } : null,
   counts: { posture: 0, aggregateFlag: 0, sideFlag: 0, rep: 0, missing: 0 },
   classes: {},
   samples: [],
@@ -76,11 +120,14 @@ const out = {
 const bump = (key) => { out.classes[key] = (out.classes[key] || 0) + 1; };
 const note = (i, f, kind, field, exported, replayed, tag = '') => {
   out.mismatches += 1;
+  // 量化边界分栏只做归因标注，不改变 mismatches / ok / 退出码
+  const quantized = provenFrames.has(i);
+  if (quantized) out.quantizedDiff += 1;
   bump(`${tag}${kind} ${field} ${exported}->${replayed}`);
   if (out.samples.length < limit) {
     out.samples.push({
       frame: i, video_time: f.video_time ?? null, track: tag.trim() || null,
-      kind, field, exported, replayed,
+      kind, field, exported, replayed, ...(quantized ? { quantized: true } : {}),
     });
   }
 };
@@ -94,15 +141,15 @@ const compareActions = (exp, got, i, f, tag = '') => {
     out.counts.posture += 1;
     note(i, f, 'posture', 'posture', String(post), String(repPost), tag);
   }
-  for (const k of Object.keys(exp.flags || {})) {
-    const a = !!exp.flags[k];
+  for (const k of new Set([...Object.keys(exp.flags || {}), ...Object.keys(got.flags || {})])) {
+    const a = !!exp.flags?.[k];
     const b = !!got.flags?.[k];
     if (a === b) continue;
     if (perSide(k)) out.counts.sideFlag += 1; else out.counts.aggregateFlag += 1;
     note(i, f, perSide(k) ? 'sideFlag' : 'aggregateFlag', k, String(a), String(b), tag);
   }
-  for (const k of Object.keys(exp.reps || {})) {
-    if (exp.reps[k] === got.reps?.[k]) continue;
+  for (const k of new Set([...Object.keys(exp.reps || {}), ...Object.keys(got.reps || {})])) {
+    if ((exp.reps?.[k] ?? 0) === (got.reps?.[k] ?? 0)) continue;
     out.counts.rep += 1;
     note(i, f, 'rep', k, String(exp.reps[k]), String(got.reps?.[k]), tag);
   }
@@ -127,7 +174,16 @@ for (let i = 0; i < frames.length; i++) {
     }
   } else {
     const r = timeline[i];
-    if (!f.actions || !r || r.empty) continue;
+    const expHas = !!f.actions;
+    const gotHas = !!(r && !r.empty);
+    if (!expHas || !gotHas) {
+      // 单边有判定/单边 empty 是真实不一致，不能像以前那样 continue 静默跳过。
+      if (expHas !== gotHas) {
+        out.counts.missing += 1;
+        note(i, f, 'missing', 'person/presence', String(expHas), String(gotHas));
+      }
+      continue;
+    }
     out.compared += 1;
     compareActions(f.actions, r.act, i, f);
   }
@@ -135,17 +191,21 @@ for (let i = 0; i < frames.length; i++) {
 
 // 0 个可比较帧不能算「一致」：多半是旧导出没有 actions/verdicts，或文件读错——
 // 那是最典型的假绿（什么都没比，却报告通过）。
-if (out.compared === 0) {
+if (out.compared === 0 && out.mismatches === 0) {
   out.error = isMulti
     ? '没有可比较的 verdicts（导出的 verdicts 为空或不是 multi 导出）'
     : '没有可比较的帧（导出缺少 actions 快照，或全是 empty 帧）';
 }
 out.ok = out.mismatches === 0 && !out.error;
+out.unexplained = out.mismatches - out.quantizedDiff;
 if (json) {
   console.log(JSON.stringify(out, null, 2));
 } else {
   console.log(`导出 ${out.file}`);
-  console.log(`profile ${out.profile ?? '—'} · 参数来源 ${out.paramsSource} · 参数指纹 ${out.paramsHash ?? '—'}`);
+  console.log(`profile ${out.profile ?? '—'} · 参数来源 ${out.paramsSource} · 导出指纹 ${out.paramsHash ?? '—'} · 回放生效指纹 ${out.effectiveParamsHash}`);
+  if (quantizedProof) {
+    console.log(`量化证明 ${quantizedProof.path} · 已实证量化边界帧 ${quantizedProof.provenFrames.join(',') || '（无）'}`);
+  }
   console.log(`口径 ${out.exportMode} · 可比较${isMulti ? '人帧' : '帧'} ${out.compared}`);
   if (out.error) {
     console.log(`✗ ${out.error}`);
@@ -155,11 +215,17 @@ if (json) {
     console.log(`✗ ${out.mismatches} 处不一致：posture ${out.counts.posture} · `
       + `聚合 flag ${out.counts.aggregateFlag} · 逐侧 flag ${out.counts.sideFlag} · `
       + `计数 ${out.counts.rep}${out.counts.missing ? ` · 缺失 track ${out.counts.missing}` : ''}`);
+    if (out.quantizedDiff) {
+      console.log(`  ↳ 其中 ${out.quantizedDiff} 处落在已实证的导出量化边界帧（quantizedDiff），`
+        + `未归因 ${out.unexplained} 处：这些帧用原精度重放与页面 0 差异，按导出精度（kp 0.1px / vis·score·scale 0.01）取整后才翻转`
+        + '（证据：scripts/probe-export-quantized.mjs → <name>.quantized-proof.json）');
+    }
     const classes = Object.entries(out.classes).sort((a, b) => b[1] - a[1]).slice(0, 12);
     for (const [k, n] of classes) console.log(`  ${n}× ${k}`);
     for (const s of out.samples) {
       console.log(`  帧 ${s.frame}${s.video_time != null ? `（${s.video_time.toFixed(2)}s）` : ''}`
-        + `${s.track ? ` ${s.track}` : ''} ${s.kind} ${s.field}: 导出 ${s.exported} → 复算 ${s.replayed}`);
+        + `${s.track ? ` ${s.track}` : ''} ${s.kind} ${s.field}: 导出 ${s.exported} → 复算 ${s.replayed}`
+        + `${s.quantized ? ' [量化边界]' : ''}`);
     }
     console.log('\n> 差异可能来自：导出与当前代码不是同一版本、--profile 与导出 meta.params 不同、'
       + '或导出精度损失（kp/kp_world 取整）。历史导出的规则变化（crouch/upper_upright）也会出现在这里。');

@@ -44,7 +44,8 @@ try {
   check('RTMPose 估计器就绪', ready);
   check('profile（refuel）已加载', await cdp.eval('__pose.state.profileLoaded'));
   if (!ready) throw new Error('estimator 未就绪（模型文件缺失或 WASM 初始化失败）');
-  const backend = await cdp.eval(`(async () => (await import('/web/js/pose.js')).poseBackendInfo())()`);
+  const poseJsUrl = new URL('js/pose.js', base).href;
+  const backend = await cdp.eval(`(async () => (await import(${JSON.stringify(poseJsUrl)})).poseBackendInfo())()`);
   check('页面后端是 RTMPose（非 MediaPipe）', backend.kind === 'rtmpose' && backend.model === 'rtmpose-m', JSON.stringify(backend));
   // 暂停视频：det 模式没有 rAF 循环，不暂停的话 seek 期间媒体时间还会自己往前走
   await cdp.eval(`(() => { const v = document.querySelector('video'); if (v) v.pause(); return 1; })()`);

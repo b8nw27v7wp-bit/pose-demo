@@ -45,7 +45,7 @@ import { createHash } from 'node:crypto';
 import { mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { openPage, sleep } from '../web/test/cdp.mjs';
-import { profileParams, validateParams } from '../web/js/params.js';
+import { profileParams, validateParams, paramsHash, isRtmposeModel } from '../web/js/params.js';
 
 /**
  * 设备框连续性统计（不需要真值）：检出率、确认率、闪烁次数、检测轮次。
@@ -114,6 +114,8 @@ const base = (flags.get('base') || 'http://127.0.0.1:8765').replace(/\/+$/, '');
 // 不显式传 --model 的旧调用/回归仍按 MediaPipe full 复现。
 const model = flags.get('model') || 'full';
 const delegate = flags.get('delegate') || 'CPU';
+// RTMPose 姿态固定走 ORT wasm（delegateSel 此时只控制手部模型 delegate）。
+const poseDelegate = isRtmposeModel(model) ? 'wasm' : delegate;
 const fps = Number(flags.get('fps') || 10);
 const maxFrames = Number(flags.get('max-frames') || 0) || Infinity;
 const startArg = Number(flags.get('start') || 0);
@@ -162,24 +164,25 @@ for (const [name, u] of [['素材', src], ['profile', profile]]) {
 }
 // profile 参数一致性：页面里 applyParams 抛错只会表现为 profileLoaded 一直为 false，
 // 这里要在开浏览器之前就把非法组合（如 boxMaxAgeMs 覆盖不了 objects.intervalMs）报出来。
+let rawProfileJson = null;
 {
   const res = await fetch(profile, { cache: 'no-cache' }).catch((e) => ({ ok: false, status: e.message }));
   if (res.ok) {
-    let raw = null;
     try {
-      raw = await res.json();
+      rawProfileJson = await res.json();
     } catch (e) {
       console.error(`profile 不是合法 JSON：${profile}（${e.message}）`);
       process.exit(2);
     }
     try {
-      validateParams(profileParams(raw), model);
+      validateParams(profileParams(rawProfileJson), model);
     } catch (e) {
       console.error(`profile 参数非法：${profile}\n${e.message}`);
       process.exit(2);
     }
   }
 }
+const expectedParamsHash = paramsHash(profileParams(rawProfileJson || {}), model);
 
 const outDir = path.resolve('eval-data/incoming');
 const dlDir = path.join(outDir, `dl-${outName}`);
@@ -189,7 +192,7 @@ await mkdir(dlDir, { recursive: true });
 const url = `${base}/web/?det=1&profile=${encodeURIComponent(profile)}`;
 console.log(`▶ 打开 ${url}`);
 console.log(`  素材 ${src}`);
-console.log(`  模型 ${model}/${delegate} · 采样 ${fps}fps`);
+console.log(`  模型 ${model}/${poseDelegate}（手部 delegate=${delegate}） · 采样 ${fps}fps · 期望指纹 ${expectedParamsHash}`);
 const { cdp, errors, close } = await openPage(url, { width: 1280, height: 800 });
 await cdp.send('Page.setDownloadBehavior', { behavior: 'allow', downloadPath: dlDir }).catch(() => {});
 
@@ -242,6 +245,20 @@ try {
     await sleep(250);
   }
   if (!meta) throw new Error('等待估计器/视频元数据超时');
+
+  // 不能只看“设过下拉 value”：必须核对页面实际就绪的模型、姿态后端与按模型合并后的生效参数指纹。
+  const actualMeta = await cdp.eval('__pose.exportMeta');
+  if (actualMeta?.model !== model) {
+    throw new Error(`页面实际姿态模型是 ${actualMeta?.model}，与 --model=${model} 不一致（切档未生效？）`);
+  }
+  if (actualMeta?.delegate !== poseDelegate) {
+    throw new Error(`页面实际姿态后端是 ${actualMeta?.delegate}，期望 ${poseDelegate}`);
+  }
+  if (actualMeta?.params_hash !== expectedParamsHash) {
+    throw new Error(`页面生效参数指纹 ${actualMeta?.params_hash} 与期望 ${expectedParamsHash} 不一致`);
+  }
+  meta.activeModel = actualMeta.model;
+  meta.poseDelegate = actualMeta.delegate;
 
   // 暂停：det 模式没有 rAF 循环，这里暂停只是防止 play() 自动推进媒体时间
   await cdp.eval('(() => { const v = document.querySelector("video"); v.pause(); return v.paused; })()');
@@ -324,10 +341,16 @@ try {
     try { return JSON.parse(l); } catch { return null; }
   }).filter(Boolean);
   const eqStats = equipmentStats(parsedFrames);
+  // 写盘后的首行 meta 再核对一次，确保导出文件本身带的是请求的模型与生效指纹。
+  const fileMeta = JSON.parse(lines[0]);
+  if (fileMeta.model !== model || fileMeta.delegate !== poseDelegate || fileMeta.params_hash !== expectedParamsHash) {
+    throw new Error(`导出 JSONL meta 与期望不符：model=${fileMeta.model} delegate=${fileMeta.delegate} params_hash=${fileMeta.params_hash}`);
+  }
   const summary = {
     script: 'deterministic-replay',
     createdAt: new Date().toISOString(),
-    src, profile, base, model, delegate, fps,
+    src, profile, base, model, delegate: poseDelegate, handDelegate: delegate,
+    paramsHash: expectedParamsHash, fps,
     durationSec: meta.duration,
     rangeSec: [startSec, endSec],
     video: { width: meta.w, height: meta.h },

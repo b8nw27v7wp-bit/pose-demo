@@ -191,9 +191,11 @@ function armNeedsFrom(signalsCfg, holds) {
   const out = {};
 
   // 举手：2D 回退路径靠 raisedMargin；3D 路径的 75° 在 caveat 里说明，不在 need。
-  out.arm_raised = changed(arm.raisedMargin, D.raisedMargin)
+  out.arm_raised = (changed(arm.raisedMargin, D.raisedMargin)
     ? `任一侧肩、腕可见（2D 时腕高于肩 >${fmtNum(arm.raisedMargin, D.raisedMargin)} 躯干长），保持 ${hold('arm')}ms`
-    : `任一侧肩、腕可见，保持 ${hold('arm')}ms`;
+    : `任一侧肩、腕可见，保持 ${hold('arm')}ms`)
+    + (Number.isFinite(arm.maxReach) ? `（另需该侧腕-肩 ≤${fmtNum(arm.maxReach, D.maxReach)} 躯干长，超上限视为串腕不判）` : '')
+    + (Number.isFinite(arm.raisedElevMax2d) ? `；2D 回退时抬臂角 <${fmtNum(arm.raisedElevMax2d)}°` : '');
 
   // 手在头部：距离 + 腕不低于肩太多。
   out.hand_head = `腕到鼻尖 <${fmtNum(head.maxDist, D.head.maxDist)} 躯干长`
@@ -220,6 +222,9 @@ function armNeedsFrom(signalsCfg, holds) {
   if (changed(drain.maxUpright, D.drain.maxUpright)) {
     drainNeed += `（直立度 ≤${fmtNum(drain.maxUpright, D.drain.maxUpright)}）`;
   }
+  if (Number.isFinite(drain.wristHipMax)) {
+    drainNeed += `、双腕相对髋线位置 ≤${fmtNum(drain.wristHipMax)} 躯干长（负值=腕在髋线上方）`;
+  }
   drainNeed += `，保持 ${hold('drainSample')}ms`;
   if (changed(h.drainSampleMaxGap, DEF_HOLDS.drainSampleMaxGap)) {
     drainNeed += `（允许 ${hold('drainSampleMaxGap')}ms 掉帧）`;
@@ -245,10 +250,16 @@ function armNeedsFrom(signalsCfg, holds) {
   if (changed(wristMaxDrop, 0.4)) {
     pointExtra.push(`腕在肩高附近（≤${fmtNum(wristMaxDrop, 0.4)} 躯干长）`);
   }
-  out.point = `需要 3D world；腕-肩 >${fmtNum(extend.minReach, D.extend.minReach)} 躯干长、`
-    + '手臂接近水平且基本伸直'
-    + (pointExtra.length ? `（${pointExtra.join('、')}）` : '')
-    + `，手型为 pointing/gun，保持 ${hold('point')}ms`;
+  out.point = azim.fallback2d === true
+    ? `伸臂（腕-肩 >${fmtNum(extend.minReach, D.extend.minReach)} 躯干长、抬臂角 >${fmtNum(extend.minElev, D.extend.minElev)}°）`
+      + `且过指向方向门（抬臂角 ${fmtNum(azim.minElev, D.azimuth.minElev)}°~${fmtNum(azim.maxElev, D.azimuth.maxElev)}°、`
+      + `腕低于肩 ≤${fmtNum(wristMaxDrop, 0.4)} 躯干长${Number.isFinite(arm.maxReach) ? `、腕-肩 ≤${fmtNum(arm.maxReach)} 躯干长` : ''}、`
+      + '无 3D 方位角时不以朝向否决），同侧手型为 pointing/gun'
+      + `，保持 ${hold('point')}ms`
+    : `需要 3D world；腕-肩 >${fmtNum(extend.minReach, D.extend.minReach)} 躯干长、`
+      + '手臂接近水平且基本伸直'
+      + (pointExtra.length ? `（${pointExtra.join('、')}）` : '')
+      + `，手型为 pointing/gun，保持 ${hold('point')}ms`;
 
   // 张开双臂：两侧抬臂角 + 腕-肩距离。
   out.arms_open = `两侧抬臂角 ${fmtNum(openWide.minElev, D.openWide.minElev)}°~`
@@ -303,6 +314,7 @@ export function explainArmActions({
   const hasWorld = !!sig?.armPose?.has_world;
   const worldConfigured = sig?.world?.enabled !== false;
   const lowConfidence = !!sig && !sig.ok;
+  const point2d = signalsCfg?.arm?.azimuth?.fallback2d === true;
 
   // —— 每种动作「当前是否根本判不了」以及原因（只放稳定条件，避免逐帧闪烁）
   const naReason = (id) => {
@@ -313,7 +325,7 @@ export function explainArmActions({
     }
     // 指向同时依赖手部模型和 3D 方位角：两个原因都要能同时报出来，
     // 不能在第一个分支里 return（否则「手部开着但没 3D」会被当成可用）。
-    if (WORLD_ACTIONS.has(id) && sig && !hasWorld) {
+    if (WORLD_ACTIONS.has(id) && sig && !hasWorld && !point2d) {
       reasons.push(worldConfigured ? '本帧没有 3D world 坐标' : '配置已关闭 3D（world.enabled=false）');
     }
     // 操作设备必须有设备证据：人工 ROI 或设备检测框，两者都没有时才标「不可用」。
@@ -347,14 +359,23 @@ export function explainArmActions({
 
   const dynamicNeeds = armNeedsFrom(signalsCfg, holds);
   const byId = {};
+  const noteMap = {};
   for (const a of ARM_ACTIONS) {
-    const note = a.id === 'operating'
+    let note = a.id === 'operating'
       ? { ...ARM_NOTES.operating, need: operatingNeed(operatingCfg, operatingHolds) }
       : a.id === 'near_equipment'
         ? { ...ARM_NOTES.near_equipment, need: nearEquipmentNeed(nearEquipmentCfg, nearEquipmentHolds) }
         : (dynamicNeeds?.[a.id]
           ? { ...ARM_NOTES[a.id], need: dynamicNeeds[a.id] }
           : ARM_NOTES[a.id]);
+    if (a.id === 'point' && point2d) {
+      note = {
+        basis: '手臂伸出 + 该侧手判为「指方向/手枪」+ 方向判据（无 3D 方位角走 2D 回退）',
+        need: note.need,
+        caveat: '2D 回退没有 3D 前后方位角门，不朝正前方/侧方也可能命中；只有「指方向/手枪」手型才算，张开手掌算伸手；手型判不出时不判',
+      };
+    }
+    noteMap[a.id] = note;
     const why = naReason(a.id);
     const acc = accuracyById?.[a.id];
     const parts = [`${a.name}（依据：${note.basis}）`, `条件：${note.need}`, `误判/漏判：${note.caveat}`];
@@ -377,7 +398,7 @@ export function explainArmActions({
   if (!sig) {
     line = '';
   } else if (lowConfidence) {
-    line = '置信不足（<0.45）：动作判定冻结，先调光线/距离/遮挡';
+    line = `置信不足（<${fmtNum(signalsCfg?.minScore, DEF_SIGNALS.minScore)}）：动作判定冻结，先调光线/距离/遮挡`;
   } else {
     const activeId = ACTIVE_PRIORITY.find((id) => !!act?.flags?.[ID_TO_FLAG[id]]);
     if (activeId) {
@@ -388,15 +409,17 @@ export function explainArmActions({
       const l = sideFlags ? !!act?.flags?.[sideFlags[0]] : false;
       const r = sideFlags ? !!act?.flags?.[sideFlags[1]] : false;
       const side = l && !r ? '左手' : r && !l ? '右手' : '';
-      line = `${side}${NAME[activeId]}：${acc ? `准确率 ${acc.short} · ` : ''}${ARM_NOTES[activeId].caveat}`;
+      line = `${side}${NAME[activeId]}：${acc ? `准确率 ${acc.short} · ` : ''}${noteMap[activeId]?.caveat || ARM_NOTES[activeId].caveat}`;
     } else {
       const missing = [];
       if (!handOn) missing.push('手部模型关闭：伸手/持物/指向/拿取不判');
       else if (!handReady) missing.push('手部模型未加载：伸手/持物/指向/拿取不判');
       else if (handCount === 0) missing.push('手未检出：伸手/持物/指向/拿取不判（≠手是空的）');
-      if (!hasWorld) missing.push(worldConfigured
-        ? '无 3D：指向不可用，举手降级为 2D'
-        : '3D 已关闭：指向不可用，举手按 2D 判');
+      if (!hasWorld) missing.push(point2d
+        ? (worldConfigured
+          ? '无 3D：指向走 2D 回退（仍需 pointing/gun 手型），举手按 2D 判'
+          : '3D 已关闭：指向走 2D 回退（仍需 pointing/gun 手型），举手按 2D 判')
+        : (worldConfigured ? '无 3D：指向不可用，举手降级为 2D' : '3D 已关闭：指向不可用，举手按 2D 判'));
       line = missing.length ? missing.join(' · ') : DEFAULT_HINT;
     }
   }

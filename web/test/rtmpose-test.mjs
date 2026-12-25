@@ -6,7 +6,7 @@ import {
   RTMPOSE_PRESETS, RTMPOSE_DEFAULTS, COCO_TO_MP, isRtmposeModel, RtmposeEstimator,
   yoloxLetterbox, decodeYoloxDets, topDownCrop, decodeSimcc, coco17ToMp33,
   boxIou, smoothBoxes, shouldReuseDetBoxes, rgbaToDetChw, RTMDET_MEAN_BGR, RTMDET_STD_BGR,
-  resolvePersonGateForModel,
+  resolvePersonGateForModel, mediaClockMs,
 } from '../js/pose-rtmpose.js';
 import { personPlausibility } from '../js/geometry.js';
 import { headPose } from '../js/headpose.js';
@@ -19,6 +19,7 @@ import {
 import { SignalEngine } from '../js/signals.js';
 import { ActionEngine } from '../js/actions.js';
 import { replay } from './eval/replay.mjs';
+import { singleTargetView, multiConfigKey } from '../js/multi.js';
 
 let pass = 0;
 let fail = 0;
@@ -620,6 +621,274 @@ console.log('[11] RTMPose 几何/物理门与离线 replay 一致性');
     check('drain.wristHipMax 显式 null 关闭门后恢复判出（profile 关闭开关有效）',
       off.s.arm.drain_sample === true && off.a.flags.drainSample === true);
   }
+}
+
+
+console.log('[12] code review 回归：人检媒体时钟、单人候选 track_id、多人 key、personGate 校验、3D 举手门');
+{
+  check('mediaClockMs 优先用媒体 currentTime（不被墙钟 ts 左右）',
+    mediaClockMs({ currentTime: 1.25 }, 999999) === 1250);
+  check('mediaClockMs 对图片/无时钟源退回传入 tsMs',
+    mediaClockMs({}, 500) === 500 && mediaClockMs(null, 300) === 300);
+
+  // singleTargetView：RTMPose 单人返回多个候选时不改原对象 track_id
+  const cands = [
+    { track_id: 0, bbox: [0, 0, 50, 50], scale: 40 },
+    { track_id: 1, bbox: [0, 0, 200, 300], scale: 150 },
+    { track_id: 2, bbox: [0, 0, 60, 60], scale: 45 },
+  ];
+  const sv = singleTargetView(cands, 'largest');
+  check('singleTargetView 选中最大候选且 target.track_id=0',
+    sv.target?.track_id === 0 && sv.judged.length === 1 && sv.judged[0] === sv.target && sv.targetCand === cands[1]);
+  check('singleTargetView 不修改候选原对象 track_id、候选列表无重复 id',
+    cands[1].track_id === 1 && new Set(cands.map((c) => c.track_id)).size === 3);
+  check('singleTargetView exclude 排除后剩余候选完整（按引用，不误删同号他人）',
+    (() => {
+      const rest = cands.filter((p) => p !== sv.targetCand);
+      return rest.length === 2 && rest.includes(cands[0]) && rest.includes(cands[2]);
+    })());
+  check('singleTargetView 空候选返回空判定',
+    singleTargetView([], 'largest').judged.length === 0);
+
+  check('multiConfigKey：RTMPose 忽略 MediaPipe detConf/presenceConf，但对模型档位敏感',
+    multiConfigKey('rtmpose-m', 3, { detConf: 0.1, presenceConf: 0.1 })
+      === multiConfigKey('rtmpose-m', 3, { detConf: 0.5, presenceConf: 0.5 })
+    && multiConfigKey('rtmpose-m', 3) !== multiConfigKey('rtmpose-s', 3));
+  check('multiConfigKey：MediaPipe 仍随 detConf/presenceConf 变化',
+    multiConfigKey('full', 3, { detConf: 0.3, presenceConf: 0.3 })
+      !== multiConfigKey('full', 3, { detConf: 0.5, presenceConf: 0.3 }));
+
+  for (const bad of [
+    { perception: { personGate: null } },
+    { perception: { personGate: { enabled: 'yes' } } },
+    { perception: { personGate: { minScore: '0.5' } } },
+    { perception: { personGate: { minAnchorVis: 1.5 } } },
+    { perception: { personGate: { hand: null } } },
+  ]) {
+    let ok = false;
+    try { validateParams(bad, 'rtmpose-m'); } catch { ok = true; }
+    check(`personGate 非法配置被拒绝：${JSON.stringify(bad.perception.personGate)}`, ok);
+  }
+  check('personGate 合法差分覆盖仍通过（minScore 0.5 / enabled false）',
+    (() => {
+      try {
+        const a = validateParams({ perception: { personGate: { minScore: 0.5 } } }, 'rtmpose-m');
+        const b = validateParams({ perception: { personGate: { enabled: false } } }, 'rtmpose-m');
+        return a.perception.personGate.minScore === 0.5 && b.perception.personGate.enabled === false;
+      } catch { return false; }
+    })());
+
+  // N3：有 3D elevTorso 时不吃 2D raisedElevMax2d，但 2D 回退分支仍吃
+  {
+    const k = Array.from({ length: 13 }, () => [150, 100, 0.9]);
+    k[0] = [150, 80, 0.9];
+    k[1] = [100, 100, 0.9]; k[2] = [200, 100, 0.9];   // 双肩 y=100，scale（肩髋距）≈100
+    k[7] = [100, 200, 0.9]; k[8] = [200, 200, 0.9];
+    k[9] = [100, 300, 0.9]; k[10] = [200, 300, 0.9]; k[11] = [100, 390, 0.9]; k[12] = [200, 390, 0.9];
+    k[3] = [150, 88, 0.9];  k[5] = [200, 76, 0.9];    // 左腕高于肩 0.24 躯干长，2D elev≈76.5°（>70）
+    k[4] = [205, 145, 0.9]; k[6] = [210, 190, 0.9];   // 右腕自然下垂
+    const w33 = Array.from({ length: 33 }, () => [0.2, 0.5, 0]);
+    const putW = (mpIdx, v) => { w33[mpIdx] = v; };
+    putW(MP_INDEX.hip_L, [0, 0, 0]); putW(MP_INDEX.hip_R, [0.4, 0, 0]);
+    putW(MP_INDEX.shoulder_L, [0.4, 1, 0]); putW(MP_INDEX.shoulder_R, [0.9, 1, 0]); // 3D 躯干向右倾
+    putW(MP_INDEX.elbow_L, [0.6, 1.06, 0]); putW(MP_INDEX.wrist_L, [0.8, 1.12, 0]); // 相对 3D 躯干抬臂角 ≈49° < 75
+    const person = {
+      track_id: 0, bbox: [60, 40, 240, 260], kp: k, kp_world: w33, kp_head: null,
+      scale: 100, score: 0.85, kp_format: 'mediapipe33', frame_w: 640, frame_h: 480,
+    };
+    const params = resolveParams({
+      signals: { world: { boneCheck: { enabled: false } }, arm: { raisedElevMax2d: 70 } },
+    });
+    const se = new SignalEngine(params);
+    let s = null;
+    for (let i = 0; i < 6; i++) s = se.update(person, 1000 + i * 100);
+    check('N3：3D elevTorso≈49° 时 raised3d=true 且判定 raised_sel_L=true（不被 2D elev 76° 否决）',
+      s.arm.raised3d_L === true && s.arm.raised_sel_L === true, `elevTorso=${s.armPose.elev_torso_L?.toFixed?.(1)}`);
+    check('N3：同帧 2D raised_L 仍受 raisedElevMax2d=70 约束为 false',
+      s.arm.raised_L === false, `elev2d=${s.armPose.elev_L?.toFixed?.(1)}`);
+  }
+}
+
+console.log('[13] code review 回归：RtmposeEstimator close 在途推理竞态与延迟释放');
+{
+  const deferred = () => {
+    let resolve, reject;
+    const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+    return { promise, resolve, reject };
+  };
+  const makeDetOut = () => ({
+    dets: { data: new Float32Array([32, 32, 192, 288, 0.9]), dims: [1, 1, 5] },
+    labels: { data: new BigInt64Array([0n]), dims: [1, 1] },
+  });
+  const makePoseOut = () => {
+    const x = new Float32Array(17 * 384); const y = new Float32Array(17 * 512);
+    x.fill(0.4); y.fill(0.4);
+    return { simcc_x: { data: x, dims: [1, 17, 384] }, simcc_y: { data: y, dims: [1, 17, 512] } };
+  };
+  const fakeCtx2d = (w, h) => ({
+    setTransform() {}, save() {}, restore() {}, clearRect() {}, fillRect() {}, drawImage() {},
+    getImageData() { return { data: new Uint8ClampedArray(w * h * 4) }; },
+  });
+  const makeStub = (detImpl, poseImpl) => {
+    const est = Object.create(RtmposeEstimator.prototype);
+    Object.assign(est, {
+      kind: 'rtmpose', model: 'rtmpose-m', preset: RTMPOSE_PRESETS['rtmpose-m'],
+      cfg: { ...RTMPOSE_DEFAULTS, detIntervalMs: 0, maxCandidates: 1, bboxSmoothAlpha: 1 },
+      closed: false, prevBoxes: [], lastDetTs: 0, lastDetGeo: '', cacheGen: 0,
+      activeRuns: 0, releaseDone: false, runMsDet: 0, runMsPose: 0,
+      detInputName: 'input', poseInputName: 'input',
+      detOutNames: ['dets', 'labels'], poseOutNames: ['simcc_x', 'simcc_y'],
+      lib: { Tensor: class { constructor(t, d, dims) { this.type = t; this.data = d; this.dims = dims; } } },
+      detCtx: fakeCtx2d(320, 320), poseCtx: fakeCtx2d(192, 256),
+    });
+    est.detSession = { released: 0, run: detImpl, release() { this.released++; } };
+    est.poseSession = { released: 0, run: poseImpl, release() { this.released++; } };
+    return est;
+  };
+  const src = { width: 320, height: 320 };
+  const opts = { frameW: 320, frameH: 320, numPoses: 1, multi: false };
+  const outcome = (p) => p.then(() => null, (e) => e);
+
+  // A. close 发生在 det.run 在途、随后 run 正常 resolve
+  {
+    const d = deferred();
+    let detRuns = 0;
+    const est = makeStub(() => { detRuns++; return d.promise; }, async () => makePoseOut());
+    const res = outcome(est.detectRegion(src, 0, 0, 320, 320, opts));
+    check('close 前 det 在途计数 activeRuns=1', est.activeRuns === 1);
+    est.close();
+    check('det 在途时 close 不立即 release session（两个 session 都还没释放）',
+      est.detSession.released === 0 && est.poseSession.released === 0);
+    d.resolve(makeDetOut());
+    const err = await res;
+    check('det 在途期间 close 后：detectRegion 抛 superseded、不再继续跑 pose、session 各释放 1 次',
+      err?.superseded === true && detRuns === 1 && est.activeRuns === 0
+      && est.detSession === null && est.poseSession === null && est.releaseDone === true);
+    const err2 = await outcome(est.detectRegion(src, 0, 0, 320, 320, opts));
+    check('close 后再次 detectRegion 直接抛 superseded（app loop 安静丢弃、不停摆）', err2?.superseded === true);
+  }
+
+  // B. close 发生在 det.run 在途、随后 run 因 session 失效 reject
+  {
+    const d = deferred();
+    const est = makeStub(() => d.promise, async () => makePoseOut());
+    const res = outcome(est.detectRegion(src, 0, 0, 320, 320, opts));
+    est.close();
+    d.reject(new Error('ORT session released while running'));
+    const err = await res;
+    check('close 后底层 run reject 被转成 superseded（不冒泡成页面“推理错误”）且延迟释放完成',
+      err?.superseded === true && est.activeRuns === 0 && est.detSession === null);
+  }
+
+  // C. close 发生在 pose.run 在途
+  {
+    const p = deferred();
+    let poseStarted = false;
+    const est = makeStub(async () => makeDetOut(), () => { poseStarted = true; return p.promise; });
+    const res = outcome(est.detectRegion(src, 0, 0, 320, 320, opts));
+    for (let i = 0; i < 20 && !poseStarted; i++) await Promise.resolve();
+    check('已进入 pose.run 在途', poseStarted && est.activeRuns === 1);
+    est.close();
+    check('pose 在途时 close 未提前 release', est.poseSession.released === 0);
+    p.resolve(makePoseOut());
+    const err = await res;
+    check('pose 在途 close 后返回 superseded 且两个 session 各释放一次',
+      err?.superseded === true && est.detSession === null && est.poseSession === null && est.activeRuns === 0);
+  }
+
+  // D. 未 close 的真实推理异常不伪装成 superseded；close 在无在途时立即释放且幂等
+  {
+    const est = makeStub(async () => { throw new Error('real onnx boom'); }, async () => makePoseOut());
+    const err = await outcome(est.detectRegion(src, 0, 0, 320, 320, opts));
+    check('未 close 的真实推理错误原样抛出（superseded 不为 true）',
+      err?.message === 'real onnx boom' && !err.superseded);
+    est.close();
+    est.close();
+    check('无在途 close 立即释放且重复 close 幂等（不重复 release）', est.releaseDone === true && est.detSession === null);
+  }
+}
+
+
+console.log('[14] code review 回归：RTMPose 离线 replay 与页面 PersonPipelines 口径一致，MP 旧口径不动');
+{
+  const kStand = Array.from({ length: 13 }, (_, i) => [60 + (i % 2) * 40, 80 + i * 18, 0.9]);
+  kStand[0] = [100, 50, 0.9];
+  kStand[1] = [60, 100, 0.9]; kStand[2] = [140, 100, 0.9];
+  kStand[7] = [60, 200, 0.9]; kStand[8] = [140, 200, 0.9];
+  kStand[3] = [45, 155, 0.9]; kStand[4] = [155, 155, 0.9];
+  kStand[5] = [50, 210, 0.9]; kStand[6] = [150, 210, 0.9]; // reach≈1.1 < carry.maxReach 1.2
+  kStand[9] = [60, 290, 0.9]; kStand[10] = [140, 290, 0.9]; kStand[11] = [60, 380, 0.9]; kStand[12] = [140, 380, 0.9];
+  const person = {
+    track_id: 0, bbox: [20, 30, 180, 400], kp: kStand, kp_world: null, scale: 100,
+    score: 0.85, kp_format: 'mediapipe33', frame_w: 640, frame_h: 480,
+  };
+  const fistHand = {
+    handedness: 'Left', shape: 'fist', shape_raw: 'fist', score: 0.95,
+    bbox: [490, 490, 530, 530], kp: Array.from({ length: 21 }, () => [500, 500, 0.9]),
+  };
+  const mkExport = (model, { frameHands, verdictHands }) => {
+    const arr = [];
+    for (let i = 0; i < 10; i++) {
+      arr.push({
+        ts: 1000 + i * 100, video_time: i * 0.1, person_count: 1,
+        persons: [person], hands: frameHands, verdicts: [{ track_id: 0, flags: {}, hands: verdictHands }],
+        objects: [], objects_ts: null,
+      });
+    }
+    arr.meta = { model, export_mode: 'single' };
+    return arr;
+  };
+
+  // A. verdicts[].hands 有拳、frame.hands 为空：RTMPose 用 verdict 手槽判出持物；MP 仍读旧 frame.hands 不判
+  const aRt = replay(mkExport('rtmpose-m', { frameHands: [], verdictHands: [fistHand] }), {});
+  const aMp = replay(mkExport('full', { frameHands: [], verdictHands: [fistHand] }), {});
+  check('RTMPose 离线 replay 使用 verdicts[].hands（页面当时手槽）判出 carrying',
+    aRt.some((r) => r.act?.flags?.carrying === true) && aRt.at(-1).act.flags.carrying === true);
+  check('MediaPipe 离线 replay 保持旧 handStateFromFrame(frame.hands) 口径（frame.hands 空 → 不判 carrying）',
+    aMp.every((r) => !r.act?.flags?.carrying));
+  check('单人 RTMPose replay 返回扁平数组且不挂 .tracks（不触发评估器多人模式）',
+    Array.isArray(aRt) && aRt.length === 10 && !Object.prototype.hasOwnProperty.call(aRt, 'tracks'));
+
+  // B. 手腕极远的拳同时在 frame.hands 与 verdicts[].hands：回退 assignHands 会因距离>0.8 丢弃它，
+  // 只有真正走 verdict 手槽才能判出 carrying。
+  const bRt = replay(mkExport('rtmpose-m', { frameHands: [fistHand], verdictHands: [fistHand] }), {});
+  check('RTMPose verdict 手槽优先于重新跑 assignHands（不会被几何归属重算丢掉）',
+    bRt.at(-1).act?.flags?.carrying === true);
+
+  // C. >1s 断档后回来：RTMPose 走 PersonPipelines 的 1000ms 重置（与页面一致），MP 仍连续不重置
+  const kBent = kStand.map((p) => [...p]);
+  kBent[9] = [135, 245, 0.9]; kBent[10] = [65, 245, 0.9]; // 屈膝，膝角远低于直立
+  const mkGap = (model) => {
+    const arr = [];
+    const spec = [[1000, kBent], [1200, kBent], [1400, kBent], [3000, kStand], [3200, kStand]];
+    for (const [t, kp] of spec) {
+      arr.push({
+        ts: t, video_time: t / 1000, person_count: 1,
+        persons: [{ ...person, kp }], hands: [], verdicts: [], objects: [], objects_ts: null,
+      });
+    }
+    arr.meta = { model, export_mode: 'single' };
+    return arr;
+  };
+  const rtGap = replay(mkGap('rtmpose-m'), {});
+  const straightP = { ...person, kp: kStand };
+  const bentP = { ...person, kp: kBent };
+  const freshRt = new SignalEngine(resolveParamsForModel({}, 'rtmpose-m')).update(straightP, 3000, [], null, null);
+  const seContRt = new SignalEngine(resolveParamsForModel({}, 'rtmpose-m'));
+  for (const t of [1000, 1200, 1400]) seContRt.update(bentP, t, [], null, null);
+  const noResetRt = seContRt.update(straightP, 3000, [], null, null);
+  check('RTMPose 离线 replay 在 >1s 无人断档后重建信号状态（=全新单步，且区别于不重置连续滤波）',
+    Number.isFinite(rtGap[3].sig?.knee_pick) && near(rtGap[3].sig.knee_pick, freshRt.knee_pick, 1e-6)
+    && !near(noResetRt.knee_pick, freshRt.knee_pick, 1e-6),
+    `replay=${rtGap[3].sig?.knee_pick} fresh=${freshRt.knee_pick} noReset=${noResetRt.knee_pick}`);
+  const mpGap = replay(mkGap('full'), {});
+  const freshMp = new SignalEngine(resolveParamsForModel({}, 'full')).update(straightP, 3000, [], null, null);
+  check('MediaPipe 旧单人 replay 对断档仍不做重置（=连续滤波结果，旧 pilot 口径不动）',
+    near(mpGap[3].sig?.knee_pick, freshMp.knee_pick === undefined ? NaN : (() => {
+      const s2 = new SignalEngine(resolveParams({}));
+      for (const t of [1000, 1200, 1400]) s2.update(bentP, t, [], null, null);
+      return s2.update(straightP, 3000, [], null, null).knee_pick;
+    })(), 1e-6), `mpGap=${mpGap[3].sig?.knee_pick} freshMp=${freshMp.knee_pick}`);
 }
 
 console.log(`\n结果：${pass} 通过，${fail} 失败`);

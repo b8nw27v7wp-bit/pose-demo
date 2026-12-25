@@ -122,6 +122,7 @@ export const COCO_TO_MP = [
 /**
  * YOLOX letterbox 几何：保持比例缩放进 (sizeW, sizeH)，左上角对齐，右下补 114。
  * nw/nh 用 floor 与官方 Python `int(h * ratio)` 对齐。
+ * 函数名沿用 YOLOX（rtmpose-test.mjs 直接导入）；RTMDet-nano 的预处理几何与 YOLOX 同构。
  */
 export function yoloxLetterbox(sw, sh, sizeW = 416, sizeH = sizeW) {
   if (!(sw > 0 && sh > 0)) throw new Error(`无效的原图尺寸：${sw}×${sh}`);
@@ -134,6 +135,7 @@ export function yoloxLetterbox(sw, sh, sizeW = 416, sizeH = sizeW) {
 /**
  * 解析 MMDeploy 端到端人检测器输出 dets [N,5]（xyxy+score，坐标在 letterbox 输入图里）与 labels [N]。
  * RTMDet-nano 与 YOLOX 格式一致（dets 最后一维 5，内置 NMS；无检出时会有全 0 占位行），按 score 过滤掉。
+ * 函数名沿用 YOLOX 解码几何（rtmpose-test.mjs 直接导入），实现只依赖上述输出格式。
  * 返回按 score 降序的 { box:[x1,y1,x2,y2], score }（像素，已映射回 (frameW, frameH) 并裁剪到画面内）。
  */
 export function decodeYoloxDets(dets, labels, ratio, {
@@ -237,7 +239,7 @@ export function decodeSimcc(simccX, dimsX, simccY, dimsY, crop, inputW, inputH, 
       if (v > maxY) { maxY = v; maxJ = j; }
     }
     const rawScore = Math.min(maxX, maxY);
-    const score = rawScore <= 0
+    const score = !Number.isFinite(rawScore) || rawScore <= 0
       ? 0
       : Math.max(0, Math.min(1, rawScore * scoreScale + scoreOffset));
     out[k] = [maxI * sx + ox, maxJ * sy + oy, score];
@@ -275,6 +277,17 @@ export function shouldReuseDetBoxes({
     && tsMs >= lastDetTs
     && tsMs - lastDetTs < intervalMs
     && !!hasPrevBoxes && lastDetGeo === geoKey;
+}
+
+/**
+ * 人检间隔复用用的媒体时钟（ms）：优先媒体元素的 currentTime*1000。
+ * 实时播放时信号层 ts 用墙钟（performance.now()），若直接拿墙钟作人检复用时钟，
+ * 用户拖进度条回退后墙钟仍单调递增，会继续复用跳转前的旧人框。
+ */
+export function mediaClockMs(source, fallbackMs) {
+  const t = Number(source?.currentTime);
+  if (Number.isFinite(t) && t >= 0) return Math.round(t * 1000);
+  return Number.isFinite(fallbackMs) ? fallbackMs : undefined;
 }
 
 export function boxIou(a, b) {
@@ -388,6 +401,7 @@ export function rgbaToDetChw(data, w, h, { mean = null, std = null } = {}) {
 function closedDuringInferError() {
   const e = new Error('RTMPose estimator 在推理期间被关闭');
   e.superseded = true;
+  e.code = 'estimator_superseded';
   return e;
 }
 
@@ -413,6 +427,9 @@ export class RtmposeEstimator {
     this.runMsPose = 0;
     // 人框复用缓存的代次：resetState() 递增；在途检测回来时代次变了就不再写回旧缓存
     this.cacheGen = 0;
+    // 在途 session.run 计数：close() 先置 closed 阻止新 run，等 activeRuns 归零后再真正 release
+    this.activeRuns = 0;
+    this.releaseDone = false;
 
     const w = preset.inputW;
     const h = preset.inputH;
@@ -485,11 +502,34 @@ export class RtmposeEstimator {
   close() {
     if (this.closed) return;
     this.closed = true;
+    this.resetState();
+    // 不能在在途 session.run 期间立即 release：ORT 会抛不带 superseded 的会话错误（触发主循环 stopLoop），
+    // 或造成释放与推理竞争。这里先标记 closed 并作废缓存，等 activeRuns 归零后再释放 session。
+    if (this.activeRuns === 0) this.releaseSessions();
+  }
+
+  releaseSessions() {
+    if (this.releaseDone) return;
+    this.releaseDone = true;
     try { this.detSession?.release?.(); } catch { /* ignore */ }
     try { this.poseSession?.release?.(); } catch { /* ignore */ }
     this.detSession = null;
     this.poseSession = null;
-    this.resetState();
+  }
+
+  /** 统一包一层 session.run：closed 期间的一切失败都转成 superseded，最后按引用计数延迟释放。 */
+  async runSession(session, feeds) {
+    if (this.closed || !session) throw closedDuringInferError();
+    this.activeRuns++;
+    try {
+      return await session.run(feeds);
+    } catch (e) {
+      if (this.closed) throw closedDuringInferError();
+      throw e;
+    } finally {
+      this.activeRuns--;
+      if (this.closed && this.activeRuns === 0) this.releaseSessions();
+    }
   }
 
   /** 清空跨帧缓存（换输入/重置运行时）；在途推理回来时据此放弃写回旧框。 */
@@ -508,7 +548,8 @@ export class RtmposeEstimator {
   async detectRegion(source, sx, sy, sw, sh, {
     frameW, frameH, numPoses = 1, multi = false, cfg = {}, tsMs,
   } = {}) {
-    if (this.closed || !this.detSession || !this.poseSession) {
+    if (this.closed) throw closedDuringInferError();
+    if (!this.detSession || !this.poseSession) {
       throw new Error('RTMPose estimator 未就绪或已关闭');
     }
     const cacheGen = this.cacheGen;
@@ -551,7 +592,7 @@ export class RtmposeEstimator {
       const dChw = rgbaToDetChw(dImg, dw, dh, this.preset.detNorm || {});
 
       const tD0 = performance.now();
-      const dRes = await this.detSession.run({
+      const dRes = await this.runSession(this.detSession, {
         [this.detInputName]: new this.lib.Tensor('float32', dChw, [1, 3, dh, dw]),
       });
       const dtD = performance.now() - tD0;
@@ -586,6 +627,7 @@ export class RtmposeEstimator {
     // —— 2. 逐框 RTMPose 推理 ——
     const landmarks = [];
     for (const item of boxes) {
+      if (this.closed) throw closedDuringInferError();
       const crop = topDownCrop(item.box, pw, ph, c.bboxPadding);
       if (!crop) continue;
       this.poseCtx.setTransform(1, 0, 0, 1, 0, 0);
@@ -600,7 +642,7 @@ export class RtmposeEstimator {
       const pChw = rgbaToPoseChw(pImg, pw, ph);
 
       const tP0 = performance.now();
-      const pRes = await this.poseSession.run({
+      const pRes = await this.runSession(this.poseSession, {
         [this.poseInputName]: new this.lib.Tensor('float32', pChw, [1, 3, ph, pw]),
       });
       const dtP = performance.now() - tP0;

@@ -27,6 +27,7 @@ import {
   TrackShapeStabilizers, classifyHandsByTrack, classifyHandsOnly, classifyHandsByTrackSettled,
   bindClassifiedHands, pickRoiPersons,
   pickSingleTarget, nearestHandSide, HAND_ASSIGN_MAX_DIST,
+  singleTargetView, multiConfigKey,
 } from './multi.js';
 import { PpeMonitor } from './ppe.js';
 import {
@@ -190,7 +191,7 @@ let multiOn = false;
 let objectOn = false;
 let objectReady = false;
 let multiReady = false;
-let multiCfgKey = '';   // 建多人估计器时用的 numPoses|detConf|presenceConf，profile 变了要重建
+let multiCfgKey = '';   // 建多人估计器时的 multiConfigKey（RTMPose 只含 model|numPoses；MediaPipe 另含 detConf|presenceConf），profile 变了要重建
 let objectError = null;
 let multiError = null;
 let objectBusy = false;   // ONNX 后端同一时刻只允许一帧在推理（见 loop()）
@@ -291,7 +292,7 @@ function applyParams(params, name = 'default') {
     const v = String(Math.min(4, Math.max(1, wantMax)));
     if ([...el.options].some((o) => o.value === v)) el.value = v;
   }
-  // numPoses/detConf/presenceConf 是建模型时固化的：profile 改了这些值，估计器必须重建，
+  // numPoses（以及 MediaPipe 档的 detConf/presenceConf）是建模型时固化的：profile 改了这些值，估计器必须重建，
   // 否则界面上显示新 profile，多人推理还在用旧的人数上限/检测阈值。
   if (multiOn && multiReady && multiCfgKey && desiredMultiKey() !== multiCfgKey) {
     closeMultiEstimator();
@@ -592,9 +593,12 @@ async function initEstimator() {
     let lastErr = null;
     for (const delegate of candidates) {
       try {
-        await createEstimator({
-          model, delegate, runningMode: rtmpose ? 'IMAGE' : 'VIDEO', numPoses,
+        // detConf/presenceConf/trackingConf 只在 MediaPipe 档被消费；RTMPose 不读，不传
+        const mpConf = rtmpose ? {} : {
           detConf: singleCfg.detConf, presenceConf: singleCfg.presenceConf, trackingConf: singleCfg.trackingConf,
+        };
+        await createEstimator({
+          model, delegate, runningMode: rtmpose ? 'IMAGE' : 'VIDEO', numPoses, ...mpConf,
         });
         estimatorReady = true;
         activeModel = model;
@@ -608,6 +612,7 @@ async function initEstimator() {
           mismatch ? 'busy' : 'ok',
         );
         updateProfileTag();
+        refreshAccuracy();
         resetRuntime();
         // 手部仍是 MediaPipe HandLandmarker，只认 'GPU'|'CPU'，不能传 'wasm'
         const handWant = $('delegateSel').value === 'GPU' ? 'GPU' : 'CPU';
@@ -715,7 +720,7 @@ let fallbackPoseFailed = false;
 function desiredMultiKey() {
   const cfg = resolveParams(activeParams).perception.multi;
   const numPoses = Math.max(1, Math.min(4, Number($('multiSel')?.value) || cfg.maxPersons));
-  return `${numPoses}|${cfg.detConf}|${cfg.presenceConf}`;
+  return multiConfigKey($('modelSel')?.value || activeModel, numPoses, cfg);
 }
 
 async function ensureMultiEstimator({ quiet = false, keepForFallback = false } = {}) {
@@ -727,15 +732,17 @@ async function ensureMultiEstimator({ quiet = false, keepForFallback = false } =
     const cfg = resolveParams(activeParams).perception.multi;
     const numPoses = Number($('multiSel')?.value) || cfg.maxPersons;
     multiNumPoses = Math.max(1, Math.min(4, numPoses | 0));
-    for (const delegate of (isRtmposeModel(model) ? ['wasm'] : (want === 'GPU' ? ['GPU', 'CPU'] : ['CPU']))) {
+    const rtmpose = isRtmposeModel(model);
+    for (const delegate of (rtmpose ? ['wasm'] : (want === 'GPU' ? ['GPU', 'CPU'] : ['CPU']))) {
       try {
+        // detConf/presenceConf 只在 MediaPipe 档被消费；RTMPose 不读，不传
+        const mpConf = rtmpose ? {} : { detConf: cfg.detConf, presenceConf: cfg.presenceConf };
         await createMultiEstimator({
-          model, delegate, numPoses,
-          detConf: cfg.detConf, presenceConf: cfg.presenceConf,
+          model, delegate, numPoses, ...mpConf,
         });
         multiReady = multiEstimatorInfo().ready;
         if (multiReady) {
-          const key = `${multiNumPoses}|${cfg.detConf}|${cfg.presenceConf}`;
+          const key = multiConfigKey(model, multiNumPoses, cfg);
           multiCfgKey = key;
           multiError = null;
           if (!multiOn && !keepForFallback) {
@@ -786,7 +793,7 @@ async function ensureMultiEstimator({ quiet = false, keepForFallback = false } =
  * @returns {Array} toPersons 结构；失败/未就绪时为空数组
  */
 function fallbackPersons(v, w, h) {
-  // RTMPose 每帧本来就是独立的全帧 YOLOX 人框检测，没有 MediaPipe VIDEO 跟踪锁丢失问题，无需二次补检
+  // RTMPose 每帧本来就是独立的全帧 RTMDet-nano 人框检测，没有 MediaPipe VIDEO 跟踪锁丢失问题，无需二次补检
   if (isRtmposeModel(activeModel)) return [];
   if (!singleCfg.fallback || fallbackPoseFailed) return [];
   if (!multiReady) {
@@ -1515,16 +1522,16 @@ async function analyzeStill(img) {
   let persons = toPersons(multiRes, w, h, scaleCfg)
     .map((p, i) => ({ ...p, track_id: i, track_age_ms: 0 }));
   persons = gatePersonsByPose(persons, w, h);
+  let targetCand = null;
   let target = null;
-  if (persons.length) {
-    // 与视频单人道同一套主目标规则（profile 可换 torso/upright）
-    target = multiOn
-      ? persons.slice().sort((a, b) => area(b.bbox) - area(a.bbox))[0]
-      : pickSingleTarget(persons, singleCfg.target, { minAspect: singleCfg.targetMinAspect });
+  if (multiOn) {
+    targetCand = persons.length ? persons.slice().sort((a, b) => area(b.bbox) - area(a.bbox))[0] : null;
+    target = targetCand;
+  } else {
+    // 与视频单人道同一套主目标规则；track_id=0 用浅拷贝，不改候选原对象的 track_id
+    ({ targetCand, target } = singleTargetView(persons, singleCfg.target, { minAspect: singleCfg.targetMinAspect }));
   }
-  // 单张图没有时间窗：多人时全部判（各自独立状态机），单人时只判主目标。
-  // 单人道固定用 track_id 0：帧内序号随检出顺序变，状态机会在 0/1 之间来回分叉。
-  if (target && !multiOn) target.track_id = 0;
+  // 单张图没有时间窗：多人时全部判（各自独立状态机），单人时只判主目标（track_id 固定 0）。
   const judged = multiOn && persons.length ? persons : (target ? [target] : []);
 
   let rawHands = [];
@@ -1610,7 +1617,7 @@ async function analyzeStill(img) {
         let first = true;
         for (const p of drawable) {
           drawSkeleton(ctx, p.kp_raw, w, h, {
-            points: show.points, clear: first, alpha: p === target ? 1 : 0.4,
+            points: show.points, clear: first, alpha: p === targetCand ? 1 : 0.4,
             legs: legsDrawable(p.track_id),
           });
           first = false;
@@ -1619,7 +1626,7 @@ async function analyzeStill(img) {
     } else {
       clearCanvas(ctx, w, h);
     }
-    if (objects.length) drawBoxes(ctx, objects);
+    if (objects.length) drawBoxes(ctx, objects, { mirror: show.mirror });
     for (const vd of lastVerdicts) {
       if (!multiOn) break;
       const ppe = vd.ppe;
@@ -1627,7 +1634,8 @@ async function analyzeStill(img) {
       const glove = ppe ? (ppe.glove.alert !== 'none' ? '手套!' : ppe.glove.state === 'worn' ? '手套✓' : '手套?') : '';
       drawTrackLabel(ctx, vd.bbox[0], vd.bbox[1],
         `#${vd.track_id} ${vd.act?.postureId || '—'}${facingTag(vd.sig)}`
-        + `${hat ? ` · ${hat}` : ''}${glove ? ` ${glove}` : ''}`);
+        + `${hat ? ` · ${hat}` : ''}${glove ? ` ${glove}` : ''}`,
+        { mirror: show.mirror });
     }
     for (const hd of hands) drawHand(ctx, hd.kp, w, h, { alpha: 0.9 });
     $('badgeNoPerson').hidden = true;
@@ -1930,6 +1938,7 @@ async function loopFrame() {
     poseMs += performance.now() - tFallback;
   }
   let persons;
+  let targetCand = null;
   if (multi) {
     // 人物门放在 tracker.update **之前**：否则设备/取样管凑出来的「伪人」会先占一个
     // track id，下一帧被剔除后这个 id 作废，真实目标重新分配 id，Hold/计数被打断；
@@ -1949,14 +1958,15 @@ async function loopFrame() {
 
   // 判谁：单人道只判主目标（其余人只画骨架），多人道所有人都判
   let judged = persons;
+  let target = null;
   if (!multi) {
-    const main = pickSingleTarget(persons, singleCfg.target, { minAspect: singleCfg.targetMinAspect });
-    // 单人道固定 track_id 0（与 PersonPipelines 的注释一致）：帧内序号随检出顺序变，
-    // 两人同框时主目标会在 0/1 两条流水线之间来回切，Hold/滤波/计数全部被打断。
-    if (main) main.track_id = 0;
-    judged = main ? [main] : [];
+    // 单人道主目标 track_id 固定 0，用浅拷贝而不改 persons 原对象：RTMPose 单人最多回
+    // maxCandidates 个候选框，原地改号会让 persons 出现重复 track_id、后续按 id 过滤误删他人。
+    ({ targetCand, target } = singleTargetView(persons, singleCfg.target, { minAspect: singleCfg.targetMinAspect }));
+    judged = target ? [target] : [];
+  } else {
+    target = judged.slice().sort((a, b) => area(b.bbox) - area(a.bbox))[0] || null;
   }
-  let target = judged.slice().sort((a, b) => area(b.bbox) - area(a.bbox))[0] || null;
 
   // 物体检测：PPE 的前提。失败就关掉开关，别每帧抛异常拖慢主循环。
   // ONNX 后端是异步的（wasm 推理），这里**不能 await**：loop() 是 rAF 回调，await 会
@@ -2073,17 +2083,21 @@ async function loopFrame() {
   const handsBeforeGate = hands;
   const handGate = gatePersonsByHand(judged, hands, handsByTrack, !multi);
   if (handGate.rejected.size) {
-    persons = persons.filter((p) => !handGate.rejected.has(p.track_id));
     hands = handGate.hands;
-    for (const id of handGate.rejected) handsByTrack?.delete(id);
     if (multi) {
+      persons = persons.filter((p) => !handGate.rejected.has(p.track_id));
+      for (const id of handGate.rejected) handsByTrack?.delete(id);
       judged = persons;
+      target = judged.slice().sort((a, b) => area(b.bbox) - area(a.bbox))[0] || null;
     } else {
-      const main = pickSingleTarget(persons, singleCfg.target, { minAspect: singleCfg.targetMinAspect });
-      if (main) main.track_id = 0;
-      judged = main ? [main] : [];
+      // 单人门只判了主目标：按候选对象引用剔除 targetCand（不按 id），直接判本帧无判定目标，
+      // 对齐旧单人（仅 1 候选时剔除后 judged=[]）语义；不拿旧主目标的手去判临时重挑的第二候选。
+      persons = targetCand ? persons.filter((p) => p !== targetCand) : persons;
+      targetCand = null;
+      target = null;
+      judged = [];
+      handsByTrack = null;
     }
-    target = judged.slice().sort((a, b) => area(b.bbox) - area(a.bbox))[0] || null;
     // 人全被剔除、只剩手：把门前的整帧手接回来，按 hands-only 处理。
     // 门会按归属删掉「伪人」的手，直接用 gate 的结果会得到空列表。
     if (!judged.length && handsBeforeGate.length && handsOnlyOn && !handsOnly) {
@@ -2132,7 +2146,7 @@ async function loopFrame() {
       // 动作判定可以继续用 judged（Hold 需要连续帧），但倒置躯干的骨架不画。
       const drawable = (p) => personDisplayable(p, w, h, personGateCfg);
       const nonTarget = judged.filter((p) => p !== target && drawable(p));
-      const others = persons.filter((p) => !judged.includes(p) && drawable(p));
+      const others = persons.filter((p) => p !== targetCand && !judged.includes(p) && drawable(p));
       const drawTarget = target && drawable(target) ? target : null;
       if (!nonTarget.length && !others.length && !drawTarget) {
         clearCanvas(ctx, w, h);
@@ -2166,7 +2180,7 @@ async function loopFrame() {
     $('badgeNoPerson').textContent = handsOnly ? '未检出人体 · 仅手部' : '未检出人体';
   }
 
-  if (objectOn && objectReady && lastObjects.length) drawBoxes(ctx, lastObjects);
+  if (objectOn && objectReady && lastObjects.length) drawBoxes(ctx, lastObjects, { mirror: show.mirror });
 
   // 多人时给每个人标 id + 姿态 + PPE：否则画面上几条骨架分不清哪条是哪条
   if (multi) {
@@ -2179,6 +2193,8 @@ async function loopFrame() {
       drawTrackLabel(ctx, vd.bbox[0], vd.bbox[1], label, {
         // lastVerdicts 是 verdicts 的副本，对象引用永远不相等；按 id 比才认得出主目标
         color: vd.track_id === primaryV?.track_id ? '#1d1d1f' : '#6b6b70',
+        // 舞台镜像由 CSS 翻转整张 canvas，文字要在画布内反向抵消一次
+        mirror: show.mirror,
       });
     }
   }
@@ -3245,6 +3261,8 @@ seek.addEventListener('pointerdown', () => {
 seek.addEventListener('input', () => {
   if (mode !== 'file' || !Number.isFinite(videoEl.duration)) return;
   videoEl.currentTime = (Number(seek.value) / 1000) * videoEl.duration;
+  // 只清 RTMPose 人框复用/EMA 缓存（不清已录帧与引擎状态），防拖回进度条后首帧复用旧位置人框
+  resetPoseState();
   syncPlayer();
 });
 const endSeek = () => {
@@ -3261,8 +3279,8 @@ seek.addEventListener('pointercancel', endSeek);
 seek.addEventListener('change', endSeek);
 
 $('modelSel').addEventListener('change', (e) => {
-  // 切模型下拉不走 applyParams，这里必须先按新档位刷新人物门与信号/动作阈值（MediaPipe ↔ RTMPose 不同）
-  refreshModelScopedParams(e.target.value);
+  // 不在这里提前 refreshModelScopedParams：异步 initEstimator 成功时会统一刷新人物门/模型阈值并重建
+  // pipelines。若提前按下拉值刷新而新档加载失败，会出现 activeModel/已录帧是旧档、pipelines 与指纹却是新档的混用。
   saveSettings();
   // 换档后其它实例也是旧档位的：一起放掉，下次用到时按新档重建
   closeMultiEstimator();

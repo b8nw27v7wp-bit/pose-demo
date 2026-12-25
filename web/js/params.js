@@ -175,7 +175,7 @@ export const DEFAULT_PARAMS = {
       // null = 不检查（MediaPipe 默认保持原行为）。
       maxReach: null,
       // 2D 举手的抬臂角上限（度，默认 null = 不按 2D 角度上限过滤，仅看腕高于肩 raisedMargin）：
-      // 无 worldLandmarks 时举手退回纯 2D，侧平举略高过肩（elev≈80°）不该算举手。
+      // 仅作用于无 3D elevTorso 的 2D 回退分支（有 3D 时仍只过 3D elevTorso + 腕高于肩），侧平举略高过肩不算举手。
       raisedElevMax2d: null,
       // 3D 抬臂角（相对躯干）：0°=手在躯干延长线上（举起），90°=水平，180°=沿身体下垂
       elevTorso: { raised: 75 },
@@ -1180,6 +1180,20 @@ function validateResolvedParams(resolved) {
     throw new Error(
       `参数组合非法：signals.arm.head.noseAboveShoulder=${JSON.stringify(armHead.noseAboveShoulder)} 必须是布尔值。`,
     );
+  }
+  const pg = resolved.perception?.personGate;
+  if (!isPlain(pg) || typeof pg.enabled !== 'boolean'
+    || !isPlain(pg.hand) || typeof pg.hand.enabled !== 'boolean') {
+    throw new Error(
+      `参数组合非法：perception.personGate=${JSON.stringify(pg)} 必须是含 enabled / hand.enabled 布尔值的对象`
+      + '（写 null 会把整个人物门静默关掉）。',
+    );
+  }
+  for (const k of ['minScore', 'minAnchorVis']) {
+    const v = pg[k];
+    if (typeof v !== 'number' || !Number.isFinite(v) || v < 0 || v > 1) {
+      throw new Error(`参数组合非法：perception.personGate.${k}=${JSON.stringify(v)} 必须在 0~1 之间。`);
+    }
   }
   validateDrainParams(signals.arm?.drain);
   validateHeadParams(signals.head);
